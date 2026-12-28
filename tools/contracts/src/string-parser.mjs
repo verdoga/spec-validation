@@ -6,6 +6,25 @@ const digits = [48, 57], word = [...digits, 65, 90, 95, 97, 122];
 const lines = [10, 13, 0x2028, 0x2029];
 const spaces = [9, 13, 32, 160, 0x1680, 0x2000, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff];
 const escapes = { '0': 0, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11 };
+const properties = new Map();
+
+// Версия Unicode та же, что в движке RegExp. Множество и его дополнение
+// меняются на одних границах. Запоминаем только эти границы.
+function propertyChanges(text) {
+  const key = text.slice(2);
+  if (!properties.has(key)) {
+    const re = new RegExp('\\p' + key, 'u'), changes = [];
+    let active = false;
+    for (let cp = 0; cp <= 0x10ffff; cp++) {
+      if (re.test(String.fromCodePoint(cp)) === active) continue;
+      active = !active;
+      changes.push(cp);
+    }
+    if (properties.size >= 64) properties.delete(properties.keys().next().value);
+    properties.set(key, changes);
+  }
+  return properties.get(key);
+}
 
 export function parsePattern(pattern, graph) {
   if (pattern.length > 1024) limit();
@@ -25,29 +44,27 @@ export function parsePattern(pattern, graph) {
       const braces = c === 'u' && pattern[i] === '{';
       if (braces) i++;
       const end = braces ? pattern.indexOf('}', i) : i + (c === 'x' ? 2 : 4);
-      const n = parseInt(pattern.slice(i, end), 16);
-      if (n >= 0xd800 && n <= 0xdfff) unsupported();
+      let n = parseInt(pattern.slice(i, end), 16);
       i = end + Number(braces);
+      // В /u два соседних \uXXXX могут обозначать один атом, в том числе
+      // внутри класса. Запись \u{XXXX} в такую пару не входит.
+      if (!braces && n >= 0xd800 && n <= 0xdbff && /^\\u[dD][c-fC-F][0-9a-fA-F]{2}/.test(pattern.slice(i))) {
+        n = 0x10000 + (n - 0xd800) * 1024 + parseInt(pattern.slice(i + 2, i + 6), 16) - 0xdc00;
+        i += 6;
+      }
       return mark(n);
     }
     if (c === 'c') return mark(pattern.charCodeAt(i++) % 32);
     if (c === 'p' || c === 'P') {
+      const start = i - 2;
       i = pattern.indexOf('}', i) + 1;
       if (!i) unsupported();
-      graph.approximate = true;
+      propertyChanges(pattern.slice(start, i)).forEach(mark);
       return;
     }
     mark(c.codePointAt(0));
   }
-  function atom(depth) {
-    if (pattern[i] === '(') {
-      i++;
-      if (pattern.startsWith('?:', i)) i += 2;
-      if (pattern[i] === '?') unsupported();
-      const inner = alternatives(depth + 1);
-      if (pattern[i++] !== ')') unsupported();
-      return inner;
-    }
+  function character() {
     const start = i;
     if (pattern[i] === '[') {
       i++;
@@ -58,7 +75,28 @@ export function parsePattern(pattern, graph) {
       token(false);
     }
     const text = pattern.slice(start, i);
-    const kind = text === '^' ? 'start' : text === '$' ? 'end' : graph.test(text);
+    return text === '^' ? 'start' : text === '$' ? 'end' : graph.test(text);
+  }
+  function atom(depth) {
+    if (pattern.startsWith('(?!', i)) {
+      // Проверка следующей кодовой точки не потребляет символ и не
+      // меняет область действия квантификатора следующего атома.
+      i += 3;
+      if ('()|^$'.includes(pattern[i])) unsupported();
+      const exclude = character();
+      if (pattern[i++] !== ')') unsupported();
+      graph.guards = true;
+      return (a, b) => edge(a, b, { exclude });
+    }
+    if (pattern[i] === '(') {
+      i++;
+      if (pattern.startsWith('?:', i)) i += 2;
+      if (pattern[i] === '?') unsupported();
+      const inner = alternatives(depth + 1);
+      if (pattern[i++] !== ')') unsupported();
+      return inner;
+    }
+    const kind = character();
     return (a, b) => edge(a, b, kind);
   }
   function repeated(build) {
@@ -96,7 +134,11 @@ export function parsePattern(pattern, graph) {
     if (depth > 32) limit();
     const branches = [[]];
     while (i < pattern.length && pattern[i] !== ')') {
-      if (pattern[i] === '|') { branches.push([]); i++; }
+      if (pattern[i] === '|') {
+        if (!depth && exclusions.length) unsupported();
+        branches.push([]);
+        i++;
+      }
       else branches.at(-1).push(repeated(atom(depth)));
     }
     return (first, last) => {
@@ -111,7 +153,18 @@ export function parsePattern(pattern, graph) {
       }
     };
   }
+  // В начале строки (?!...) исключает совпадение префикса. Для общего
+  // чередования A|B такое исключение нельзя применять к обеим ветвям.
+  const exclusions = [];
+  if (pattern.startsWith('^(?!')) {
+    i++;
+    while (pattern.startsWith('(?!', i)) {
+      i += 3;
+      exclusions.push(alternatives(1));
+      if (pattern[i++] !== ')') unsupported();
+    }
+  }
   const build = alternatives(0);
   if (i !== pattern.length) unsupported();
-  return build;
+  return { build, exclusions };
 }

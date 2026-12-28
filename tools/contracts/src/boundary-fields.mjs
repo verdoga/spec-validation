@@ -1,71 +1,124 @@
-// На общем типе с тысячами полей выбираем значимые поддеревья один раз.
-// Повторное применение модели не должно расходовать бюджет на поля без границ.
-export function boundaryFields(types, constrained, narrow, index, strong) {
-  const relevant = new Set(), parents = new Map(), properties = new Map();
-  function link(child, type) {
-    if (!child) return;
-    if (!parents.has(child)) parents.set(child, new Set());
-    parents.get(child).add(type.id);
-  }
-  for (const t of types.values()) {
-    if (constrained(t)) relevant.add(t.id);
-    link(t.base, t);
-    link(t.element, t);
-    for (const id of t.variants ?? t.elements ?? []) link(id, t);
-    for (const p of t.properties ?? []) {
-      if (constrained(p)) relevant.add(t.id);
-      link(p.type, t);
+// Граф строится от входов операций. Для поля с собственными декораторами
+// сохраняем его ограничения и источник даже при сужении ветвей объединения.
+export function boundaryFields(types, operations, { constrained, prepare, narrow, index, strong }) {
+  const plain = new Map(), overrides = new WeakMap(), nodes = [], relevant = new Set();
+  function plan(field, origin = field) {
+    let cache = plain;
+    if (constrained(field)) {
+      if (!overrides.has(origin)) overrides.set(origin, new Map());
+      cache = overrides.get(origin);
     }
+    const { type } = field;
+    if (cache.has(type)) return cache.get(type);
+    const schema = types.get(type);
+    const info = schema?.kind === 'Union' ? undefined : prepare(field);
+    const entry = { field, origin, schema, info, children: [], parents: [] };
+    cache.set(type, entry);
+    nodes.push(entry);
+    if (info) relevant.add(entry);
+    return entry;
   }
-  for (const id of relevant) for (const parent of parents.get(id) ?? []) relevant.add(parent);
-  const needed = field => relevant.has(field.type) || constrained(field);
-  for (const t of types.values()) {
-    if (t.properties && relevant.has(t.id)) properties.set(t, t.properties.filter(needed));
-  }
+  for (const op of operations) for (const p of op.parameters) plan(p);
 
-  let remaining = strong ? 100000 : 10000, depthLimited = false;
-  function visit(op, inspect) {
-    function walk(field, path, node, read, ancestors) {
-      if (!needed(field) || --remaining < 0) return;
-      const t = types.get(field.type);
-      // При maxItems(0) обсуждаем сам размер, но элементы невозможны.
-      if (t?.kind !== 'Union' && inspect(field, path, node, read) === false) return;
-      if (!t || ancestors.has(t) || !['Model', 'Array', 'Tuple', 'Record', 'Union'].includes(t.kind)) return;
-      if (ancestors.size >= (strong ? 32 : 12)) { depthLimited = true; return; }
-      const next = new Set(ancestors).add(t);
-      if (t.kind === 'Model') {
-        for (const p of properties.get(t) ?? []) {
-          if (remaining < 0) break;
-          walk(p, path + '.' + p.name, t.id + '.' + p.name, function* (call) {
-            for (const value of read(call)) if (value && Object.hasOwn(value, p.name)) yield value[p.name];
-          }, next);
-        }
-      } else if (t.kind === 'Array' || t.kind === 'Record') {
-        const array = t.kind === 'Array';
-        walk({ type: t.element }, path + (array ? '[]' : '{*}'), node, function* (call) {
-          for (const value of read(call)) if (value) yield* array ? value : Object.values(value);
-        }, next);
-      } else if (t.kind === 'Tuple') {
-        for (const [i, type] of t.elements.entries()) {
-          if (remaining < 0) break;
-          walk({ type }, path + '[' + i + ']', node, function* (call) {
-            for (const value of read(call)) if (value) yield value[i];
-          }, next);
-        }
-      } else {
-        for (const type of new Set(t.variants)) {
-          if (remaining < 0) break;
-          walk(narrow(field, type), path + '<' + type + '>', node, function* (call) {
-            // Совпадения длины поля мало. Вся ветвь должна принять объект.
-            for (const value of read(call)) if (!index.mismatch(value, type, field)) yield value;
-          }, next);
-        }
+  for (const entry of nodes) {
+    const { field, origin, schema: t, info } = entry;
+    if (!t || info?.emptyArray) continue;
+    function link(child, suffix, values, node) {
+      child.parents.push(entry);
+      entry.children.push({ child, suffix, values, node });
+    }
+    if (t.kind === 'Model') {
+      for (const p of t.properties ?? []) {
+        link(plan(p), '.' + p.name, function* (value) {
+          if (value && Object.hasOwn(value, p.name)) yield value[p.name];
+        }, t.id + '.' + p.name);
+      }
+    } else if (t.kind === 'Array' || t.kind === 'Record') {
+      const array = t.kind === 'Array';
+      link(plan({ type: t.element }), array ? '[]' : '{*}', function* (value) {
+        if (value) yield* array ? value : Object.values(value);
+      });
+    } else if (t.kind === 'Tuple') {
+      for (const [i, type] of t.elements.entries()) {
+        link(plan({ type }), '[' + i + ']', function* (value) {
+          if (value) yield value[i];
+        });
+      }
+    } else if (t.kind === 'Union') {
+      for (const type of new Set(t.variants)) {
+        link(plan(narrow(field, type), origin), '<' + type + '>', function* (value) {
+          // Совпадения длины поля мало. Вся ветвь должна принять объект.
+          if (!index.mismatch(value, type, field)) yield value;
+        });
       }
     }
-    for (const p of op.parameters) {
-      if (remaining < 0) break;
-      walk(p, 'arg.' + p.name, op.id + '::parameters.' + p.name, call => [call.arg[p.name]], new Set());
+  }
+
+  // Удаляем целые подграфы без проверяемых границ и диагностик.
+  for (const entry of relevant) for (const parent of entry.parents) relevant.add(parent);
+  const ready = [];
+  let edges = 0;
+  for (const entry of relevant) {
+    entry.children = entry.children.filter(e => relevant.has(e.child));
+    edges += entry.children.length;
+    entry.pending = entry.children.length;
+    entry.count = entry.info ? 1 : 0;
+    if (!entry.pending) ready.push(entry);
+  }
+
+  // Считаем пути снизу вверх до разворачивания ациклических подграфов.
+  // Слишком дорогую ветвь изолируем, оставляя соседние поля доступными.
+  const depth = 32, capacity = Math.max(strong ? 262144 : 131072, edges + 1);
+  const excess = 'больше ' + capacity + ' путей одного параметра';
+  for (const entry of ready) {
+    entry.excess = entry.count > capacity;
+    for (const parent of entry.parents) {
+      parent.count += entry.excess ? 1 : entry.count;
+      if (--parent.pending === 0) ready.push(parent);
     }
   }
-  return { visit, limited: () => depthLimited || remaining < 0 };
+
+  let limit;
+  function expand(root) {
+    const paths = [], ancestors = new Set();
+    // У циклической части число путей зависит от предков. Её проверяем
+    // во время обхода. У следующего параметра независимый запас.
+    let count = 0, cut;
+    function walk(entry, path, node, read) {
+      const { schema, info, children } = entry;
+      const end = !children.length || ancestors.has(schema) || entry.excess;
+      if ((info || end || ancestors.size >= depth) && ++count > capacity) {
+        cut = { path, reason: excess };
+        return;
+      }
+      if (entry.excess) cut ??= { path, reason: excess };
+      if (!end && ancestors.size >= depth) cut ??= { path, reason: 'глубина больше ' + depth };
+      if (info) paths.push({ info, path, node, read });
+      if (end || ancestors.size >= depth) return;
+      ancestors.add(schema);
+      for (const edge of children) {
+        walk(edge.child, path + edge.suffix, edge.node ?? node, function* (value) {
+          for (const parent of read(value)) yield* edge.values(parent);
+        });
+        if (count > capacity) break;
+      }
+      ancestors.delete(schema);
+    }
+    walk(root, '', undefined, value => [value]);
+    return { paths: count > capacity ? [] : paths, cut };
+  }
+
+  function visit(op, inspect) {
+    for (const p of op.parameters) {
+      const root = plan(p);
+      if (!relevant.has(root)) continue;
+      const { paths, cut } = root.projection ??= expand(root);
+      const prefix = 'arg.' + p.name;
+      if (cut) limit ??= { source: op.source, message: op.id + ' ' + prefix + cut.path + ' — ' + cut.reason };
+      for (const { info, path, node, read } of paths) {
+        inspect(info, prefix + path, node ?? op.id + '::parameters.' + p.name, call => read(call.arg[p.name]));
+      }
+    }
+  }
+  return { visit, limit: () => limit };
 }

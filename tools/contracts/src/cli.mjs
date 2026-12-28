@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { InputError, runValidation, mutationKinds, vocabulary } from "./index.mjs";
+import { writeJsonReport } from "./json-report.mjs";
 
 import { analysisStages, graphStages } from "./stages.mjs";
 
@@ -137,9 +138,9 @@ function textReport(report) {
     printLimits("Ограничения анализа границ", report.boundaries?.unsupported);
     printLimits("Ограничения подбора значений", (report.reachability ?? report.counterexamples)?.sampleLimits);
   }
-  const details = detailLines(report);
-  for (const line of details.slice(0,20)) console.log("  "+line);
-  if (details.length > 20) console.log("  Ещё строк "+(details.length-20)+", полный отчёт — --format json");
+  const {lines, total} = detailLines(report, 20);
+  for (const line of lines) console.log("  "+line);
+  if (total > lines.length) console.log("  Ещё строк "+(total-lines.length)+", полный отчёт — --format json");
   if (report.strong || report.gherkin?.reason === "spec-only") {
     for (const key of ["gherkin","coverage","mutations","sensitivity"]) {
       if (report[key]?.reason) console.log(key+" — "+report[key].reason);
@@ -187,7 +188,7 @@ function printLimits(title, items) {
   if (items.length > max) console.log("    Ещё "+(items.length-max)+", полный отчёт — --format json");
 }
 
-function detailLines(report) {
+function detailLines(report, limit) {
   const {stage, boundaries, termination, reachability, counterexamples, complexity, minimize} = report;
   const show = key => report.strong || key === stage;
   const lines = [];
@@ -212,14 +213,17 @@ function detailLines(report) {
     lines.push("Сохранить — "+minimize.kept.join(", "));
     if (minimize.removed.length) lines.push("Кандидаты на исключение — "+minimize.removed.join(", "));
   }
-  if (show("boundaries")) for (const p of boundaries?.points ?? []) {
+  const missing = show("boundaries") ? boundaries?.missing?.length ?? 0 : 0;
+  const total = lines.length + missing;
+  if (missing) for (const p of boundaries.points) {
+    if (lines.length >= limit) break;
     if (!p.available || p.evidence.length) continue;
     const label = p.measure === "value" ? p.path : p.measure+"("+p.path+")";
     const place = [p.source?.file, p.source?.line, p.source?.column].filter(Boolean).join(":");
     const detail = [p.position, p.operator+" "+p.threshold, place].filter(Boolean).join(", ");
     lines.push("Без наблюдения — "+p.operation+" "+label+" = "+p.value+" ("+detail+")");
   }
-  return lines;
+  return {lines:lines.slice(0,limit), total};
 }
 
 const designSummary = {
@@ -235,6 +239,7 @@ const designSummary = {
 
 const args = process.argv.slice(2);
 let json = args.includes("--format=json") || args.some((a,i) => a === "--format" && args[i+1] === "json");
+let writing = false;
 try {
   const {help: requested, catalog, dictionary, options, format} = parse();
   if (requested) console.log(help);
@@ -248,14 +253,16 @@ try {
   else {
     json = format === "json";
     const report = await runValidation(options);
-    if (json) console.log(JSON.stringify(report));
-    else textReport(report);
+    if (json) {
+      writing = true;
+      await writeJsonReport(report, process.stdout);
+    } else textReport(report);
     process.exitCode = report.ok ? 0 : 1;
   }
 } catch (error) {
   const usage = error instanceof InputError;
   const message = error.message || String(error);
-  if (json) console.log(JSON.stringify({
+  if (json && !writing) console.log(JSON.stringify({
     ok: false, error: message,
     diagnostics: [{code: usage ? "INPUT" : "FAILURE", message, severity: "error"}],
   }));

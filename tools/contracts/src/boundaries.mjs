@@ -162,8 +162,32 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
     }
     return branch;
   }
-  const fields = boundaryFields(types, constrained, narrow, index, strong);
   const domains = new Map();
+  function prepare(field) {
+    const info = shape(types, field);
+    if (!info.chain.some(constrained)) return;
+    const thresholds = [], seen = new Set();
+    for (const schema of info.chain) {
+      for (const [operator, measure] of Object.entries(measures)) {
+        const threshold = schema[operator];
+        if (!Number.isFinite(threshold) || seen.has(operator + threshold)) continue;
+        seen.add(operator + threshold);
+        thresholds.push({ schema, operator, threshold, measure });
+      }
+    }
+    let domain;
+    if (!info.finite && info.measure === 'length' && info.chain.some(t => t.pattern !== undefined)) {
+      const key = JSON.stringify(info.chain.map(t => [t.minLength, t.maxLength, t.pattern]));
+      if (!domains.has(key)) domains.set(key, stringDomain(info.chain));
+      domain = domains.get(key);
+      // Совместимый формат без порогов не порождает точек. Противоречия и
+      // неопределённые форматы проверяем по каждому пути с его наблюдениями.
+      if (!thresholds.length && domain.probe().status === 'witness') return;
+    }
+    const emptyArray = info.measure === 'items' && info.chain.some(t => t.maxItems === 0);
+    return { ...info, thresholds, domain, emptyArray };
+  }
+  const fields = boundaryFields(types, ir.operations, { constrained, prepare, narrow, index, strong });
   for (const op of ir.operations) {
     const local = rules.get(op.id) ?? [], calls = byOperation.get(op.id) ?? [];
     const add = (path, shape, condition, comparison, observed, domain) => {
@@ -202,41 +226,27 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
         }
       }
     };
-    fields.visit(op, (field, path, node, select) => {
-      const info = shape(types, field);
-      if (!info.chain.some(constrained)) return;
+    fields.visit(op, (info, path, node, select) => {
+      const { field, domain, thresholds } = info;
       const observed = observations(calls, info.measure, select);
       const source = schema => schema.source ?? (ir.structural?.hasNode(node)
         ? ir.structural.getNodeAttribute(node, 'source') : undefined) ?? op.source;
       const location = source(info.chain.find(constrained));
-      const hasPattern = !info.finite && info.measure === 'length' && info.chain.some(t => t.pattern !== undefined);
-      let domain, result;
-      if (hasPattern) {
-        const key = JSON.stringify(info.chain.map(t => [t.minLength, t.maxLength, t.pattern]));
-        if (!domains.has(key)) domains.set(key, stringDomain(info.chain));
-        domain = domains.get(key);
-        if (!observed.size) result = domain.probe();
-      }
+      const result = !observed.size && domain?.probe();
       if (!observed.size && (result?.status === 'impossible' || emptyRange(info) ||
           info.finite?.every(value => index.mismatch(value, field.type, field)))) {
         diagnostics.push({ severity: 'error', code: 'BOUNDARY_EMPTY_DOMAIN', source: location,
           message: 'Ограничения исключают все значения ' + op.id + ' ' + path + ' (' + field.type + ')' });
       }
-      const seen = new Set(), before = unsupported.length;
-      for (const schema of info.chain) {
-        for (const [operator, measure] of Object.entries(measures)) {
-          const threshold = schema[operator];
-          if (!Number.isFinite(threshold) || seen.has(operator + threshold)) continue;
-          seen.add(operator + threshold);
-          add(path, info, { id: op.id + ':' + path + '@' + operator + '=' + threshold, source: source(schema) },
-            { threshold, operator, measure }, observed, domain);
-        }
+      const before = unsupported.length;
+      for (const { schema, operator, threshold, measure } of thresholds) {
+        add(path, info, { id: op.id + ':' + path + '@' + operator + '=' + threshold, source: source(schema) },
+          { threshold, operator, measure }, observed, domain);
       }
       if (result?.status === 'unknown' && unsupported.length === before) {
         unsupported.push({ operation: op.id, path, type: field.type, source: location,
           measure: 'length', operator: 'pattern', reason: result.reason });
       }
-      return info.measure !== 'items' || !info.chain.some(t => t.maxItems === 0);
     });
     for (const rule of local) {
       comparisons(predicate(rule), c => add(c.path, resolve(types, op, c.path), rule, c));
@@ -246,11 +256,12 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
   const missing = applicable.filter(p => !p.evidence.length).map(p => p.id);
   const total = applicable.length, covered = total - missing.length;
   const percent = accepted.length && total ? 100 * covered / total : null;
-  const reason = fields.limited() ? 'limit' : !total ? (unsupported.length ? 'unsupported'
+  const limit = fields.limit();
+  const reason = limit ? 'limit' : !total ? (unsupported.length ? 'unsupported'
     : points.length ? 'no-available-points' : 'no-boundaries') : !accepted.length ? 'no-scenarios'
     : accepted.length !== scenarios.length ? 'invalid-scenarios' : unsupported.length ? 'unsupported' : undefined;
-  if (strong && fields.limited()) diagnostics.push({ severity: 'warning', code: 'BOUNDARIES_LIMIT',
-    message: 'Исчерпан лимит обхода вложенных полей для граничных значений' });
+  if (limit) diagnostics.push({ severity: 'warning', code: 'BOUNDARIES_LIMIT', source: limit.source,
+    message: 'Исчерпан лимит обхода вложенных полей для граничных значений — ' + limit.message });
   return { status: percent === null ? 'not-evaluated' : reason ? 'partial' : 'evaluated',
     ...(reason && { reason }), total, covered, percent, points, missing, unsupported, diagnostics };
 }
