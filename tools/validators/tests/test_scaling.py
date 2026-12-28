@@ -73,6 +73,46 @@ class Traversals(unittest.TestCase):
 
 
 class Reports(unittest.TestCase):
+    def test_owner_groups_keep_independent_failures_and_count_skipped_paths(self):
+        def owner(name, line, count):
+            return dict(owner=name, severity="error", code="rule.owner",
+                        source=dict(file="service.tsp", line=line, column=7),
+                        message=name + " — Неизвестная операция",
+                        uncheckedPaths=[dict(path="arg.id", status="unchecked")] * count)
+
+        items = [owner("save<A>", 3, 2), owner("save<B>", 3, 1), owner("save<A>", 9, 0),
+                 dict(severity="error", code="condition.type", message="Нужен массив")]
+        full = contracts.summary({"diagnostics": items})
+        self.assertEqual(full.count("rule.owner"), 2)
+        self.assertIn("service.tsp:3:7 Неизвестная операция. Специализаций 2, пример — save<A>", full)
+        self.assertIn("Непроверенных путей 3", full)
+        self.assertIn("service.tsp:9:7 save<A> — Неизвестная операция", full)
+        self.assertIn("condition.type Нужен массив", full)
+        for item in items[:-1]:
+            item["uncheckedCount"] = len(item.pop("uncheckedPaths"))
+        self.assertEqual(contracts.summary({"diagnostics": items}), full)
+
+    def test_grouped_summary_matches_full_api_and_both_cli_formats(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "main.tsp").write_text('''import "@spec-validation/contracts";
+@Spec.invariant(#{exists:#{path:"self.noSuchField"}})
+model Row<T> { value:T; }
+alias Text = Row<string>;
+alias Flag = Row<boolean>;''', encoding="utf-8")
+            options = {"stage": "check"}
+            full = contracts.check(root, options)
+            self.assertFalse(full["ok"])
+            self.assertEqual(len(full["report"]["diagnostics"]), 2)
+            self.assertEqual(full["message"].count("condition.path"), 1)
+            self.assertIn("main.tsp:2:1", full["message"])
+            self.assertIn("Специализаций 2, пример — Row<", full["message"])
+            self.assertEqual(contracts.check(root, options, text=True)["message"], full["message"])
+            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as report_file:
+                streamed = contracts.check(root, options, report_file=report_file)
+                self.assertEqual(streamed["message"], full["message"])
+                self.assertEqual(json.load(streamed["report"]), full["report"])
+
     def test_temporary_file_creation_and_write_failures(self):
         args = ["--root", str(EXAMPLES), "--check", "contracts", "--format", "json"]
         full = OSError(28, "No space left on device")

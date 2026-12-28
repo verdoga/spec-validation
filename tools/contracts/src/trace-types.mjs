@@ -262,7 +262,9 @@ export function typeIndex(ir) {
         }
         const keys = Object.keys(value);
         if ((remaining -= keys.length + fields.size) < 0) return exhausted;
-        if (!record) for (const prop of fields.values()) {
+        // У пересечения модели и словаря остаются явные поля. Индексатор
+        // задаёт тип дополнительных ключей.
+        for (const prop of fields.values()) {
           if (!prop.optional && !Object.hasOwn(value, prop.name)) return { error: 'Отсутствует ' + at + '.' + prop.name };
         }
         const result = Object.create(null);
@@ -271,7 +273,7 @@ export function typeIndex(ir) {
           if (tagged && key === '$type') continue;
           const prop = fields.get(key);
           if (!record && !prop) return { error: 'Неизвестное поле ' + at + '.' + key };
-          const item = check(value[key], record ? def.element : prop.type, prop, at + '.' + key, level + 1);
+          const item = check(value[key], prop?.type ?? def.element, prop, at + '.' + key, level + 1);
           if (item.error) return item;
           ambiguity ??= item.ambiguity;
           result[key] = item.value;
@@ -322,7 +324,7 @@ export function typeIndex(ir) {
       if (['constructor', 'prototype', '__proto__'].includes(field)) return { error: 'Запрещённое поле ' + field };
       const def = types.get(type);
       let property;
-      if (def?.kind === 'Record') property = { type: def.element, optional: true };
+      if (def?.kind === 'Record') property = properties(type).get(field) ?? { type: def.element, optional: true };
       else if (def?.kind === 'Tuple' || def?.kind === 'Array' || arrayType(type)) {
         const tuple = def?.elements;
         if (!/^(?:0|[1-9]\d*)$/.test(field) || Number(field) >= (tuple?.length ?? 0xffffffff)) {

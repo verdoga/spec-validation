@@ -5,6 +5,93 @@ const number = { type: 'number' }, string = { type: 'string' };
 const numbers = new Set(['sum', 'average', 'min', 'max', 'fromCodePoints']);
 const matrices = new Set(['cartesian', 'perfectMatching', 'acyclic', 'reachable', 'descendants']);
 export const array = (element, items) => ({ type: 'array', element, items });
+// У is для этих имён проверяется само значение. Доменные имена зависят
+// от метаданных конкретной фикстуры и её подтипа.
+const families = new Set(['array', 'object', 'number', 'string', 'boolean', 'null']);
+
+// current — множество вариантов на одной позиции пути. Дополняем его
+// только подтипами из объединённых источников. Сходства полей недостаточно.
+export function restrictVariants(current, id, t, mode, restricted, { base, properties, accepts, types }) {
+  const kind = base(id);
+  for (const guard of restricted) {
+    if (guard.kinds && kind !== 'dynamic' && !guard.kinds.includes(kind)) return false;
+    if (guard.field) {
+      const field = properties(id).get(guard.field);
+      if (!field && mode === 'probe' && guard.equal && t?.kind === 'Model') return false;
+      if (field && !field.optional && field.type.startsWith('"') &&
+        (field.type === JSON.stringify(guard.value)) !== guard.equal) return false;
+    }
+    if (guard.models && t?.kind === 'Model') for (const child of guard.models) {
+      const model = types.get(child);
+      if (model?.kind === 'Model' && !model.anonymous && !model.template && accepts(id, child)) current.add(child);
+    }
+  }
+  return true;
+}
+
+// При обращении к одному элементу последовательности selector содержит *.
+// Не переносим факт на другой квантор над той же последовательностью.
+export function equality(args, inputs, vars) {
+  for (const i of [0, 1]) {
+    const path = args[i]?.path, value = inputs[1 - i].constant;
+    if (!path || typeof value !== 'string') continue;
+    const { selector, binding } = inputs[i];
+    if (selector) return { selector, binding, value };
+    const [name, field, extra] = path.split('.');
+    const variable = vars.get(name);
+    if (field && !extra && variable?.joined) return { variable, field, value };
+  }
+}
+
+// let или функция могут вернуть кортеж по условию. Если при чтении
+// выбор ветви уже известен, восстанавливаем путь поля выбранного кортежа.
+export function selectValue(info, facts) {
+  while (info?.choice && facts) {
+    const { test, yes, no } = info.choice;
+    const fact = facts.findLast(f => f.selector === test.selector && f.binding === test.binding &&
+      (f.equal || f.value === test.value));
+    if (!fact) break;
+    info = fact.equal && fact.value === test.value ? yes : no;
+  }
+  return info;
+}
+
+export function typeBranches([target, name], [source], facts, resolvePath) {
+  const kind = name?.literal ?? name;
+  if (!target?.path || !families.has(kind)) return;
+  let kinds = source.kinds ?? [source.type];
+  // Другой обязательный член того же объекта может быть дискриминантом.
+  // Проверяем его до is, сохраняя все ещё возможные типы.
+  if (source.selector && source.kinds && facts && !source.unchecked) {
+    const owner = source.selector.slice(0, source.selector.lastIndexOf('.') + 1);
+    const tests = facts.filter(f => f.binding === source.binding && f.selector?.startsWith(owner) &&
+      f.selector !== source.selector && !f.selector.slice(owner.length).includes('.'));
+    if (tests.length) {
+      const guards = tests.map(f => ({ tail: 1, field: f.selector.slice(owner.length), equal: f.equal, value: f.value }));
+      const narrowed = resolvePath(source.path, 'kinds', source.selector, source.outcome, [...source.guards ?? [], ...guards]);
+      if (Array.isArray(narrowed)) {
+        const remaining = narrowed.filter(t => kinds.includes(t));
+        if (remaining.length) kinds = remaining;
+      }
+    }
+  }
+  const match = kinds.includes(kind) || kinds.includes('dynamic') && !source.excluded?.includes(kind);
+  return { path: target.path, yes: match ? [kind] : [], no: kinds.filter(type => type !== kind),
+    excluded: [...source.excluded ?? [], kind] };
+}
+
+function resolved(value) {
+  return Array.isArray(value) ? { type: 'dynamic', kinds: value } : { type: value ?? 'dynamic' };
+}
+
+export function branchResult({ yes, no }, [, left, right]) {
+  if (!yes.length || !no.length) return yes.length ? left : right;
+  const value = common([left, right]);
+  if (value.sources && value.type === 'array') return { ...value, joined: true };
+  if (value.type !== 'dynamic') return value;
+  const kinds = [...new Set([left, right].flatMap(x => x.checked ?? [x.type]))];
+  return { ...value, checked: kinds };
+}
 // Поля и позиции, которые задал сам оператор, известны полностью.
 // Литералы и словари остаются открытыми для проверки отсутствия ключа.
 export const object = fields => ({ type: 'object', fields: new Map(Object.entries(fields)), closed: true });
@@ -14,7 +101,8 @@ export function common(types, limit = { left: 2048 }, depth = 0) {
   if ((limit.left -= types.length) < 0 || depth > 64) return dynamic;
   const first = types[0];
   if (!first || types.some(x => x.type !== first.type)) return dynamic;
-  if (types.every(x => x === first || first.path && first.path === x.path && first.selector === x.selector)) return first;
+  if (types.every(x => x === first || first.path && first.path === x.path &&
+    first.selector === x.selector && first.outcome === x.outcome)) return first;
   if (types.some(x => x.path || x.sources)) {
     const sources = new Set();
     for (const x of types) for (const source of x.sources ?? [x]) {
@@ -46,18 +134,50 @@ export function common(types, limit = { left: 2048 }, depth = 0) {
   return { type: first.type };
 }
 
+// Один и тот же путь в полной и отфильтрованной истории имеет разные типы.
+// Двоеточие в сегменты пути не входит.
+export const projectionKey = (selector, outcome) => outcome === undefined ? selector : selector + ':' + outcome;
+
 // Для списка путей и автономных обработчиков сохраняем индекс 0. Анализатору
 // схемы отдельно передаём шаблон, где * отличает любой элемент от первого.
-export function typeResolver(resolvePath, paths) {
+export function typeResolver(resolvePath, paths, skipPath, variantPath) {
   const cache = new Map();
   const extend = (source, tail, selector = tail) => ({
     path: source.path + '.' + tail, selector: (source.selector ?? source.path) + '.' + selector,
+    outcome: source.outcome, ...(source.unchecked && { unchecked: true }),
   });
-  function project(source, parts = [], fail) {
+  function project(source, parts = [], fail, guards) {
     let current = source;
     for (let i = 0; i < parts.length; i++) {
-      if (current.sources) return common([...current.sources].map(x => project(x, parts.slice(i), fail)));
+      if (current.sources) {
+        let sources = [...current.sources];
+        // Две ветви if могут вернуть списки базовой модели и её подтипа.
+        // Для полей элемента сверяем только типы из этих источников.
+        if (current.joined && variantPath) {
+          const models = new Set();
+          const test = guards?.find(g => g.joined);
+          const applicable = [];
+          for (const item of sources) {
+            if (!item.path || item.unchecked) continue;
+            const ids = resolvePath?.(item.path, 'probe', item.selector, item.outcome,
+              test ? [{ field: test.field, value: test.value, equal: true, tail: 0 }] : undefined);
+            if (test && Array.isArray(ids) && ids.length) applicable.push(item);
+            if (Array.isArray(ids)) for (const id of ids) models.add(id);
+          }
+          if (applicable.length) sources = applicable;
+          if (models.size > 1) guards = [...guards ?? [], { tail: parts.length - i, models }];
+        }
+        return common(sources.map(x => project(x, parts.slice(i), fail, guards)));
+      }
       if (current.path) {
+        // После let или передачи аргумента к исходному пути обращаются
+        // под другим именем. Ограничение относится к прежнему префиксу.
+        const tail = parts.length - i;
+        if (current.checked) guards = [...guards ?? [], { tail, kinds: current.checked }];
+        if (current.guards?.length) {
+          const parents = current.guards.filter(g => g.kinds).map(g => ({ ...g, tail: g.tail + tail }));
+          if (parents.length) guards = [...guards ?? [], ...parents];
+        }
         current = extend(current, parts.slice(i).join('.'));
         break;
       }
@@ -71,22 +191,43 @@ export function typeResolver(resolvePath, paths) {
       current = current.fields?.get(name) ?? (index ? current.items?.[name] ?? current.element : undefined) ?? dynamic;
     }
     if (!current.path) return current;
-    const { path, selector = path } = current;
-    if (!cache.has(selector)) {
+    const { path, selector = path, outcome } = current;
+    const binding = current.binding ?? source.binding ?? (source.selector?.includes('.*') ? source : undefined);
+    // Кеш схемы общий, но непроверенные вхождения показываем по отдельности.
+    if (skipPath?.(path, selector)) {
       paths.add(path);
-      cache.set(selector, { path, selector, type: resolvePath?.(path, undefined, selector) ?? 'dynamic' });
+      return { path, selector, outcome, type: 'dynamic', unchecked: true };
     }
-    return cache.get(selector);
+    // У ссылки на само значение, в том числе в let и параметре функции,
+    // уже есть уточнённый тип. Общая схема пути шире него.
+    if (current.checked) return current;
+    // Ограничения конкретной ветви не должны попадать в общий кеш пути.
+    if (guards?.length) {
+      paths.add(path);
+      return { path, selector, outcome, guards, binding, ...resolved(resolvePath?.(path, undefined, selector, outcome, guards)) };
+    }
+    const key = projectionKey(selector, outcome);
+    if (!cache.has(key)) {
+      paths.add(path);
+      cache.set(key, { path, selector, outcome, ...resolved(resolvePath?.(path, undefined, selector, outcome)) });
+    }
+    const value = cache.get(key);
+    return binding ? { ...value, binding } : value;
   }
 
   function element(source) {
-    if (source.sources) return common([...source.sources].map(element));
+    if (source.sources) {
+      const item = common([...source.sources].map(element));
+      return source.joined && item.sources ? { ...item, joined: true } : item;
+    }
     return source.path ? { ...extend(source, '0', '*'), type: 'dynamic' } : source.element ?? dynamic;
   }
 
   function recordValue(source) {
     if (source.sources) return common([...source.sources].map(recordValue));
-    if (source.path && resolvePath?.(source.path, 'record', source.selector) === true) return project(element(source));
+    if (source.path && !source.unchecked && resolvePath?.(source.path, 'record', source.selector, source.outcome) === true) {
+      return project(element(source));
+    }
     return dynamic;
   }
 

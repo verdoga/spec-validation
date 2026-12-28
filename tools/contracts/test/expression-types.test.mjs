@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { analyzeSpec } from '../src/analysis.mjs';
 import { compileSpec } from '../src/compiler.mjs';
+import { analyzeBoundaries, parseFeature, simulate } from '../src/index.mjs';
 import {
   conditionPaths, evaluateCondition, expressionType, validateCondition, validateExpression,
 } from '../src/conditions.mjs';
@@ -16,6 +17,101 @@ const options = { resolvePath: name => ({
   'arg.rows.0.label': 'string', 'arg.rows.0.active': 'boolean',
   'arg.tuple': 'array', 'arg.tuple.0': 'string', 'arg.tuple.1': 'number',
 })[name] };
+
+test('if с is проверяет только достижимые типы и исполняет обе возможные ветви', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'spec-if-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'test.tsp'), `import "@spec-validation/contracts";
+    using Spec; namespace App;
+    model Batch { ids: string[]; }
+    const values = #{path: "arg.values"};
+    const isList = #{\`is\`: #[values, "array"]};
+    const positive = #{gt: #[#{count: values}, 0]};
+    const batch = #{gt: #[#{count: #{path:"arg.values.ids"}}, 0]};
+    @ensures(#{\`if\`: #[isList, positive, true]})
+    op single(values: Batch): void;
+    @ensures(#{\`if\`: #[isList, positive, batch]})
+    op mixed(values: Batch | string[]): void;
+    @ensures(#{\`if\`: #[isList, positive, #{gt: #[#{length: values}, 0]}]})
+    op many(values: string[]): void;
+    @ensures(#{\`if\`: #[isList, #{count: values}, true]})
+    op unreachableNumber(values: Batch): void;`);
+  const ir = await compileSpec({ root, entries: ['test.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const run = (op, value, expected) => {
+    const parsed = parseFeature(`Feature: Collections
+      Scenario: Choose a branch
+        When I call App.${op}(values=${JSON.stringify(value)}) as p
+        Then p is void`);
+    assert.deepEqual(parsed.diagnostics, []);
+    const result = simulate(ir, parsed.scenarios[0]);
+    assert.deepEqual(result.diagnostics.map(d => d.code), expected ? [expected] : []);
+    if (!expected) assert.equal(result.scenario.status, 'passed');
+  };
+  run('single', { ids: [] });
+  run('mixed', { ids: ['x'] });
+  run('mixed', ['x']);
+  run('mixed', [], 'POSTCONDITION_FAILED');
+  run('mixed', { ids: [] }, 'POSTCONDITION_FAILED');
+  run('many', ['x']);
+  run('unreachableNumber', { ids: [] });
+});
+
+test('уточнение типа в if не скрывает ошибки путей, формы и достижимых выражений', () => {
+  const value = path('arg.value'), is = { is: [value, 'array'] };
+  const count = v => ({ gt: [{ count: v }, 0] });
+  const check = (type, yes, no, expected, test = is) => {
+    const ir = { types: [
+      { id: 'Batch', kind: 'Model', properties: [{ name: 'ids', type: 'List' }] },
+      { id: 'List', kind: 'Array', element: 'string' },
+      { id: 'Either', kind: 'Union', variants: ['List', 'Batch'] },
+      { id: 'Several', kind: 'Union', variants: ['List', 'Batch', 'string'] },
+    ], operations: [{ id: 'run', parameters: [{ name: 'value', type }], returns: ['void'] }],
+    rules: [{ id: 'r', owner: 'run', kind: 'ensures', args: [{ if: [test, yes, no] }] }] };
+    const { diagnostics } = analyzeSpec(ir);
+    assert.deepEqual(diagnostics.map(d => d.code), expected ? [expected] : [], JSON.stringify(ir.rules));
+  };
+  const size = count(value), length = { gt: [{ length: value }, 0] };
+  check('Batch', size, true);
+  check('List', size, length);
+  check('Either', size, count(path('arg.value.ids')));
+  check('Either', size, size, 'condition.type');
+  check('Several', size, size, 'condition.type');
+  check('unknown', size, size, 'condition.type');
+  check('Either', length, true, 'condition.type');
+  check('Either', { count: value }, true, 'condition.type');
+  check('Either', count(path('arg.value.ids')), true, 'condition.path');
+  check('Either', true, { exists: path('arg.value.0') }, 'condition.path');
+  check('Batch', true, size, 'condition.type');
+  check('List', length, true, 'condition.type');
+  check('Batch', { missingOperator: value }, true, 'condition.operator');
+  check('Batch', { eq: [value] }, true, 'condition.arity');
+  check('Batch', { malformed: true, expression: true }, true, 'condition.shape');
+  check('Batch', count(path('arg.value.typo')), true, 'condition.path');
+  check('Batch', { let: ['b', value, count(path('b.typo'))] }, true, 'condition.path');
+  check('Batch', { let: ['n', 1, count(path('n'))] }, true, 'condition.type');
+  check('Batch', { let: ['n', 1, { if: [{ is: [path('n'), 'array'] }, count(path('n')), true] }] }, true);
+  check('Either', { let: ['alias', value, count(path('alias.ids'))] }, true, 'condition.path');
+  check('Batch', { is: [value, 'Missing'] }, true, 'condition.type');
+  check('Batch', size, true, 'condition.type', false);
+  check('Batch', size, true, 'condition.type', { is: [value, 'Batch'] });
+  check('Batch', size, true, 'condition.type', { is: [path('arg.value.ids'), 'array'] });
+});
+
+test('ветви if не меняют тип соседнего выражения и одноимённой внутренней переменной', () => {
+  const value = path('arg.value'), x = path('x');
+  const count = v => ({ gt: [{ count: v }, 0] });
+  const array = v => ({ is: [v, 'array'] });
+  const schema = { resolvePath: name => ({ 'arg.value': 'object', 'arg.rows': 'array', 'arg.rows.0': 'string' })[name] };
+  const safe = { let: ['x', value, { if: [array(x), count(x), true] }] };
+  assert.deepEqual(validateCondition(safe, schema), []);
+  const shadow = { let: ['x', rows, { if: [array(x), { forAll: [rows, 'x', count(x)] }, true] }] };
+  const sibling = { and: [safe, count(value)] };
+  for (const expr of [shadow, sibling]) {
+    assert.deepEqual(validateCondition(expr, schema).map(d => d.code), ['condition.type']);
+  }
+});
 
 test('квантор, let и параметры функции проецируются в путь элемента модели', () => {
   const fn = { name: 'active', params: ['row'], body: path('row.active') };
@@ -104,4 +200,181 @@ op save(rows: Order[]): void;`);
     const error = bad.diagnostics.find(d => d.code === 'condition.path');
     assert.match(error?.message ?? '', /arg\.rows\.0\.lines\.0\.quantitty/);
   }
+});
+
+async function compileBranches(t, body) {
+  const root = await mkdtemp(join(tmpdir(), 'spec-branches-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'test.tsp'), 'import "@spec-validation/contracts"; using Spec; namespace App;\n' + body);
+  const ir = await compileSpec({ root, entries: ['test.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  return ir;
+}
+
+function checkBranch(ir, call, result, code) {
+  const feature = parseFeature('Feature: Branches\nScenario: Choice\nWhen I call App.' +
+    call + ' as p\nThen p is ' + result);
+  assert.deepEqual(feature.diagnostics, []);
+  const run = simulate(ir, feature.scenarios[0]);
+  assert.deepEqual(run.diagnostics.map(d => d.code), code ? [code] : []);
+  if (!code) assert.equal(run.scenario.status, 'passed');
+  return run.scenario;
+}
+
+function checkExpression(ir, expr, expected) {
+  const rule = { ...ir.rules[0], args: [expr] };
+  const { diagnostics } = analyzeSpec({ ...ir, rules: [rule] });
+  assert.deepEqual(diagnostics.map(d => d.code), expected ? [expected] : [], JSON.stringify(expr));
+}
+
+test('if по локальному числу одинаково проверяется до вычисления и со схемой операции', async t => {
+  const ir = await compileBranches(t, `
+    const x = #{path:"x"};
+    const ok = #{\`if\`:#[#{\`is\`:#[x,"array"]}, #{gt:#[#{count:x},0]}, true]};
+    @ensures(#{let:#["x",1,ok]})
+    @ensures(#{let:#["x",#{add:#[1,2]},ok]})
+    op run():void;`);
+  checkBranch(ir, 'run()', 'void');
+  for (const { args: [expr] } of ir.rules) {
+    assert.deepEqual(validateCondition(expr), []);
+    assert.equal(evaluateCondition(expr), true);
+    const bad = structuredClone(expr);
+    bad.let[2].if[0].is[1] = 'number';
+    checkExpression(ir, bad, 'condition.type');
+    assert.deepEqual(validateCondition(bad).map(d => d.code), ['condition.type']);
+  }
+});
+
+test('каждое достижимое сравнение требует двух строк или двух чисел', async t => {
+  const ir = await compileBranches(t, `
+    model Marker {}
+    const x = #{path:"arg.x"};
+    @ensures(#{\`if\`:#[#{\`is\`:#[x,"object"]},true,
+      #{\`if\`:#[#{\`is\`:#[x,"string"]},#{ge:#[x,"a"]},#{gt:#[x,0]}]}]})
+    op run(x:int32 | string | Marker):void;`);
+  for (const value of ['1', '"ab"', '{}']) checkBranch(ir, 'run(x=' + value + ')', 'void');
+  checkBranch(ir, 'run(x=0)', 'void', 'POSTCONDITION_FAILED');
+  const x = path('arg.x'), guard = test => ({ if: [{ is: [x, 'object'] }, true, test] });
+  for (const op of ['lt', 'le', 'gt', 'ge']) {
+    checkExpression(ir, guard({ [op]: [x, 0] }), 'condition.type');
+    checkExpression(ir, guard({ [op]: ['a', x] }), 'condition.type');
+    checkExpression(ir, guard({ [op]: [x, x] }));
+  }
+});
+
+test('уточнённый тип аргумента сохраняется в let и в параметре функции', async t => {
+  const ir = await compileBranches(t, `
+    const x = #{path:"arg.x"};
+    const valid = #{gt:#[#{count:#{path:"v"}},0]};
+    @ensures(#{\`if\`:#[#{\`is\`:#[x,"array"]},#{let:#["v",x,valid]},true]})
+    @ensures(#{define:#[#{name:"check",params:#["v"],body:valid},
+      #{\`if\`:#[#{\`is\`:#[x,"array"]},#{call:#["check",x]},true]}]})
+    op run(x:string[] | string):void;`);
+  checkBranch(ir, 'run(x=["a"])', 'void');
+  checkBranch(ir, 'run(x="a")', 'void');
+  checkBranch(ir, 'run(x=[])', 'void', 'POSTCONDITION_FAILED');
+  for (const { args: [expr] } of ir.rules) {
+    checkExpression(ir, JSON.parse(JSON.stringify(expr).replace('"count"', '"length"')), 'condition.type');
+  }
+});
+
+test('два квантора над одним filter независимо уточняют item и сохраняют границу', async t => {
+  const ir = await compileBranches(t, `
+    const x = #{path:"item"};
+    const xs = #{path:"xs"};
+    @ensures(#{let:#["xs",#{filter:#[#{path:"arg.x"},true]},
+      #{forAll:#[xs,#{\`if\`:#[#{\`is\`:#[x,"string"]},
+        #{forAll:#[xs,#{\`if\`:#[#{\`is\`:#[x,"array"]},#{gt:#[#{count:x},0]},true]}]},true]}]}]})
+    op run(x:(int32[] | string)[]):void;`);
+  const scenario = checkBranch(ir, 'run(x=[[1],"s"])', 'void');
+  checkBranch(ir, 'run(x=[[],"s"])', 'void', 'POSTCONDITION_FAILED');
+  checkBranch(ir, 'run(x=[[]])', 'void');
+  const boundaries = analyzeBoundaries(ir, [scenario]);
+  assert.deepEqual(boundaries.unsupported, []);
+  const points = boundaries.points.filter(p => p.path === 'item');
+  assert.deepEqual(points.map(p => p.value), [-1, 0, 1]);
+  assert.deepEqual(points.map(p => p.evidence.length), [0, 0, 1]);
+  const bad = JSON.parse(JSON.stringify(ir.rules[0].args[0]).replace('"count"', '"length"'));
+  checkExpression(ir, bad, 'condition.type');
+});
+
+test('is учитывает проверенное поле варианта через функцию, let и выбор позиции кортежа', async t => {
+  const ir = await compileBranches(t, `
+    model Numbered { tag:"numbered"; code:int32; }
+    model Named { tag:"named"; code:string | { label:string }; }
+    model Entry { scope:"single"; data:Numbered | Named; }
+    const key = #{name:"key", params:#["x"], body:#{\`if\`:#[
+      #{eq:#[#{path:"x.scope"}, "single"]}, #[#{path:"x.data.tag"}], #["other"]
+    ]}};
+    const code = #{path:"entry.data.code"};
+    const named = #{\`if\`:#[#{\`is\`:#[code,"object"]},true,#{eq:#[#{indexOf:#[code,"a"]},0]}]};
+    const accept = #{name:"accept", params:#["entry"], body:#{let:#["keyParts",
+      #{call:#["key",#{path:"entry"}]},
+      #{and:#[
+        #{eq:#[#{path:"entry.scope"},"single"]},
+        #{\`if\`:#[#{eq:#[#{path:"keyParts.0"},"numbered"]},true,named]}
+      ]}
+    ]}};
+    @ensures(#{define:#[key,#{define:#[accept,#{forAll:#[#{path:"arg.rows"},#{call:#["accept",#{path:"item"}]}]}]}]})
+    op check(rows:Entry[]):void;`);
+  const check = (tag, code, error) => {
+    const rows = [{ scope: 'single', data: { tag, code } }];
+    checkBranch(ir, 'check(rows=' + JSON.stringify(rows) + ')', 'void', error);
+  };
+  check('numbered', 2);
+  check('named', { label: 'x' });
+  check('named', 'abc');
+  check('named', 'bcd', 'POSTCONDITION_FAILED');
+  const code = path('item.data.code'), tag = path('item.data.tag');
+  const named = { if: [{ is: [code, 'object'] }, true, { eq: [{ indexOf: [code, 'a'] }, 0] }] };
+  const when = (test, other = named) => ({ if: [test, true, other] });
+  const byTag = when({ eq: [tag, 'numbered'] });
+  const verify = (expr, expected = ['condition.type'], types = ir.types) => {
+    const rule = { ...ir.rules[0], args: [{ forAll: [rows, expr] }] };
+    assert.deepEqual(analyzeSpec({ ...ir, types, rules: [rule] }).diagnostics.map(d => d.code), expected);
+  };
+  verify(byTag, []);
+  verify(named);
+  verify(when({ eq: [tag, 'named'] }));
+  verify(when({ eq: [path('item.scope'), 'numbered'] }));
+  verify(when({ eq: [tag, 'numbered'] }, { forAll: [rows, named] }));
+  const optional = ir.types.map(t => t.id !== 'App.Numbered' ? t : { ...t,
+    properties: t.properties.map(f => f.name === 'tag' ? { ...f, optional: true } : f) });
+  verify(byTag, ['condition.type'], optional);
+});
+
+test('if объединяет массив подтипа и необязательный массив базовой модели', async t => {
+  const ir = await compileBranches(t, `
+    model Base { n:int32; }
+    model Label extends Base { kind:"text"; label:string; }
+    model Failure { backup?:Base[]; }
+    model Other { label:string; }
+    const failed = #{\`is\`:#[#{path:"result"},"object"]};
+    const backup = #{path:"result.backup"};
+    const rows = #{\`if\`:#[failed,#{\`if\`:#[#{exists:backup},backup,#[]]},#{path:"result"}]};
+    const valid = #{forAll:#[rows,#{gt:#[#{length:#{path:"item.label"}},0]}]};
+    @ensures(valid)
+    @ensures(#{\`if\`:#[failed,true,valid]})
+    op read():Label[] | Failure;
+    @ensures(#{forAll:#[rows,#{\`if\`:#[
+      #{eq:#[#{path:"item.kind"},"special"]}, #{gt:#[#{path:"item.weight"},0]}, true
+    ]}]})
+    op grouped():(Label | { kind:"special"; weight:int32; n:int32; })[] | Failure;
+    op other():Other[] | Failure;`);
+  checkBranch(ir, 'read()', 'App.Label[] = [{"n":1,"kind":"text","label":"ok"}]');
+  checkBranch(ir, 'read()', 'App.Failure = {}');
+  checkBranch(ir, 'read()', 'App.Failure = {"backup":[{"$type":"App.Label","n":1,"kind":"text","label":"ok"}]}');
+  checkBranch(ir, 'read()', 'App.Failure = {"backup":[{"n":1}]}', 'CONDITION_UNKNOWN');
+  checkBranch(ir, 'read()', 'App.Failure = {"backup":[{"n":1,"label":"ok"}]}', 'RESULT_VALUE');
+  const single = ir.rules.find(r => r.owner === 'App.read' && r.args[0].forAll);
+  const verify = (rule, path) => {
+    const diagnostics = analyzeSpec({ ...ir, rules: [rule] }).diagnostics;
+    assert.ok(diagnostics.some(d => d.code === 'condition.path' && d.message.includes(path)), JSON.stringify(diagnostics));
+  };
+  verify({ ...single, owner: 'App.other' }, 'result.backup.0.label');
+  const nested = ir.rules.find(r => r.owner === 'App.read' && r.args[0].if);
+  verify({ ...nested, args: JSON.parse(JSON.stringify(nested.args).replaceAll('result.backup', 'result.typo')) }, 'result.typo');
+  const grouped = ir.rules.find(r => r.owner === 'App.grouped');
+  verify({ ...grouped, args: JSON.parse(JSON.stringify(grouped.args).replace('item.weight', 'item.missing')) }, 'result.0.missing');
 });

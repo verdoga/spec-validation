@@ -1,6 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { analyzeSpec } from '../src/analysis.mjs';
 import { simulate } from '../src/trace.mjs';
+
+test('forEach обходит общие ветви и циклы объединений без рекурсии', t => {
+  const layers = 5000;
+  const ids = { name: 'ids', type: 'List' };
+  const types = [
+    { id: 'List', kind: 'Array', element: 'string' },
+    { id: 'Batch', kind: 'Model', properties: [ids] },
+    { id: 'Entry', kind: 'Union', variants: ['Entry', 'Batch'] },
+  ];
+  let previous = ['Entry', 'Batch'];
+  for (let i = 0; i < layers; i++) {
+    const next = ['L' + i, 'R' + i];
+    for (const id of next) types.push({ id, kind: 'Union', variants: previous });
+    previous = next;
+  }
+  const ir = { types, operations: [
+    { id: 'run', parameters: [{ name: 'data', type: previous[0] }], returns: ['void'] },
+    { id: 'save', parameters: [{ name: 'key', type: 'string' }], returns: ['void'] },
+  ], rules: [{ id: 'r', owner: 'run', kind: 'call', args: ['S.save', 'save',
+    { forEach: 'arg.data.ids', parameter: 'save::parameters.key' }] }] };
+  const start = performance.now();
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  t.diagnostic(layers + ' уровней за ' + Math.round(performance.now() - start) + ' мс');
+  types.push({ id: 'Bad', kind: 'Model', properties: [{ ...ids, optional: true }] });
+  types[2].variants.push('Bad');
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['call.collection']);
+});
 
 test('тысячи равных результатов сохраняют отдельные источники вплоть до конца трассы', t => {
   const count = 3000;

@@ -13,6 +13,16 @@ import { orderCache } from './expression-time.mjs';
 import { observeTiming, timingEdges, timingFailures, timingPolicy, verifyTiming } from './timing.mjs';
 
 const emptyHits = () => Object.fromEntries(metrics.map(key => [key, []]));
+// Один узел условия может исполниться много раз внутри цикла или функции.
+// Храним значения обеих сторон в пределах конкретного правила и вызова.
+class ComparedValues extends Map {
+  add(expression, left, right) {
+    let values = this.get(expression);
+    if (!values) this.set(expression, values = [new Set(), new Set()]);
+    values[0].add(left);
+    values[1].add(right);
+  }
+}
 const rejectable = new Set([
   'PRECONDITION_FAILED', 'POSTCONDITION_FAILED', 'INVARIANT_FAILED',
   'TRANSITION_FORBIDDEN', 'CALL_FORBIDDEN', 'RESOURCE_REUSED', 'WAIT_REQUIRED',
@@ -283,7 +293,7 @@ function execute(runtime, item, graph, observations, change) {
     if (expr === undefined) return true;
     const ctx = call.context;
     let value;
-    const observed = observations && new Set();
+    const observed = observations && (call.comparisons?.get(rule.id) ?? new ComparedValues());
     try { value = evaluateCondition(expr, { ...ctx, state: ctx[phase],
       trace: phase === 'new' ? afterTrace : trace, complete: true, [orderCache]: eventIndex }, observed); }
     catch (e) { stop('INVALID_CONDITION', e.message, call.step, rule); }
@@ -294,8 +304,7 @@ function execute(runtime, item, graph, observations, change) {
     if (value === null) stop('CONDITION_UNKNOWN', 'Недостаточно данных для ' + rule.id, call.step, rule);
     if (observations) {
       call.comparisons ??= new Map();
-      if (!call.comparisons.has(rule.id)) call.comparisons.set(rule.id, observed);
-      else for (const comparison of observed) call.comparisons.get(rule.id).add(comparison);
+      call.comparisons.set(rule.id, observed);
     }
     hit('conditions', rule.id);
     if (hasBranches(rule)) hit('branches', branchId(rule, value));

@@ -1,3 +1,5 @@
+import {impactCounts} from "./impact-counts.mjs";
+
 // Оценка размера повторяемых элементов JSON без разворачивания всех путей.
 const bytes = value => Buffer.byteLength(JSON.stringify(value)) + 1;
 const names = rows => rows.map(row => row.id);
@@ -19,6 +21,15 @@ function pathTo({id:operation, path}, lazy) {
   // раскрытой строки оставляем только дерево кратчайших путей и строим
   // запрошенный массив при чтении, не удерживая остальные массивы.
   return lazy ? {operation, get steps() { return stepsTo(path); }} : {operation, steps:stepsTo(path)};
+}
+
+// Ребро к владельцу действует только для правила в начале пути. В общем
+// графе прямых зависимостей выделяем такой старт в отдельную вершину.
+function directRoot(node) {
+  if (!node.rule || node.operation) return node;
+  const structural = node.structural.slice();
+  for (const {edge, to} of node.edges) if (edge.kind === "owner") structural.push(to);
+  return {structural};
 }
 
 // Оба представления построены на одном индексе. Вершина получает метку
@@ -84,7 +95,22 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     if (rule.flow) chains++;
   }
 
-  function traverse(root, paths = false) {
+  function directOperations(root) {
+    queue[0] = directRoot(root);
+    let tail = 1;
+    root.direct = stamp;
+    for (let i=0; i<tail; i++) {
+      const current = queue[i];
+      if (current.operation) { direct.push(current); continue; }
+      for (const next of current.structural) {
+        if (next.direct === stamp) continue;
+        next.direct = stamp;
+        queue[tail++] = next;
+      }
+    }
+  }
+
+  function traverse(root, paths = false, unseenOnly = false) {
     stamp++;
     affected.length = direct.length = touched.length = scenarios.length = directScenarios.length = 0;
     conditions = transitions = chains = 0;
@@ -107,7 +133,7 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
       for (const arc of current.edges) {
         if (arc.rule) touch(arc.rule);
         const next = arc.to;
-        if (next.seen === stamp) continue;
+        if (next.seen === stamp || unseenOnly && next.seen) continue;
         if (!next.seen && next.operation) used.operations.push(next.id);
         next.seen = stamp;
         if (paths) next.path = {edge:arc.edge, previous:current.path};
@@ -117,23 +143,7 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     }
     // Прямые пользователи определяются только сигнатурами и владельцем
     // исходного правила. От операции дальше по структуре не идём.
-    queue[0] = root;
-    tail = 1;
-    root.direct = stamp;
-    for (let i=0; i<tail; i++) {
-      const current = queue[i];
-      if (current.operation) { direct.push(current); continue; }
-      for (const next of current.structural) {
-        if (next.direct === stamp) continue;
-        next.direct = stamp;
-        queue[tail++] = next;
-      }
-      if (current === root && current.rule) for (const {edge,to} of current.edges) {
-        if (edge.kind !== "owner" || to.direct === stamp) continue;
-        to.direct = stamp;
-        queue[tail++] = to;
-      }
-    }
+    if (!unseenOnly) directOperations(root);
     for (const op of affected) {
       // Собственные правила дают контекст, но не открывают путь к соседям.
       for (const rule of op.context) touch(rule);
@@ -157,17 +167,25 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     return {size, counts};
   }
 
-  function walk(key) {
-    let node = vertex(key);
+  function summary(node, unresolved) {
     const prefix = [];
     // У поля или производного типа с одним структурным выходом меняются
     // лишь имя цели и длина пути до каждой операции. Останавливаемся до
     // правил (особый переход к владельцу), ветвлений и при замыкании цикла.
-    while (!node.summary && !node.pending && !node.operation && !node.rule &&
-      node.edges.length === 1 && node.structural.length === 1 && !node.edges[0].to.rule) {
+    while (!node.summary && !node.pending && !unresolved?.has(node) && !node.operation && !node.rule &&
+      node.edges.length === 1 && node.structural.length === 1 && !node.edges[0].rule && !node.edges[0].to.rule) {
       node.pending = true;
       prefix.push(node);
       node = node.edges[0].to;
+    }
+    // В пакете переиспользуем готовую сводку или считаем вершину без
+    // выходов. До неизвестного разветвления или цикла идём лишь один раз.
+    if (unresolved && !node.summary && node.edges.length) {
+      for (const source of prefix) {
+        source.pending = false;
+        unresolved.add(source);
+      }
+      return;
     }
     node.summary ??= traverse(node);
     while (prefix.length) {
@@ -178,6 +196,29 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
       node = source;
     }
     return node.summary;
+  }
+
+  const walk = key => summary(vertex(key));
+
+  function batch(keys) {
+    const counts = new Array(keys.length), roots = [], positions = [], unresolved = new Set();
+    // Для used и visited сохраняем порядок первых посещений в ширину.
+    // Из уже посещённой вершины все выходы тоже были пройдены.
+    for (let i = 0; i < keys.length; i++) {
+      const root = vertex(keys[i]), cached = summary(root, unresolved);
+      if (cached) {
+        counts[i] = {...cached.counts};
+        continue;
+      }
+      if (!root.seen) traverse(root, false, true);
+      roots.push(root);
+      positions.push(i);
+    }
+    if (roots.length) {
+      const rest = impactCounts(roots, directRoot);
+      for (let j = 0; j < roots.length; j++) counts[positions[j]] = rest[j];
+    }
+    return counts;
   }
 
   function details(target, key = target) {
@@ -195,5 +236,5 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     const node = vertices.get(edge.source);
     return node.seen || node.summary || (edge.kind !== "state" && (node.viaMember?.seen || node.viaMember?.summary));
   };
-  return {walk, details, used, visited};
+  return {walk, batch, details, used, visited};
 }

@@ -1,12 +1,18 @@
 import { issue, primitive, record, roots, validName, validPath, valueType } from './expression-values.mjs';
-import { checkSignature, historyOps, operands, orderOps, stateOps, temporalOps } from './expression-operators.mjs';
-import { array, common, dynamic, typeResolver } from './expression-types.mjs';
+import {
+  allowed, checkSignature, historyOps, operands, operation, orderOps, stateOps, temporalOps,
+} from './expression-operators.mjs';
+import { array, branchResult, common, dynamic, equality, selectValue, typeBranches, typeResolver } from './expression-types.mjs';
 
-export function inspect(expr, options = {}, predicate = false) {
+export function inspect(expr, options = {}, predicate = false, visitor) {
   const diagnostics = [], paths = new Set();
-  const { project, element, result } = typeResolver(options.resolvePath, paths);
+  const { project, element, result } = typeResolver(options.resolvePath, paths, options.skipPath, options.variantPath);
   let nodes = 2048, work = 100000;
+  // При сборе границ интересны только достижимые специализации тела
+  // функции. Синтаксис и типы проверяются и при первом общем обходе.
+  let suppressed = 0, shifted = 0;
   function check(x, path, depth, scope, literal = false, expanded = false) {
+    const before = diagnostics.length;
     const fail = (message, code = 'condition.shape') => {
       diagnostics.push(issue(code, path, message));
       return dynamic;
@@ -47,8 +53,27 @@ export function inspect(expr, options = {}, predicate = false) {
     if (op === 'path') {
       if (!validPath(value)) return invalid();
       const [root, ...parts] = value.split('.');
-      if (scope.vars.has(root)) return project(scope.vars.get(root), parts, fail);
-      return roots.has(root) ? project({ path: value }) : invalid();
+      const variable = scope.vars.get(root);
+      if (!variable && !roots.has(root)) return invalid();
+      let guards = scope.guards?.filter(g => g.variable === variable && value.startsWith(g.path + '.'))
+        .map(g => ({ tail: value.slice(g.path.length + 1).split('.').length, kinds: g.kinds }));
+      const selected = selectValue(variable, scope.facts);
+      if (selected?.joined && scope.facts) {
+        const test = scope.facts.findLast(f => f.variable === selected && f.equal);
+        if (test) guards = [...guards ?? [], { joined: true, field: test.field, value: test.value }];
+      }
+      const current = variable ? project(selected, parts, fail, guards) : project({ path: value }, [], fail, guards);
+      const info = visitor && selected && !suppressed ? visitor.bind(current, selected, parts) : current;
+      // Даже в недостижимой ветви проверяем адрес по исходной схеме.
+      // У независимой локальной константы тип не зависит от этой схемы.
+      if (scope.unreachable && (info.path || info.sources ||
+          scope.unreachable.some(g => g.variable === variable && g.path === value))) {
+        return { ...info, type: 'dynamic', kinds: undefined, checked: undefined, excluded: undefined };
+      }
+      const guard = scope.guards?.findLast(g => g.variable === variable && g.path === value);
+      if (!guard) return info;
+      const { kinds, excluded } = guard;
+      return { ...info, type: kinds.length === 1 ? kinds[0] : 'dynamic', kinds, checked: kinds, excluded };
     }
     if (stateOps.has(op)) {
       if (!validPath(value) || !value.includes('.')) return invalid();
@@ -82,16 +107,37 @@ export function inspect(expr, options = {}, predicate = false) {
       // Сначала проверяем даже неиспользуемое тело. При вызове уточняем
       // параметры по аргументам. Рекурсивное ребро статически не разворачиваем.
       fn.apply = (inputs, repeat) => {
-        if (fn.active || repeat && !params.length) return fn.returns;
+        if (fn.active) {
+          fn.recursive = true;
+          if (fn.inputs && !suppressed) {
+            fn.inputs.forEach((param, i) => {
+              if (visitor.advance(param, inputs[i])) fn.changed = true;
+            });
+          }
+          return fn.returns;
+        }
+        if (repeat && !params.length && !visitor) return fn.returns;
         fn.active = true;
         const vars = new Map(scope.vars);
-        params.forEach((key, i) => vars.set(key, inputs[i] ?? dynamic));
-        const type = check(body, path + '.define[0].body', depth + 1, { ...nested, vars }, false, expanded || repeat);
+        if (visitor && fn.recursive && !suppressed) {
+          fn.inputs = inputs.map(visitor.repeated);
+        }
+        params.forEach((key, i) => vars.set(key, fn.inputs?.[i] ?? inputs[i] ?? dynamic));
+        // При смене типа параметра повторно проверяем достижимость ветвей
+        // is в том же бюджете. Рекурсивное ребро не раскрываем.
+        let type;
+        do {
+          fn.changed = false;
+          type = check(body, path + '.define[0].body', depth + 1, { ...nested, vars }, false, expanded || repeat);
+        } while (fn.changed && diagnostics.length === before);
+        fn.inputs = undefined;
         fn.active = false;
         return type;
       };
+      suppressed++;
       fn.returns = fn.apply([], false);
-      if (diagnostics.length) return dynamic;
+      suppressed--;
+      if (diagnostics.length !== before) return dynamic;
       return child(value[1], '.define[1]', nested);
     }
     if (op === 'call') {
@@ -100,31 +146,90 @@ export function inspect(expr, options = {}, predicate = false) {
       if (!fn) return fail('Неизвестная функция', 'condition.operator');
       if (value.length !== fn.params.length + 1) return arity();
       const inputs = value.slice(1).map((arg, i) => child(arg, '.call[' + (i + 1) + ']'));
-      return diagnostics.length ? dynamic : fn.apply(inputs, true);
+      return diagnostics.length !== before ? dynamic : fn.apply(inputs, true);
     }
 
     const parsed = operands(op, value, fail);
     if (!parsed.args) return dynamic;
     const { args, unary, names } = parsed;
     const inputs = [];
+    let branches, accumulator;
     for (let i = 0; i < args.length && nodes > 0 && work > 0; i++) {
       let binding = scope, index = i;
+      const test = i && (op === 'if' ? inputs[0].test : op === 'and' && inputs[i - 1].test);
+      if (test) binding = { ...scope, facts: [...scope.facts ?? [], { ...test, equal: op === 'and' || i === 1 }] };
+      if (op === 'if' && i && branches) {
+        const kinds = i === 1 ? branches.yes : branches.no;
+        const variable = scope.vars.get(branches.path.split('.', 1)[0]);
+        const guard = { path: branches.path, variable, kinds, excluded: i === 2 ? branches.excluded : undefined };
+        binding = kinds.length ? { ...scope, guards: [...scope.guards ?? [], guard] }
+          : { ...scope, unreachable: [...scope.unreachable ?? [], guard], guards: undefined, facts: undefined };
+      }
       if (names && i === args.length - 1) {
-        const vars = new Map(scope.vars).set(names[0], element(inputs[0]));
-        if (names.length === 2) vars.set(names[1], inputs[1]);
+        // Два обхода одного filter могут получить один объект описания
+        // элемента. Их локальные переменные обозначают разные значения.
+        const item = { ...element(inputs[0]), binding: {} };
+        const vars = new Map(scope.vars).set(names[0],
+          visitor && !suppressed ? visitor.bind(item, inputs[0], ['*']) : item);
+        if (names.length === 2) {
+          accumulator = visitor && !suppressed ? visitor.accumulator(inputs[1]) : inputs[1];
+          vars.set(names[1], accumulator);
+        }
         binding = { ...scope, vars };
         index = value.length - 1;
       }
-      inputs.push(child(args[i], '.' + op + (unary ? '' : '[' + index + ']'), binding));
+      if (binding.unreachable) suppressed++;
+      if (temporalOps.has(op)) shifted++;
+      const suffix = '.' + op + (unary ? '' : '[' + index + ']');
+      let input = child(args[i], suffix, binding);
+      while (visitor && accumulator && !suppressed && diagnostics.length === before &&
+             visitor.advance(accumulator, input)) {
+        input = check(args[i], path + suffix, depth + 1, binding, false, true);
+      }
+      inputs.push(input);
+      if (temporalOps.has(op)) shifted--;
+      if (binding.unreachable) suppressed--;
+      if (op === 'if' && !i && args[0]?.is) branches = inputs[0].branches;
     }
-    if (inputs.length !== args.length || diagnostics.length) return dynamic;
+    if (inputs.length !== args.length || diagnostics.length !== before) return dynamic;
     const wrong = (message, code = 'condition.type') => fail(message, code);
-    const type = checkSignature(op, args, inputs.map(info => info.type), options, wrong);
-    return result(op, type, inputs, args, wrong);
+    // Варианты, оставшиеся после is, должны подходить оператору в каждой
+    // достижимой ветви, даже если их общий тип — dynamic.
+    let descriptor;
+    const types = inputs.map((info, i) => {
+      if (!info.checked) return info.type;
+      descriptor ??= operation(op);
+      const expected = descriptor.args[descriptor.variadic ? 0 : i];
+      if (info.type === 'dynamic' && info.excluded?.includes(expected)) {
+        wrong('В этой ветви у ' + op + ' исключён тип ' + expected);
+        return info.type;
+      }
+      return info.checked.find(kind => !allowed(expected, kind)) ?? info.type;
+    });
+    const type = checkSignature(op, args, types, options, wrong, inputs);
+    // Литералы и вычисленные значения локальных переменных известны
+    // также при автономной проверке перед вычислением, без схемы TypeSpec.
+    if (op === 'is' && (inputs[0].type !== 'dynamic' || options.resolvePath && !scope.unreachable)) {
+      return { type, branches: typeBranches(args, inputs, scope.facts, options.resolvePath) };
+    }
+    if (op === 'filter' && options.refineFilter && diagnostics.length === before) {
+      return array(options.refineFilter(element(inputs[0]), names[0], args[1], wrong));
+    }
+    let info = branches ? branchResult(branches, inputs) : result(op, type, inputs, args, wrong);
+    if (options.variantPath && !scope.unreachable) {
+      if (op === 'eq') info = { ...info, test: equality(args, inputs, scope.vars) };
+      if (op === 'if' && inputs[0].test?.selector) {
+        info = { ...info, choice: { test: inputs[0].test, yes: inputs[1], no: inputs[2] } };
+      }
+    }
+    if (visitor && !suppressed && !diagnostics.length) {
+      return visitor.operation({ op, expr: x, path, args, inputs, info, branches, accumulator, shifted: shifted > 0 });
+    }
+    return info;
   }
   const info = check(expr, '$', 0, { vars: new Map(), functions: new Map() });
   const { type } = info;
-  if (predicate && !diagnostics.length && type !== 'boolean' && type !== 'dynamic') {
+  if (predicate && !diagnostics.length && (info.checked ?? [type]).some(t => !allowed('boolean', t))) {
     diagnostics.push(issue('condition.type', '$', 'Ожидалось логическое условие'));
   }
   return { type, info, diagnostics, paths: [...paths] };

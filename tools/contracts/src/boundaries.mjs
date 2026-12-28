@@ -2,24 +2,20 @@ import { predicate } from './coverage.mjs';
 import { evaluateCondition } from './conditions.mjs';
 import { inspect } from './expression-check.mjs';
 import { createSimulator } from './trace.mjs';
-import { integerRange } from './trace-types.mjs';
+import { arrayType, integerRange } from './trace-types.mjs';
+import { boundaryExpressions, integral } from './boundary-expressions.mjs';
 import { boundaryFields } from './boundary-fields.mjs';
 import { stringDomain } from './string-domain.mjs';
-import { adjacentInteger, compareNumbers, isNumeric, parseInteger } from './exact.mjs';
+import { adjacentInteger, compareNumbers, isNumeric, numberKey, parseInteger } from './exact.mjs';
 
-const relations = { lt: 'gt', le: 'ge', gt: 'lt', ge: 'le', eq: 'eq', ne: 'ne' };
 const measures = {
   minValue: 'value', minValueExclusive: 'value', maxValue: 'value', maxValueExclusive: 'value',
   minItems: 'items', maxItems: 'items', minLength: 'length', maxLength: 'length',
 };
-const temporal = new Set(['always', 'eventually', 'next', 'until']);
 const numberType = /^(?:u?int\d+|integer|safeint|float\d*|decimal\d*|numeric)$/;
-const integral = /^(?:u?int\d+|integer|safeint)$/;
 const numberId = n => n?.$integer ?? n;
 const thresholdOf = (schema, key) => schema.exactBounds?.[key] === undefined
   ? schema[key] : parseInteger(schema.exactBounds[key]);
-const read = (object, path) => path.split('.').reduce((value, k) =>
-  value != null && Object.hasOwn(value, k) ? value[k] : undefined, object);
 
 // Соседние числа JSON. Для дробных порогов целого аргумента сам порог недоступен.
 function neighbor(value, direction, discrete) {
@@ -38,25 +34,6 @@ function neighbor(value, direction, discrete) {
   return view.getFloat64(0);
 }
 
-function comparisons(expr, callback, pointer = '$', shifted = false) {
-  if (!expr || typeof expr !== 'object') return;
-  for (const [operator, args] of Object.entries(expr)) {
-    if (operator === 'literal') continue;
-    if (Object.hasOwn(relations, operator) && Array.isArray(args)) {
-      for (const [i, side] of args.entries()) {
-        const path = side?.path ?? side?.count?.path;
-        const other = args[1 - i];
-        const threshold = typeof other?.integer === 'string' ? parseInteger(other.integer) : other?.literal ?? other;
-        if (typeof path === 'string' && isNumeric(threshold)) {
-          callback({ expr, path, pointer, threshold, shifted,
-            measure: side.path ? 'value' : 'items', operator: i ? relations[operator] : operator });
-        }
-      }
-    }
-    comparisons(args, callback, pointer + '.' + operator, shifted || temporal.has(operator));
-  }
-}
-
 function shape(types, field) {
   const chain = [field], visited = new Set();
   for (let t = types.get(field.type); t && !visited.has(t); t = types.get(t.base)) {
@@ -71,7 +48,7 @@ function shape(types, field) {
     return { field, chain, finite, measure: 'value', base: finite.every(Number.isInteger) ? 'integer' : 'numeric' };
   }
   const base = [field.type, ...chain.slice(1).map(t => t.id), chain.at(-1)?.base].find(id => numberType.test(id));
-  const measure = base ? 'value' : chain.some(t => t.kind === 'Array') ? 'items'
+  const measure = base ? 'value' : arrayType(field.type) || chain.some(t => t.kind === 'Array' || t.kind === 'Tuple') ? 'items'
     : field.type === 'string' || chain.some(t => t.id === 'string' || t.base === 'string') ? 'length' : undefined;
   return { field, chain, base, measure };
 }
@@ -100,6 +77,15 @@ function finiteStatus(info, index, size) {
 }
 
 function unavailable(shape, n, index) {
+  if (shape.alternatives) {
+    let reason = 'outside-type';
+    for (const option of shape.alternatives) {
+      const error = unavailable(option, n, index);
+      if (!error) return;
+      if (error !== 'outside-type') reason = error;
+    }
+    return reason;
+  }
   const { field, chain, measure, finite } = shape;
   const range = integerRange(shape.base, true);
   if (range && (compareNumbers(n, range[0]) < 0 || compareNumbers(n, range[1]) > 0)) return 'outside-type';
@@ -116,6 +102,7 @@ function unavailable(shape, n, index) {
     return;
   }
   if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) return 'outside-type';
+  if (chain[1]?.kind === 'Tuple' && n !== chain[1].elements.length) return 'outside-type';
   if (finite) return finiteStatus(shape, index, n);
   const [min, max] = measure === 'items' ? ['minItems', 'maxItems'] : ['minLength', 'maxLength'];
   return chain.some(t => n < t[min] || n > t[max]) ? 'outside-type' : undefined;
@@ -123,13 +110,15 @@ function unavailable(shape, n, index) {
 
 // Для каждой точки нужны только предпосылки, которым достаточно значения
 // одного пути. Номер правила сохраняет порядок отказов и короткого замыкания.
-function conditions(rules, pathsByRule) {
+function conditions(rules, analyze) {
   const entries = [], required = new Map(), constants = [];
   for (const [position, rule] of rules.entries()) {
     const condition = predicate(rule);
     if (condition === undefined) continue;
-    const paths = pathsByRule.get(rule);
-    const entry = { rule, position, condition, paths };
+    const result = analyze(rule, condition);
+    if (!result) continue;
+    const { paths, comparisons } = result;
+    const entry = { rule, position, condition, paths, comparisons };
     entries.push(entry);
     if (rule.kind !== 'requires' || paths.length > 1) continue;
     if (!paths.length) constants.push(entry);
@@ -140,8 +129,8 @@ function conditions(rules, pathsByRule) {
   }
 
   function unreachable(entry, comparison, value) {
-    const { path, expr, measure } = comparison;
-    if (measure !== 'value') return;
+    const { reference: path, expr, measure } = comparison;
+    if (measure !== 'value' || !path) return;
     const { rule, position, condition, paths } = entry;
     const context = path.split('.').reduceRight((child, key) => ({ [key]: child }), value);
     const first = rule.kind === 'requires' || rule.kind === 'invariant';
@@ -161,17 +150,16 @@ function conditions(rules, pathsByRule) {
   return { entries, unreachable };
 }
 
-function observations(calls, measure, select, rule, expr) {
+function observations(calls, measure, select) {
   const values = new Map();
   for (const { scenario, call } of calls) {
-    if (expr && !call.comparisons.get(rule)?.has(expr)) continue;
     const seen = new Set();
     for (const raw of select(call)) {
       const actual = measure === 'value' ? raw
         : measure === 'items' && Array.isArray(raw) ? raw.length
         : measure === 'length' && typeof raw === 'string' ? [...raw].length : undefined;
       if (!isNumeric(actual)) continue;
-      const key = numberId(actual);
+      const key = numberKey(actual);
       if (seen.has(key)) continue;
       seen.add(key);
       if (!values.has(key)) values.set(key, []);
@@ -217,36 +205,33 @@ function emptyRange({ measure, chain, base }) {
   return low > high;
 }
 
-// Пути сравнений не обязаны содержать декораторы на типах.
-function resolve({ types, properties }, parameters, path, rules, snapshot) {
-  const [root, arg, ...fields] = path.split('.');
-  let p, owner;
-  if (root === 'arg') p = parameters.get(arg);
-  else if (arg === 'data' && (root === 'old' || root === 'new')) {
-    if (snapshot) p = { type: snapshot.args[0] };
-  }
-  for (const key of fields) {
-    owner = p?.type;
-    p = properties(owner).get(key);
-  }
-  if (!p) return;
-  const info = shape(types, p);
-  if (root !== 'arg' && owner) {
-    const seen = new Set();
-    for (let type = owner; type && !seen.has(type); type = types.get(type)?.base) {
-      seen.add(type);
-      for (const r of rules.get(type + '.' + p.name) ?? []) {
+function comparisonShape(comparison, index, rules) {
+  const { alternatives, reference, measure } = comparison;
+  if (!alternatives.length) return;
+  if (/^(?:old|new)\.data\./.test(reference)) for (const info of alternatives) {
+    const { owner, name } = info.field;
+    if (!owner || info.invariants) continue;
+    const sources = new Set([owner]);
+    for (const type of sources) {
+      const schema = index.types.get(type);
+      if (schema?.base) sources.add(schema.base);
+      for (const operand of schema?.intersections ?? []) sources.add(operand);
+      for (const r of rules.get(type + '.' + name) ?? []) {
         if (r.kind === 'invariant' && r.subject?.kind === 'ModelProperty') (info.invariants ??= []).push(r);
       }
     }
   }
-  return info;
+  if (alternatives.length === 1) return alternatives[0];
+  const names = new Set(alternatives.map(x => x.field.type));
+  const base = alternatives.every(x => integral.test(x.base)) ? 'integer' : 'numeric';
+  return { alternatives, measure, base, field: { type: names.size === 1 ? [...names][0] : measure === 'items' ? 'array' : base } };
 }
 
 export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
   const points = [], unsupported = [], diagnostics = [];
   const accepted = scenarios.filter(s => s.status === 'passed' || s.status === 'negative');
-  const byOperation = new Map(), rules = new Map(), pathsByRule = new Map();
+  const byOperation = new Map(), rules = new Map();
+  const operations = new Map(ir.operations.map(op => [op.id, op]));
   const { calls, index } = createSimulator(ir), { types } = index;
   for (const scenario of accepted) {
     for (const call of calls(scenario)) {
@@ -257,17 +242,17 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
   // Прямой вызов API может миновать analyzeSpec. Ошибка формы или
   // оператора оставляет непроверенными целые поддеревья, включая циклы.
   // Также проверяем инварианты полей, используемые при анализе снимков.
+  function checked(rule, result) {
+    const { diagnostics: issues } = result;
+    if (!issues.length) return result;
+    const row = { operation: rule.owner, rule: rule.id, source: rule.source };
+    unsupported.push({ ...row, reason: issues[0].code });
+    for (const issue of issues) diagnostics.push({ ...row, ...issue });
+  }
   for (const rule of ir.rules) {
-    const condition = predicate(rule);
-    if (condition !== undefined) {
-      const { paths, diagnostics: issues } = inspect(condition, undefined, true);
-      if (issues.length) {
-        const row = { operation: rule.owner, rule: rule.id, source: rule.source };
-        unsupported.push({ ...row, reason: issues[0].code });
-        for (const issue of issues) diagnostics.push({ ...row, ...issue });
-        continue;
-      }
-      pathsByRule.set(rule, paths);
+    if (!operations.has(rule.owner)) {
+      const condition = predicate(rule);
+      if (condition !== undefined && !checked(rule, inspect(condition, undefined, true))) continue;
     }
     if (!rules.has(rule.owner)) rules.set(rule.owner, []);
     rules.get(rule.owner).push(rule);
@@ -312,7 +297,8 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
   const fields = boundaryFields(types, ir.operations, { constrained, prepare, narrow, index, strong });
   for (const op of ir.operations) {
     const local = rules.get(op.id) ?? [], calls = byOperation.get(op.id) ?? [];
-    const { entries, unreachable } = conditions(local, pathsByRule);
+    const analyze = local.length && boundaryExpressions(op, local, operations, index, field => shape(types, field));
+    const { entries, unreachable } = conditions(local, (rule, condition) => checked(rule, analyze(condition)));
     const add = (path, shape, condition, comparison, observed, domain) => {
       const { operator, threshold, measure, pointer = '', expr } = comparison;
       const rule = condition.id;
@@ -322,7 +308,8 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
         unsupported.push({ ...common, reason: comparison.shifted ? 'temporal-context' : 'unsupported-domain' });
         return;
       }
-      observed ??= observations(calls, measure, call => [read(call, path)], rule, expr);
+      observed ??= observations(calls, 'value',
+        call => call.comparisons.get(rule)?.get(expr)?.[comparison.side] ?? []);
       const start = points.length;
       for (const [i, position] of ['below', 'at', 'above'].entries()) {
         const value = neighbor(threshold, i - 1, measure !== 'value' || integral.test(shape.base));
@@ -332,7 +319,7 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
         if (reason === 'pattern-limit' || reason === 'type-limit') {
           unsupported.push({ ...common, id, position, value, reason });
         }
-        const evidence = reason ? [] : observed.get(numberId(value)) ?? [];
+        const evidence = reason ? [] : observed.get(numberKey(value)) ?? [];
         // Фактическое типизированное значение уже доказывает допустимость длины.
         if (domain && !reason && !evidence.length) {
           const result = domain.probe(value);
@@ -374,15 +361,8 @@ export function analyzeBoundaries(ir, scenarios = [], { strong = false } = {}) {
           measure: info.measure, operator: finite === 'type-limit' ? 'type' : 'pattern', reason: result?.reason ?? finite });
       }
     });
-    if (!entries.length) continue;
-    const parameters = new Map(op.parameters.map(p => [p.name, p]));
-    const snapshot = local.find(r => r.kind === 'snapshot');
-    const shapes = new Map();
-    for (const entry of entries) {
-      comparisons(entry.condition, c => {
-        if (!shapes.has(c.path)) shapes.set(c.path, resolve(index, parameters, c.path, rules, snapshot));
-        add(c.path, shapes.get(c.path), entry.rule, { ...c, entry });
-      });
+    for (const entry of entries) for (const comparison of entry.comparisons) {
+      add(comparison.path, comparisonShape(comparison, index, rules), entry.rule, { ...comparison, entry });
     }
   }
   const applicable = points.filter(p => p.available);

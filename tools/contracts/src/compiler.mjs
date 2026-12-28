@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -128,7 +128,7 @@ function normalize({kind, args}, reference) {
         case "Intrinsic": if (value.name === "null") return null;
           return typeName(value);
         case "Model": case "Tuple": break;
-        default: return text(typeName(value));
+        default: return text(reference(value));
       }
     } else if (value?.entityKind === "Value" || !value || typeof value !== "object") {
       throw new Error("В условии допустимы только JSON-значения");
@@ -164,7 +164,23 @@ function normalize({kind, args}, reference) {
   });
 }
 
-class TypeLimit extends Error {}
+const maxName = 65_536;
+class TypeLimit extends Error {
+  constructor(message, type, fallback) {
+    super(message);
+    this.node = type.templateMapper?.source?.node ?? type.node ?? fallback;
+  }
+
+  diagnostic(root) {
+    const path = [];
+    for (let n = this.node; n && n.kind !== SyntaxKind.TypeSpecScript; n = n.parent) {
+      if (n.id?.sv && n.kind !== SyntaxKind.MemberExpression) path.unshift(n.id.sv);
+    }
+    const context = path.length ? " в объявлении " + path.join(".") : "";
+    return {severity: "error", code: "TYPESPEC_LIMIT", message: this.message + context,
+      source: location(root, this.node)};
+  }
+}
 
 function extract(program, root, ir) {
   const graph = ir.structural;
@@ -176,6 +192,14 @@ function extract(program, root, ir) {
   const groups = new Map();
   const templates = new Map();
   const declarations = [];
+  const captured = program.stateMap(ruleKey);
+  const owners = new Set();
+  function reach(type) {
+    if (!type || owners.has(type)) return false;
+    if (type.kind !== "Model" && type.kind !== "Tuple" && type.kind !== "Union") return false;
+    owners.add(type);
+    return true;
+  }
   const source = type => location(root, type);
   const local = type => type?.node && tsp.getLocationContext(program, type).type === "project";
   const invalidPatterns = new Set(), literals = new Map();
@@ -203,16 +227,40 @@ function extract(program, root, ir) {
   // getTypeName не показывает необязательность и ограничения полей
   // анонимной модели. У двух разных форм не должно быть общего узла.
   const names = new Map(), pendingNames = new Set();
-  function reference(type) {
+  const includesUnion = new Set(), shortened = new Set();
+
+  // В выражении внутри псевдонима mapper.args включает промежуточные
+  // подстановки других шаблонов. Для имени и ссылок нужны только аргументы
+  // параметров, объявленных вокруг самого выражения.
+  const expressionArgs = new Map();
+  function typeArguments(type) {
+    const mapper = type.templateMapper;
+    if (!mapper || type.kind !== "Model" || type.name || !type.node) return mapper?.args ?? [];
+    if (!expressionArgs.has(type)) {
+      const scopes = [], args = [];
+      for (let n = type.node.parent; n; n = n.parent) {
+        if (n.templateParameters?.length) scopes.push(n.templateParameters);
+      }
+      for (const params of scopes.reverse()) for (const p of params) {
+        const formal = program.checker.getTypeForNode(p);
+        const value = mapper.getMappedType(formal);
+        if (value !== formal) args.push(value);
+      }
+      expressionArgs.set(type, args);
+    }
+    return expressionArgs.get(type);
+  }
+
+  function reference(type, fallback) {
     if (parameterTypes.has(type)) return parameterTypes.get(type);
     if (names.has(type)) return names.get(type);
     if (pendingNames.has(type) || pendingNames.size >= 256) {
-      throw new TypeLimit("Слишком глубокий или циклический идентификатор типа");
+      throw new TypeLimit("Слишком глубокий или циклический идентификатор типа", type, fallback);
     }
     pendingNames.add(type);
     try {
       const name = buildName(type);
-      if (name.length > 65_536) throw new TypeLimit("Слишком длинный идентификатор типа");
+      if (name.length > maxName) throw new TypeLimit("Слишком длинный идентификатор типа", type, fallback);
       names.set(type, name);
       return name;
     } finally {
@@ -220,45 +268,72 @@ function extract(program, root, ir) {
     }
   }
 
-  function joined(parts, sep) {
-    let size = 0;
-    for (const part of parts) {
-      size += part.length + sep.length;
-      if (size - sep.length > 65_536) throw new TypeLimit("Слишком длинный идентификатор типа");
-    }
-    return parts.join(sep);
+  function joined(type, parts, sep, prefix = "", suffix = "") {
+    let size = prefix.length + suffix.length + Math.max(0, parts.length - 1) * sep.length;
+    for (const part of parts) size += part.length;
+    if (size <= maxName) return prefix + parts.join(sep) + suffix;
+    if (!includesUnion.has(type)) throw new TypeLimit("Слишком длинный идентификатор типа", type);
+
+    // Не разворачиваем общие поддеревья. Границы частей важны даже
+    // при наличии разделителя внутри строки или вложенного объединения.
+    shortened.add(type);
+    const hash = createHash("sha256");
+    const add = part => hash.update(part.length + ":").update(part, "utf16le");
+    for (const part of [type.kind, prefix, sep, suffix]) add(part);
+    for (const part of parts) add(part);
+    return (type.kind === "Union" && !type.name ? "union:" : "type:") + hash.digest("hex");
   }
 
   function buildName(type) {
-    if (type.kind === "UnionVariant") return reference(type.type);
+    const child = part => {
+      const id = reference(part, type.templateMapper?.source?.node ?? type.node);
+      if (includesUnion.has(part)) includesUnion.add(type);
+      if (shortened.has(part)) shortened.add(type);
+      return id;
+    };
+    if (type.kind === "UnionVariant") return child(type.type);
     if (type.kind === "Union" && !type.name) {
-      return joined([...type.variants.values()].map(v => reference(v.type)), " | ");
+      includesUnion.add(type);
+      return joined(type, Array.from(type.variants.values(), v => child(v.type)), " | ");
     }
-    if (type.kind === "Tuple") return "[" + joined(type.values.map(reference), ", ") + "]";
-    if (type.kind !== "Model" && type.kind !== "Union") return typeName(type);
-    const args = type.templateMapper?.args.map(arg =>
-      arg.entityKind === "Type" ? reference(arg) : tsp.getEntityName(arg)) ?? [];
-    const suffix = args.length ? "<" + joined(args, ", ") + ">" : "";
+    if (type.kind === "Tuple") return joined(type, type.values.map(child), ", ", "[", "]");
+    if (type.kind === "Operation" && type.interface?.templateMapper) {
+      return joined(type, [child(type.interface), tsp.getTypeName(type, {nameOnly: true})], ".");
+    }
+    if (type.kind !== "Model" && type.kind !== "Union" &&
+        !(type.kind === "Interface" && type.templateMapper)) return typeName(type);
+    const args = typeArguments(type).map(arg =>
+      arg.entityKind === "Type" ? child(arg) : tsp.getEntityName(arg));
+    const specialize = base => args.length ? joined(type, args, ", ", base + "<", ">") : base;
     if (type.kind === "Union") {
       const params = type.node?.templateParameters?.map(p => p.id.sv) ?? [];
-      return typeName(type) + (suffix || (params.length ? "<" + params.join(", ") + ">" : ""));
+      return args.length ? specialize(typeName(type)) :
+        typeName(type) + (params.length ? "<" + params.join(", ") + ">" : "");
     }
     if (!type.name && type.node) {
       const decl = type.node.parent;
       if (decl?.kind === SyntaxKind.AliasStatement) {
-        return [type.namespace && typeName(type.namespace), decl.id.sv].filter(Boolean).join(".") + suffix;
+        return specialize([type.namespace && typeName(type.namespace), decl.id.sv].filter(Boolean).join("."));
       }
       const loc = source(type);
-      if (loc) return "anonymous:" + encodeURIComponent(loc.file) + ":" + loc.line + ":" + loc.column + suffix;
+      if (loc) return specialize("anonymous:" + encodeURIComponent(loc.file) + ":" + loc.line + ":" + loc.column);
     }
     if (type.name === "Array" && tsp.isArrayModelType(type) && tsp.isStdNamespace(type.namespace)) {
       const element = type.indexer.value;
-      const name = args[0] ?? reference(element);
-      return (element.kind === "Union" && !element.name ? "(" + name + ")" : name) + "[]";
+      const name = args[0] ?? child(element);
+      const wrap = element.kind === "Union" && !element.name;
+      return joined(type, [name], "", wrap ? "(" : "", wrap ? ")[]" : "[]");
     }
     if (args.length && type.name) {
       // Не раскрываем аргументы ещё раз внутри getTypeName.
-      return typeName({ ...type, templateMapper: undefined }).split("<", 1)[0] + suffix;
+      const name = specialize(typeName({ ...type, templateMapper: undefined }).split("<", 1)[0]);
+      // В уже допустимых адресах методов TypeSpec печатает анонимные
+      // аргументы интерфейса целиком. Сокращённый аргумент не раскрываем.
+      if (type.kind === "Interface" && !shortened.has(type)) {
+        const original = typeName(type);
+        if (original.length <= maxName) return original;
+      }
+      return name;
     }
     return typeName(type);
   }
@@ -283,12 +358,15 @@ function extract(program, root, ir) {
         declarations.push(decl);
         for (const op of decl.kind === "Interface" ? decl.operations.values() : [decl]) {
           if (op.kind !== "Operation") continue;
-          if (tsp.isTemplateDeclaration(op) || tsp.isTemplateDeclaration(op.interface ?? op)) {
-            templates.set(op.node, op);
+          // После подстановки аргументов интерфейса у метода могут
+          // остаться свои параметры. Предпочитаем исходное объявление
+          // независимо от порядка обхода наследников.
+          if (op.templateMapper?.partial || tsp.isTemplateDeclaration(op) || tsp.isTemplateDeclaration(op.interface ?? op)) {
+            if (!templates.has(op.node) || op.node.parent === op.interface?.node) templates.set(op.node, op);
             continue;
           }
           const args = op.templateMapper?.args.map(arg =>
-            arg.entityKind === "Type" ? reference(arg) : tsp.getEntityName(arg)) ?? [];
+            arg.entityKind === "Type" ? reference(arg, op.node) : tsp.getEntityName(arg)) ?? [];
           const key = JSON.stringify([source(op), args]);
           if (!groups.has(key)) groups.set(key, []);
           groups.get(key).push(op);
@@ -334,16 +412,17 @@ function extract(program, root, ir) {
     let original = group[0];
     for (let i = 1; i < group.length; i++) {
       const op = group[i], distance = depth(op), best = depth(original);
-      if (distance < best || distance === best && typeName(op).localeCompare(typeName(original)) < 0) original = op;
+      if (distance < best || distance === best && reference(op).localeCompare(reference(original)) < 0) original = op;
     }
     concrete.push(original);
-    const canonical = typeName(original);
+    const canonical = reference(original);
     for (const op of group) {
-      opNames.set(typeName(op), canonical);
+      owners.add(op);
+      opNames.set(reference(op), canonical);
       parameterTypes.set(op.parameters, canonical + "::parameters");
       for (const iface of op.interface?.sourceInterfaces ?? []) {
         const baseOp = iface.operations.get(op.name);
-        if (baseOp?.node === op.node) opNames.set(typeName(baseOp), canonical);
+        if (baseOp?.node === op.node) opNames.set(reference(baseOp), canonical);
       }
     }
   }
@@ -380,18 +459,27 @@ function extract(program, root, ir) {
 
   // Явный стек сохраняет порядок обхода и регистрацию до спуска в
   // циклическую ссылку. Родитель получает id уже обработанного потомка.
-  function visit(type) {
+  function visit(type, fallback = type.node) {
     const stack = [];
     while (true) {
-      let id = reference(type);
-      if (type.kind === "Operation") id = opNames.get(id) ?? id;
-      else if (!seen.has(id)) {
+      let id = reference(type, fallback);
+      if (type.kind === "Operation") {
+        // У sourceOperation для First.save<int32> TypeSpec теряет
+        // интерфейс, но сохраняет узел исходного шаблона метода.
+        const template = templates.get(type.node);
+        id = template && tsp.isTemplateDeclarationOrInstance(type) ? reference(template) : opNames.get(id) ?? id;
+      } else if (!seen.has(id)) {
         seen.add(id);
         stack.push(describe(type, id));
       }
       while (stack.length) {
         const step = stack.at(-1).next(id);
-        if (!step.done) { type = step.value; break; }
+        if (!step.done) {
+          // У литерала нет собственного узла в AST. Для него передаём место объявления.
+          if (Array.isArray(step.value)) [type, fallback] = step.value;
+          else type = step.value;
+          break;
+        }
         stack.pop();
         id = step.value;
       }
@@ -428,22 +516,36 @@ function extract(program, root, ir) {
           }
         }
         if (type.sourceModel) edge(id, "is", yield type.sourceModel);
+        // У пересечения TypeSpec копирует поля, но правила самих моделей
+        // остаются на операндах. Храним прямые связи с подставленными типами.
+        for (const { usage, model } of type.sourceModels) if (usage === "intersection") {
+          const operand = yield model;
+          (item.intersections ??= []).push(operand);
+          edge(id, "intersection", operand);
+        }
         if (type.indexer?.value) {
           item.kind = tsp.isArrayModelType(type) ? "Array" : "Record";
-          item.element = yield type.indexer.value;
+          const element = type.indexer.value;
+          // Для Record<A> & Record<B> TypeSpec создаёт A & B в том же
+          // узле синтаксиса. По одним координатам словарь стал бы своим элементом.
+          if (item.intersections && element !== type && element.kind === "Model" &&
+              !element.name && element.node === type.node && !names.has(element)) {
+            names.set(element, joined(type, [id, "element"], "::"));
+          }
+          item.element = yield element;
           edge(id, "element", item.element);
         }
         if (item.kind !== "Array") {
           item.properties = [];
           for (const p of tsp.walkPropertiesInherited(type)) {
-            item.properties.push(parameter(p, id, false, yield p.type, !type.properties.has(p.name)));
+            item.properties.push(parameter(p, id, false, yield [p.type, p.node], !type.properties.has(p.name)));
           }
           if (tsp.isErrorModel(program, type)) item.error = true;
         }
         if (type.templateMapper) {
           const declaration = type.namespace?.models.get(type.name);
           if (declaration && local(declaration)) edge(id, "specializes", yield declaration);
-          for (const arg of type.templateMapper.args) {
+          for (const arg of typeArguments(type)) {
             if (arg.entityKind === "Type") edge(id, "references", yield arg);
           }
         }
@@ -451,7 +553,7 @@ function extract(program, root, ir) {
       }
       case "Union": {
         item.variants = [];
-        for (const v of type.variants.values()) item.variants.push(yield v.type);
+        for (const v of type.variants.values()) item.variants.push(yield [v.type, v.node]);
         for (const variant of item.variants) edge(id, "hasVariant", variant);
         if (type.templateMapper) {
           const declaration = type.namespace?.unions.get(type.name);
@@ -479,7 +581,7 @@ function extract(program, root, ir) {
         for (const base of type.sourceInterfaces) edge(id, "extends", yield base);
         for (const op of type.operations.values()) {
           const canonical = yield op;
-          edge(id, typeName(op) === canonical ? "declares" : "inherits", canonical);
+          edge(id, reference(op) === canonical ? "declares" : "inherits", canonical);
         }
         break;
       }
@@ -492,6 +594,7 @@ function extract(program, root, ir) {
 
   for (const decl of declarations) {
     const id = visit(decl);
+    reach(decl);
     edge(namespace(decl.namespace), decl.kind === "Operation" ? "declares" : "contains", id);
   }
 
@@ -511,13 +614,17 @@ function extract(program, root, ir) {
     return leaves;
   }
   for (const op of [...templates.values(), ...concrete]) {
-    const id = typeName(op);
-    const parameters = [...op.parameters.properties.values()].map(p => parameter(p, id, true, visit(p.type)));
-    const returns = [...new Set(outcomes(op.returnType).map(visit))];
+    const id = reference(op);
+    if (templates.get(op.node) === op) {
+      for (const p of op.parameters.properties.values()) reach(p.type);
+      reach(op.returnType);
+    }
+    const parameters = [...op.parameters.properties.values()].map(p => parameter(p, id, true, visit(p.type, p.node)));
+    const returns = [...new Set(outcomes(op.returnType).map(type => visit(type, op.node)))];
     const record = {id, parameters, returns, source: source(op)};
     if (templates.get(op.node) !== op) {
       ir.operations.push(record);
-      if (templates.has(op.node)) edge(id, "specializes", typeName(templates.get(op.node)));
+      if (templates.has(op.node)) edge(id, "specializes", reference(templates.get(op.node)));
     }
     node(id, templates.get(op.node) === op ? "OperationTemplate" : "Operation", record);
     edge(id, "returnType", visit(op.returnType));
@@ -537,7 +644,8 @@ function extract(program, root, ir) {
         if (!symbol?.kind) continue;
         const id = "alias:" + n.id.sv + "@" + unix(relative(root, script.file.path)) + "#" + n.pos;
         node(id, "Alias", {name: n.id.sv, source: source(n)});
-        edge(id, "references", visit(symbol));
+        edge(id, "references", visit(symbol, n));
+        reach(symbol);
       }
       if (n === script || n.kind === SyntaxKind.NamespaceStatement) {
         const children = [];
@@ -548,21 +656,138 @@ function extract(program, root, ir) {
       }
     }
   }
+  // Компилятор выполняет декораторы и на промежуточных копиях, и на
+  // внешнем шаблоне с незавершённым аргументом внутри другого шаблона.
+  // В сигнатурах, объявлениях и псевдонимах ищем достижимые типы. При
+  // is и spread поля уже скопированы в итоговую модель.
+  const intersections = new Set();
+  if (captured.size) for (const type of owners) {
+    if (type.kind === "Operation") {
+      reach(type.parameters);
+      reach(type.returnType);
+      for (const {kind, args} of captured.get(type) ?? []) {
+        for (const [i, arg] of args.entries()) {
+          if (i === optionIndex[kind] || arg?.entityKind !== "Type") continue;
+          if (reach(arg)) visit(arg);
+        }
+      }
+    } else if (type.kind === "Model") {
+      reach(type.baseModel);
+      reach(type.indexer?.value);
+      for (const p of type.properties.values()) reach(p.type);
+      for (const src of type.sourceModels) if (src.usage === "intersection") {
+        intersections.add(type);
+        reach(src.model);
+      }
+      if (!parameterTypes.has(type)) for (const arg of typeArguments(type)) reach(arg);
+    } else if (type.kind === "Union") {
+      for (const v of type.variants.values()) reach(v.type);
+    } else {
+      for (const item of type.values) reach(item);
+    }
+  }
+
+  // В открытом шаблоне могут встретиться как вполне конкретный базовый
+  // тип, так и вложение вида Box<Row<T>>. Флаг isFinished у внешнего Box
+  // в обоих случаях истинен. У пересечения вообще может не быть mapper.
+  // Собираем обратные связи от аргументов к владельцам, затем отмечаем
+  // открытые типы. Общие поддеревья и циклы обходим один раз.
+  const users = new Map(), open = new Set();
+  for (const target of captured.keys()) {
+    const model = target.kind === "ModelProperty" ? target.model : target;
+    if (model?.kind === "Model" && owners.has(model)) users.set(model, []);
+  }
+  for (const type of users.keys()) {
+    if (!type.isFinished || type.kind === "TemplateParameter" || type.kind === "TemplateParameterAccess") {
+      open.add(type);
+      continue;
+    }
+    const depends = arg => {
+      if (arg?.entityKind !== "Type") return;
+      if (!users.has(arg)) users.set(arg, []);
+      users.get(arg).push(type);
+    };
+    // У анонимных выражений нет собственных параметров. Проверяем
+    // подставленные типы их полей, операндов, элементов и вариантов.
+    if (type.name) for (const arg of type.templateMapper?.args ?? []) depends(arg);
+    if (type.kind === "Model") {
+      for (const src of type.sourceModels) if (src.usage === "intersection") depends(src.model);
+      if (!type.name) {
+        depends(type.indexer?.value);
+        for (const p of type.properties.values()) depends(p.type);
+      }
+    }
+    if (type.kind === "Tuple") for (const value of type.values) depends(value);
+    if (type.kind === "Union" && !type.name) for (const v of type.variants.values()) depends(v.type);
+    if (type.kind === "ModelProperty" || type.kind === "UnionVariant") depends(type.type);
+  }
+  for (const type of open) for (const user of users.get(type)) open.add(user);
+  const modelOwner = model => owners.has(model) && !open.has(model);
+
+  // У копий декоратора общий узел синтаксиса. Сохраняем происхождение
+  // отдельно для каждой специализации, включая форму @@.
+  const inputOrigins = new Map();
+  for (const [target, records] of captured) {
+    for (const {kind, node} of records) {
+      if (kind !== "inputFlow") continue;
+      if (!inputOrigins.has(node)) inputOrigins.set(node, new Map());
+      inputOrigins.get(node).set(target, target);
+    }
+  }
+  function inputOrigin(target, record, name) {
+    const applied = inputOrigins.get(record.node);
+    const path = [];
+    let op = applied.get(target);
+    while (applied.has(op.sourceOperation)) {
+      const original = op.sourceOperation.parameters.properties.get(name);
+      if (!original || op.parameters.properties.get(name)?.sourceProperty !== original) break;
+      path.push(op);
+      op = applied.get(op.sourceOperation);
+    }
+    for (const copy of path) applied.set(copy, op);
+    return op.parameters.properties.get(name);
+  }
+
+  function aliasTarget(expr) {
+    const aliases = new Set();
+    while (expr && expr.selector !== "::" && expr.base?.selector !== "::" && !aliases.has(expr)) {
+      aliases.add(expr);
+      const id = expr.kind === SyntaxKind.MemberExpression ? expr.id : expr;
+      const symbols = program.checker.resolveRelatedSymbols(id);
+      const decl = symbols?.length === 1 ? symbols[0].declarations[0] : undefined;
+      if (decl?.kind !== SyntaxKind.AliasStatement || decl.value.kind !== SyntaxKind.TypeReference) break;
+      expr = decl.value.target;
+    }
+    return expr;
+  }
+
   // TypeSpec выдаёт свойство исходного шаблона даже для
-  // Specialization.op::parameters.x. Восстанавливаем конкретную
-  // операцию из узла ссылки, сохранив область видимости импорта.
-  function resolveParameter(arg, ref) {
-    const member = ref?.target?.base;
-    if (member?.selector !== "::" || member.id.sv !== "parameters") return typeName(arg);
-    const op = program.checker.getTypeForNode({
+  // Specialization.op::parameters.x. Разрешаем псевдонимы и поля,
+  // и всей модели параметров в месте объявления.
+  function resolveParameter(arg, ref, target, record) {
+    const member = aliasTarget(aliasTarget(ref?.target)?.base);
+    const op = member?.selector === "::" && member.id.sv === "parameters" && program.checker.getTypeForNode({
       kind: SyntaxKind.TypeReference, target: member.base, arguments: [],
-      parent: ref.parent, pos: ref.pos, end: member.base.end, flags: ref.flags,
+      parent: member.parent, pos: member.pos, end: member.base.end, flags: member.flags,
     });
-    return op.kind === "Operation" ? visit(op) + "::parameters." + arg.name : typeName(arg);
+    const parameter = op?.kind === "Operation" ? op.parameters.properties.get(arg.name) : arg;
+    if (target?.sourceOperation && parameter && inputOrigin(target, record, arg.name) === parameter) {
+      return visit(target) + "::parameters." + arg.name;
+    }
+    if (parameterTypes.has(parameter?.model)) return reference(parameter.model) + "." + arg.name;
+    return op?.kind === "Operation" ? visit(op) + "::parameters." + arg.name : typeName(arg);
   }
 
   const rules = new Map(), exceptions = new Map();
-  for (const [target, records] of program.stateMap(ruleKey)) {
+  for (const [target, records] of captured) {
+    if (target.kind === "Operation" && !owners.has(target)) continue;
+    if (target.kind === "Model" && !modelOwner(target)) continue;
+    if (target.kind === "ModelProperty" &&
+        (!modelOwner(target.model) || target.model.properties.get(target.name) !== target)) continue;
+    // В пересечении правило исходного поля уже действует через операнд.
+    // Отдельный @@invariant на итоговом поле остаётся самостоятельным.
+    const inherited = target.sourceProperty && intersections.has(target.model)
+      ? new Set(captured.get(target.sourceProperty)?.map(r => r.node)) : undefined;
     // У анонимной модели и конкретной специализации владелец совпадает
     // с узлом структурного графа. Сведения о self не меняют args операции.
     let subject;
@@ -570,8 +795,9 @@ function extract(program, root, ir) {
     if (target.kind === "ModelProperty") subject = { kind: target.kind, name: target.name,
       model: reference(target.model), type: reference(target.type) };
     const owner = subject?.model ? subject.model + "." + subject.name :
-      subject?.type ?? opNames.get(typeName(target)) ?? typeName(target);
+      subject?.type ?? opNames.get(reference(target)) ?? reference(target);
     for (const record of records) {
+      if (inherited?.has(record.node)) continue;
       const loc = source(record.node) ?? source(target);
       if (record.kind === "formalizationException") {
         const reason = record.args[0].trim();
@@ -595,7 +821,8 @@ function extract(program, root, ir) {
         }
         for (const [i, arg] of record.args.entries()) {
           if (arg?.kind === "Operation") args[i] = visit(arg);
-          if (arg?.kind === "ModelProperty") args[i] = resolveParameter(arg, record.node.arguments[i]);
+          if (arg?.kind === "ModelProperty") args[i] = resolveParameter(arg, record.node.arguments[i],
+            i === 0 && record.kind === "inputFlow" ? target : undefined, record);
           if (i === 2 && record.kind === "call" && args[i].parameter !== undefined) {
             const p = [...tsp.walkPropertiesInherited(arg)].find(p => p.name === "parameter");
             if (p?.type.kind !== "ModelProperty") throw new Error("Параметр цикла должен ссылаться на параметр операции");
@@ -606,6 +833,10 @@ function extract(program, root, ir) {
         if (!rules.has(id)) rules.set(id, {id, owner, kind: record.kind, args, source: loc,
           ...(subject && record.kind === "invariant" && {subject})});
       } catch (error) {
+        if (error instanceof TypeLimit) {
+          error.node ??= record.node;
+          throw error;
+        }
         ir.diagnostics.push({code: "contract-argument", severity: "error", message: error.message, source: loc});
       }
     }
@@ -653,7 +884,7 @@ export async function compileSpec({root, entries}) {
     if (!program.hasError()) extract(program, root, ir);
     return ir;
   } catch (error) {
-    if (error instanceof TypeLimit) return empty([{severity:"error", code:"TYPESPEC_LIMIT", message:error.message}]);
+    if (error instanceof TypeLimit) return empty([error.diagnostic(root)]);
     // При преобразовании valueof в аргумент JS TypeSpec 1.19 сам
     // прерывает компиляцию ещё до вызова нашего декоратора.
     if (/^Numeric value '.*' is not able to convert to a number without losing precision\.$/.test(error.message)) {

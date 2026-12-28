@@ -9,6 +9,11 @@ import { parseFeature, runScenarios } from '../src/gherkin.mjs';
 import { simulate } from '../src/trace.mjs';
 import { assessMutations } from '../src/mutations.mjs';
 import { analyzeImpact } from '../src/impact.mjs';
+import { analyzeBoundaries } from '../src/boundaries.mjs';
+import { analyzeFormalization } from '../src/formalization.mjs';
+import { runValidation } from '../src/index.mjs';
+import { invariantIndex } from '../src/value-invariants.mjs';
+import { typeIndex } from '../src/trace-types.mjs';
 
 async function fixture(t, source, code) {
   const root = await mkdtemp(join(tmpdir(), 'spec-self-'));
@@ -111,6 +116,176 @@ test('копирование полей и наследование сохран
   for (const [n, model] of [['1', 'Copy'], ['2', 'Wrapper'], ['3', 'Row']]) {
     run(good.replace(n, '0'), 'INVARIANT_FAILED', 'App.' + model + '.n');
   }
+});
+
+const revision = `
+  @invariant(#{gt: #[#{path:"self.rev"}, 0]})
+  model Revision<T> { rev: int32; data: T; }
+  model Note { text: string; }`;
+
+test('strong проверяет пересечение даже при полном покрытии через прямое использование', async t => {
+  const { root, ir } = await fixture(t, revision + `
+    alias Entry = Revision<string> & Note;
+    op save(x: Entry): void;
+    op read(x: Revision<string>): void;`);
+  assert.deepEqual(ir.rules.map(r => r.owner), ['App.Revision<string>']);
+  const rule = ir.rules[0].id;
+  async function check(rev) {
+    await writeFile(join(root, 'example.feature'), `Feature: Revision
+    Scenario: With note
+      When I call App.save(x={"rev":${rev},"data":"x","text":"a"}) as x
+      Then x is void
+    Scenario: Direct
+      When I call App.read(x={"rev":1,"data":"x"}) as y
+      Then y is void`);
+    return runValidation({ root, strong: true });
+  }
+  const good = await check(1);
+  assert.equal(good.ok, true, JSON.stringify(good.diagnostics));
+  assert.equal(good.coverage.conditions.total, 1);
+  assert.deepEqual(good.coverage.conditions.evidence[rule], good.scenarios.map(s => s.id));
+  assert.equal(good.mutations.total, 1);
+  assert.equal(good.mutations.detected, 1);
+  assert.equal(good.mutations.results[0].scenarios[0].id, good.scenarios[0].id);
+  const bad = await check(0);
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.scenarios.map(s => s.status), ['invalid', 'passed']);
+  const failure = bad.diagnostics.find(d => d.code === 'INVARIANT_FAILED');
+  assert.equal(failure?.rule, rule);
+  assert.equal(failure.scenario, bad.scenarios[0].id);
+  assert.deepEqual(bad.coverage.conditions.evidence[rule], [bad.scenarios[1].id]);
+  assert.equal(bad.mutations.reason, 'scenario-error');
+});
+
+test('вложенные пересечения и анонимная ветвь union сохраняют конкретные модели и правила полей', async t => {
+  const { ir, run } = await fixture(t, revision.replace('data: T', `
+    @invariant(#{not: #{isNull: #{path:"self"}}}) data: T`) + `
+    alias Entry<T> = Revision<T> & Note;
+    alias Marked<T> = Entry<T> & { tag: string; };
+    alias Text = Marked<string | null>;
+    op save(x: Text): void;
+    op countIt(x: Marked<int32 | null>): void;
+    op update(x: (Revision<string | null> & Note) | false): void;`);
+  const text = 'App.Revision<string | null>', number = 'App.Revision<int32 | null>';
+  const owners = [text, number, text + '.data', number + '.data'];
+  assert.deepEqual(ir.rules.map(r => r.owner).sort(), owners.sort());
+  const info = analyzeFormalization(ir);
+  assert.deepEqual(info.models.evidence.map(m => m.id).sort(), [number, text]);
+  assert.deepEqual(info.models.missing.map(m => m.id), ['App.Note']);
+  assert.deepEqual(info.properties.evidence.map(p => p.id).sort(), [number + '.data', text + '.data']);
+  const { results: [impact] } = analyzeImpact(ir, { targets: [text + '.data'] });
+  assert.deepEqual(impact.direct.sort(), ['App.save', 'App.update']);
+  const path = impact.paths.find(p => p.operation === 'App.save');
+  assert.equal(path.steps.filter(s => s.kind === 'intersection').length, 2);
+  for (const [operation, value, type] of [
+    ['save', '"x"', text], ['countIt', '3', number], ['update', '"x"', text],
+  ]) {
+    const tag = operation === 'update' ? '' : ',"tag":"t"';
+    const input = `{"rev":1,"data":${value},"text":"a"${tag}}`;
+    const steps = `When I call App.${operation}(x=${input}) as x\nThen x is void`;
+    const rules = ir.rules.filter(r => r.owner === type || r.owner === type + '.data');
+    assert.deepEqual(run(steps).hits.conditions.sort(), rules.map(r => r.id).sort());
+    run(steps.replace('"rev":1', '"rev":0'), 'INVARIANT_FAILED', type);
+    run(steps.replace('"data":' + value, '"data":null'), 'INVARIANT_FAILED', type + '.data');
+  }
+  assert.deepEqual(run('When I call App.update(x=false) as x\nThen x is void').hits.conditions, []);
+});
+
+test('инвариант операнда проверяется на его типе, а не на соседних полях пересечения', async t => {
+  const { ir, analysis } = await fixture(t, revision.replace('self.rev', 'self.other') + `
+    alias Entry = Revision<string> & { other: int32; };`, 'condition.path');
+  assert.deepEqual(analysis.diagnostics.map(d => [d.code, d.rule]), [['condition.path', ir.rules[0].id]]);
+  assert.match(analysis.diagnostics[0].message, /self\.other/);
+});
+
+test('поля предка и явный декоратор пересечения применяются к обоим снимкам и их границам', async t => {
+  const { ir, run } = await fixture(t, `
+    model Unit { @invariant(#{ne: #[#{path:"self"}, ""]}) unit: string; }
+    model Amount extends Unit { @invariant(#{gt: #[#{path:"self"}, 0]}) n: int32; }
+    alias Entry = Amount & {};
+    @@invariant(Entry.n, #{lt: #[#{path:"self"}, 5]});
+    @snapshot(Entry) @ensures(#{ge: #[#{path:"new.data.n"}, 1]})
+    op update(): void;`);
+  assert.deepEqual(ir.rules.filter(r => r.subject).map(r => r.owner), ['App.Unit.unit', 'App.Amount.n', 'App.Entry.n']);
+  const valid = 'Given snapshot before a = {"n":1,"unit":"m"}\nWhen I call App.update() as a\n' +
+    'Then snapshot after a = {"n":2,"unit":"m"}';
+  const scenario = run(valid);
+  run(valid.replace('"m"', '""'), 'INVARIANT_FAILED', 'App.Unit.unit');
+  run(valid.replace('"n":1', '"n":0'), 'INVARIANT_FAILED', 'App.Amount.n');
+  run(valid.replace('"n":2', '"n":5'), 'INVARIANT_FAILED', 'App.Entry.n');
+  const report = analyzeBoundaries(ir, [scenario]);
+  assert.deepEqual(report.points.map(p => [p.value, p.reason]), [[0, 'invariant'], [1, undefined], [2, undefined]]);
+});
+
+test('пересечение словарей проверяет модель элемента, результат без данных остаётся неизвестным', async t => {
+  const { ir, run } = await fixture(t, revision + `
+    alias Page = Record<Revision<string>> & Record<Note>;
+    op list(): Page;`);
+  const page = ir.types.find(t => t.id === 'App.Page');
+  assert.notEqual(page.id, page.element);
+  assert.deepEqual(ir.types.find(t => t.id === page.element).intersections, ['App.Revision<string>', 'App.Note']);
+  const call = 'When I call App.list() as a\nThen a is App.Page';
+  const good = call + ' = {"first":{"rev":1,"data":"x","text":"a"}}';
+  assert.deepEqual(run(good).hits.conditions, [ir.rules[0].id]);
+  run(good.replace('"rev":1', '"rev":0'), 'INVARIANT_FAILED', 'App.Revision<string>');
+  run(call, 'CONDITION_UNKNOWN');
+});
+
+test('пересечение со словарём сохраняет обязательные поля и вложенные инварианты', async t => {
+  const { ir, run } = await fixture(t, revision + `
+    model Envelope { entry: Revision<string>; }
+    alias Open = Envelope & Record<unknown>;
+    op save(x: Open): void;`);
+  const good = 'When I call App.save(x={"entry":{"rev":1,"data":"ok"},"extra":"a"}) as x\nThen x is void';
+  assert.deepEqual(run(good).hits.conditions, [ir.rules[0].id]);
+  run(good.replace('"rev":1', '"rev":0'), 'INVARIANT_FAILED', 'App.Revision<string>');
+  run(good.replace('"entry"', '"other"'), 'TYPE_MISMATCH');
+  run(good.replace('"ok"', '1'), 'TYPE_MISMATCH');
+});
+
+test('spread, выбор полей и отдельная модель той же формы не получают инвариант целой модели', async t => {
+  const { run } = await fixture(t, revision + `
+    alias Entry = Revision<string> & Note;
+    model Copy { ...Entry; }
+    model Partial { ...PickProperties<Entry, "rev">; }
+    model Other { rev: int32; data: string; text: string; }
+    op save(a: Copy, b: Partial, c: Other): void;`);
+  const value = '{"rev":0,"data":"x","text":"n"}';
+  const good = `When I call App.save(a=${value},b={"rev":0},c=${value}) as x\nThen x is void`;
+  assert.deepEqual(run(good).hits.conditions, []);
+});
+
+test('длинный граф пересечений не разворачивает общие пути и не расходует глубину JSON', async t => {
+  const aliases = Array.from({ length: 96 }, (_, i) => `alias A${i + 1} = A${i} & Empty;`);
+  const { ir, run } = await fixture(t, revision + `
+    model Empty {}
+    alias A0 = Revision<string> & Note;
+    ${aliases.join('\n')}
+    op save(x: A96): void;`);
+  assert.equal(ir.rules.length, 1);
+  const good = 'When I call App.save(x={"rev":1,"data":"ok","text":"a"}) as x\nThen x is void';
+  assert.deepEqual(run(good).hits.conditions, [ir.rules[0].id]);
+  run(good.replace('"rev":1', '"rev":0'), 'INVARIANT_FAILED', 'App.Revision<string>');
+
+  // Отдельно измеряем индекс на общем подграфе без затрат самого компилятора.
+  const size = 20_000;
+  const types = Array.from({ length: size }, (_, i) => ({
+    id: 'T' + i, kind: 'Model', properties: [],
+    intersections: i > 1 ? ['T' + (i - 1), 'T' + (i - 2)] : i ? ['T0'] : [],
+  }));
+  const rule = { id: 'r', kind: 'invariant', subject: { kind: 'Model', type: 'T0' },
+    args: [{ not: { isNull: { path: 'self' } } }] };
+  const sample = { types, rules: [rule] };
+  global.gc?.();
+  const start = performance.now(), memory = process.memoryUsage().heapUsed;
+  const catalog = invariantIndex(sample, typeIndex(sample));
+  for (let i = size - 1; i >= 0; i--) {
+    const id = 'T' + i;
+    assert.ok(catalog.relevant(id));
+    assert.deepEqual([...catalog.applicable(id)], [rule]);
+  }
+  t.diagnostic(size + ' узлов, индекс и проверка владельцев за ' + Math.round(performance.now() - start) +
+    ' мс, изменение занятой кучи ' + ((process.memoryUsage().heapUsed - memory) / 1048576).toFixed(1) + ' МиБ');
 });
 
 test('инвариант параметра обобщённого интерфейса принадлежит конкретной операции', async t => {

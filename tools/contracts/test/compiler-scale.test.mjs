@@ -61,6 +61,80 @@ test('Глубокое именованное объединение разво�
   }
 });
 
+const choice = n => '"x" | "' + 'z'.repeat(n - 8) + '"';
+
+test('Граница длины имени анонимного объединения сохраняет варианты и значения', async t => {
+  const { compile } = await project(t);
+  for (const n of [65_535, 65_536, 65_537]) {
+    const ir = await compile('model Test { id: ' + choice(n) + '; } op use(t:Test):void;');
+    assert.deepEqual(ir.diagnostics, []);
+    const index = typeIndex(ir), id = index.properties('Test').get('id').type;
+    if (n <= 65_536) assert.equal(id, choice(n));
+    else assert.match(id, /^union:[a-f0-9]{64}$/);
+    const value = 'z'.repeat(n - 8);
+    assert.deepEqual(index.variants(id), ['"x"', JSON.stringify(value)]);
+    assert.equal(ir.structural.hasDirectedEdge('Test.id', id), true);
+    assert.equal(index.mismatch({ id: value }, 'Test'), undefined);
+    assert.match(index.mismatch({ id: value + 'z' }, 'Test'), /ожидает/);
+  }
+});
+
+test('Большие объединения с общим началом сохраняют разные исходы и устойчивые ссылки', async t => {
+  const { compile } = await project(t);
+  const common = Array.from({ length: 512 }, (_, i) => JSON.stringify(i + ' | ' + 'a'.repeat(128)));
+  const text = common.join(' | ');
+  const source = 'op run(a:' + text + '|"end", b:' + text + '|"other"):' + text + '|"end";';
+  const ir = await compile(source);
+  assert.deepEqual(ir.diagnostics, []);
+  const [op] = ir.operations, [a, b] = op.parameters.map(p => p.type);
+  assert.notEqual(a, b);
+  assert.deepEqual(op.returns, [...common, '"end"']);
+  assert.deepEqual(typeIndex(ir).variants(b), [...common, '"other"']);
+  assert.equal(ir.types.filter(type => type.kind === 'Union').length, 2);
+  assert.equal(ir.structural.hasDirectedEdge('run', a), true);
+  for (const id of op.returns) assert.equal(ir.structural.hasDirectedEdge(a, id), true);
+  assert.match(typeIndex(ir).mismatch('other', a), /ожидает/);
+  const again = await compile('op extra(x:' + text + '|"other"):void;\n' + source);
+  assert.deepEqual(again.diagnostics, []);
+  assert.deepEqual(again.operations.find(op => op.id === 'run').parameters, op.parameters);
+});
+
+test('Имена составных типов учитывают скобки, шаблоны и элемент пересечения', async t => {
+  const { compile } = await project(t);
+  const ir = await compile('alias Pick = ' + choice(65_536) + '; alias Near = ' + choice(65_531) + ';' +
+    'model Box<T> { x:T; } union Maybe<T> { value:T, empty:null }' +
+    'interface Reader<T> { get(i:T):T; } interface Api extends Reader<Pick> {}' +
+    'model A {x:string;} model B {y:string;} alias Mix<T> = Record<A> & Record<B>;' +
+    'op use(a:Pick[], b:Box<Pick>, c:[Pick], d:Maybe<Pick>, e:Mix<Near>):void;');
+  assert.deepEqual(ir.diagnostics, []);
+  const params = ir.operations.find(op => op.id === 'use').parameters;
+  const index = typeIndex(ir), types = params.map(p => index.types.get(p.type));
+  const [array, box, tuple, maybe, record] = types;
+  assert.equal(new Set(types.map(t => t.id)).size, 5);
+  assert.deepEqual([array.element, box.properties[0].type, tuple.elements[0], maybe.variants[0]],
+    Array(4).fill(choice(65_536)));
+  assert.equal(record.id.length, 65_536);
+  assert.deepEqual(index.types.get(record.element).intersections, ['A', 'B']);
+  assert.ok(ir.structural.nodes().every(id => id.length <= 65_536));
+  assert.ok(Object.keys(ir.operationAliases).every(id => id.length < 100));
+  const small = await compile('interface Reader<T> { get():T; } interface Api extends Reader<{a:string} | null> {}');
+  assert.deepEqual(small.diagnostics, []);
+  assert.equal(small.operationAliases['Reader<{ a: string } | null>.get'], 'Api.get');
+});
+
+test('Общие поддеревья объединения не требуют полного раскрытия имени', async t => {
+  const { compile } = await project(t);
+  const ir = await compile('alias U0="a"|"b";' + Array.from({ length: 30 },
+    (_, i) => 'alias U' + (i + 1) + ' = [U' + i + ',U' + i + '] | null;').join('\n') + 'op f():U30;');
+  assert.deepEqual(ir.diagnostics, []);
+  assert.equal(ir.types.length, 61);
+  const [pair, empty] = ir.operations[0].returns;
+  assert.equal(empty, 'null');
+  const index = typeIndex(ir);
+  assert.equal(index.types.get(pair).elements.length, 2);
+  assert.equal(index.mismatch([null, null], pair), undefined);
+});
+
 test('Параметры правил сохраняют повторяемые поддеревья и ограничивают размер раскрытия', async t => {
   const { compile } = await project(t);
   const header = 'import "@spec-validation/contracts"; using Spec; enum S {run} op child():void; ';
@@ -84,12 +158,25 @@ test('Параметры правил сохраняют повторяемые 
     assert.match(bad.diagnostics[0].message, message);
     assert.equal(bad.rules.length, 0);
   }
-  const tuple = n => 'alias T0=string; ' + Array.from({ length: n },
-    (_, i) => 'alias T' + (i + 1) + ' = [T' + i + ',T' + i + '];').join(' ') + ' op f():T' + n + ';';
+});
+
+test('Превышение лимита имени указывает на объявление, в том числе в декораторе', async t => {
+  const { compile } = await project(t);
+  const tuple = n => 'alias T0=string;\n' + Array.from({ length: n },
+    (_, i) => 'alias T' + (i + 1) + ' = [T' + i + ',T' + i + '];').join('\n') + '\nop f():T' + n + ';';
   assert.deepEqual((await compile(tuple(3))).diagnostics, []);
-  const limit = await compile(tuple(25));
-  assert.equal(limit.diagnostics[0].code, 'TYPESPEC_LIMIT');
-  assert.equal(limit.structural.order, 0);
+  const value = '"' + 'z'.repeat(65_535) + '"';
+  for (const [source, owner, line, column] of [
+    [tuple(25), /T13/, 14, 13],
+    ['model Test {\n  large: ' + value + ';\n}', /Test\.large/, 2, 3],
+    ['import "@spec-validation/contracts";\n@Spec.reads(' + value + ')\nop run():void;', /run/, 2, 1],
+  ]) {
+    const ir = await compile(source);
+    assert.deepEqual(ir.diagnostics.map(d => d.code), ['TYPESPEC_LIMIT']);
+    assert.match(ir.diagnostics[0].message, owner);
+    assert.deepEqual(ir.diagnostics[0].source, { file: 'main.tsp', line, column });
+    assert.equal(ir.structural.order, 0);
+  }
 });
 
 test('Цепочки const сохраняют соседние пороги uint64, непредставимые аргументы дают диагностику', async t => {

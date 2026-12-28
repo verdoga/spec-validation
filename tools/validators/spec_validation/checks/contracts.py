@@ -39,6 +39,31 @@ def formalization_lines(report):
             yield "  Все записи — --format json"
 
 
+def diagnostic_lines(diagnostics):
+    groups = {}
+    for index, item in enumerate(diagnostics):
+        owner, message = item.get("owner"), item["message"]
+        loc = item.get("source") or {}
+        prefix = f"{owner} — "
+        cause = message[len(prefix):] if owner and message.startswith(prefix) else None
+        coords = tuple(loc.get(k) for k in ("file", "line", "column"))
+        key = (item["severity"], item["code"], *coords, cause) if cause and all(coords) else index
+        group = groups.setdefault(key, dict(first=item, cause=cause, owners=set(), unchecked=0))
+        group["owners"].add(owner)
+        group["unchecked"] += item.get("uncheckedCount", len(item.get("uncheckedPaths", [])))
+    for group in groups.values():
+        item = group["first"]
+        loc = item.get("source") or {}
+        place = ":".join(str(loc[k]) for k in ("file", "line", "column") if k in loc)
+        count = len(group["owners"])
+        message = item["message"]
+        if count > 1:
+            message = f"{group['cause']}. Специализаций {count}, пример — {item['owner']}"
+        if group["unchecked"]:
+            message += f". Непроверенных путей {group['unchecked']}"
+        yield " ".join(filter(None, (item["severity"], item["code"], place, message)))
+
+
 def summary(report):
     lines = []
     if report.get("overrides"):
@@ -102,10 +127,7 @@ def summary(report):
     for name in ("gherkin", "coverage", "mutations", "sensitivity"):
         if report.get(name, {}).get("reason"):
             lines.append(f"{name} — {report[name]['reason']}")
-    for item in report.get("diagnostics", []):
-        loc = item.get("source") or {}
-        place = ":".join(str(loc[k]) for k in ("file", "line", "column") if k in loc)
-        lines.append(" ".join(filter(None, (item["severity"], item["code"], place, item["message"]))))
+    lines.extend(diagnostic_lines(report.get("diagnostics", [])))
     return "\n".join(lines)
 
 

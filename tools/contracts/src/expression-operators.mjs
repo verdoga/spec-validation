@@ -103,14 +103,28 @@ export function operands(op, value, fail) {
   return { args: value };
 }
 
-export function checkSignature(op, args, types, { validEvent, validType }, fail) {
+function comparable([left, right], inputs) {
+  if (left !== 'dynamic' && right !== 'dynamic') return left === right;
+  const [a, b] = inputs ?? [];
+  if (!a?.checked && !b?.checked) return true;
+  // У двух чтений одного и того же значения варианты совпадают попарно.
+  if (a.selector && a.selector === b.selector && a.binding === b.binding) return true;
+  const xs = a.checked ?? [left], ys = b.checked ?? [right];
+  for (const x of xs) for (const y of ys) {
+    if (a.excluded?.includes(y) || b.excluded?.includes(x)) return false;
+    if (x !== 'dynamic' && y !== 'dynamic' && x !== y) return false;
+  }
+  return true;
+}
+
+export function checkSignature(op, args, types, { validEvent, validType }, fail, inputs) {
   const { args: expected, type, variadic } = operation(op);
   types.forEach((value, i) => {
     const spec = expected[variadic ? 0 : i];
     if (!allowed(spec, value)) fail('Неверный тип операнда ' + (i + 1) + ' у ' + op +
       ', ожидался ' + [spec].flat().join('/'));
   });
-  if (['gt', 'ge', 'lt', 'le'].includes(op) && !types.includes('dynamic') && types[0] !== types[1]) {
+  if (['gt', 'ge', 'lt', 'le'].includes(op) && !comparable(types, inputs)) {
     fail('У ' + op + ' нужны две строки или два числа');
   }
   if (['is', 'isAssignable'].includes(op) && validType && typeof args[1] === 'string' && !validType(args[1])) {

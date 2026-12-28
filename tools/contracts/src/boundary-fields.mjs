@@ -27,16 +27,20 @@ export function boundaryFields(types, operations, { constrained, prepare, narrow
       child.parents.push(entry);
       entry.children.push({ child, suffix, values, node });
     }
-    if (t.kind === 'Model') {
+    if (t.kind === 'Model' || t.kind === 'Record') {
       for (const p of t.properties ?? []) {
         link(plan(p), '.' + p.name, function* (value) {
           if (value && Object.hasOwn(value, p.name)) yield value[p.name];
         }, t.id + '.' + p.name);
       }
-    } else if (t.kind === 'Array' || t.kind === 'Record') {
+    }
+    if (t.kind === 'Array' || t.kind === 'Record') {
       const array = t.kind === 'Array';
+      const declared = !array && index.properties(t.id);
       link(plan({ type: t.element }), array ? '[]' : '{*}', function* (value) {
-        if (value) yield* array ? value : Object.values(value);
+        if (!value) return;
+        if (array) yield* value;
+        else for (const key of Object.keys(value)) if (!declared.has(key)) yield value[key];
       });
     } else if (t.kind === 'Tuple') {
       for (const [i, type] of t.elements.entries()) {

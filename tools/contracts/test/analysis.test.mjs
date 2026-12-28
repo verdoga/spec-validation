@@ -33,6 +33,70 @@ function good(...rules) {
   return output;
 }
 
+test('неизвестный владелец сохраняет все зависимые пути и независимые ошибки условия', () => {
+  const exists = path => ({ exists: { path } });
+  const { diagnostics } = build(
+    ['absent', 'call', 'S.check', 'print'],
+    ['absent', 'ensures', { and: [
+      exists('arg.data'), exists('arg.data'), exists('result.value'),
+      { forAll: [{ path: 'arg.rows' }, exists('item.text')] },
+      { literal: true }, exists('parent.id'), exists('self.value'),
+      exists('steps.S.check.arg.data'), exists('steps.S.check.arg.missing'), exists('arg..data'),
+      { typo: true }, {}, { eq: [true] }, { gt: [{ count: true }, 0] },
+    ] }],
+    ['run', 'ensures', exists('arg.missing')]);
+  const [call, rule] = diagnostics;
+  assert.deepEqual([call.code, call.uncheckedPaths], ['rule.owner', []]);
+  assert.deepEqual([rule.code, rule.severity, rule.rule, rule.owner], ['rule.owner', 'error', 'r1', 'absent']);
+  assert.deepEqual(rule.uncheckedPaths.map(x => x.path),
+    ['arg.data', 'arg.data', 'result.value', 'arg.rows', 'arg.rows.0.text']);
+  assert.equal(rule.uncheckedPaths.at(-1).selector, 'arg.rows.*.text');
+  assert.equal(new Set([call.id, rule.id, ...rule.uncheckedPaths.map(x => x.id)]).size, 7);
+  for (const path of rule.uncheckedPaths) {
+    assert.equal(path.status, 'unchecked');
+    assert.deepEqual(path.dependsOn, [rule.id]);
+  }
+  const independent = diagnostics.slice(2);
+  assert.deepEqual(independent.map(d => d.code).sort(), ['condition.arity', 'condition.operator',
+    ...Array(5).fill('condition.path'), 'condition.shape', 'condition.type']);
+  for (const path of ['parent.id', 'self.value', 'steps.S.check.arg.missing', 'arg.missing']) {
+    assert.ok(independent.some(d => d.code === 'condition.path' && d.message.endsWith('путь ' + path)));
+  }
+  assert.equal(independent.at(-1).rule, 'r2');
+});
+
+test('у модели и параметра без владельца откладывается лишь self, включая повторные правила', () => {
+  const subject = { kind: 'ModelProperty', model: 'run::parameters', name: 'entry', type: 'string' };
+  const self = { path: 'self.name' };
+  const ir = { types: [], operations: [], rules: [
+    { id: 'model', owner: 'Row', subject: { kind: 'Model', type: 'Row' }, kind: 'invariant',
+      args: [{ and: [{ exists: self }, { exists: { path: 'arg.value' } }] }] },
+    { id: 'first', owner: 'run::parameters.entry', subject, kind: 'invariant', args: [{ exists: self }] },
+    { id: 'next', owner: 'run::parameters.entry', subject, kind: 'invariant', args: [{ absent: self }] },
+  ] };
+  const { diagnostics } = analyzeSpec(ir);
+  assert.deepEqual(diagnostics.map(d => d.code), ['rule.owner', 'rule.owner', 'rule.owner', 'condition.path']);
+  for (const error of diagnostics.slice(0, 3)) {
+    assert.deepEqual(error.uncheckedPaths.map(p => [p.path, p.dependsOn]), [['self.name', [error.id]]]);
+  }
+  assert.match(diagnostics.at(-1).message, /arg\.value/);
+  ir.types.push({ id: 'Row', kind: 'Model', properties: [{ name: 'name', type: 'string' }] });
+  ir.operations.push({ id: 'run', parameters: [{ name: 'entry', type: 'string' }], returns: ['void'] });
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => [d.rule, d.code]),
+    [['model', 'condition.path'], ['first', 'condition.path'], ['next', 'condition.path']]);
+});
+
+test('лимит времени и forEach не теряют ошибки формы и чужого источника без операции', () => {
+  const inputs = forEach => ['missing', 'call', 'S.read', 'print', { parameter: 'print::parameters.data', forEach }];
+  const { diagnostics } = build(['missing', 'timeout', { path: 'arg.limit' }],
+    inputs({ map: [{ path: 'arg.items' }, { path: 'item.text' }] }));
+  assert.deepEqual(diagnostics.map(d => [d.code, d.uncheckedPaths?.map(p => p.path)]),
+    [['rule.owner', ['arg.limit']], ['rule.owner', ['arg.items', 'arg.items.0.text']]]);
+  fails('call.collection', inputs('result.values'));
+  fails('call.collection', inputs({ map: [{ path: 'arg.items' }, { path: 'old.data.unknown' }] }));
+  fails('call.element', inputs({ map: [{ path: 'arg.items' }, 42] }));
+});
+
 test('две проекции, происхождение, шаги и условие', () => {
   const { data, behavior, metrics } = good(phase(), step(), flow, second, first,
     ['run', 'requires', { gt: [{ path: 'arg.data' }, 0] }]);

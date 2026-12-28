@@ -48,20 +48,22 @@ function instance(op, type, right, value, ctx) {
 
 function compare(expr, op, left, right, meter) {
   const numbers = isNumeric(left) && isNumeric(right);
-  if (numbers) {
-    if (!meter.spend(Math.floor((numberSize(left) + numberSize(right)) / 16))) return unknown;
-    meter.observed?.add(expr);
-  }
-  if (op === 'eq' || op === 'ne') {
+  if (!numbers && (op === 'eq' || op === 'ne')) {
     const same = meter.equal(left, right);
     return op === 'eq' ? same : negate(same);
   }
-  if (!numbers && (typeof left !== 'string' || typeof right !== 'string')) return unknown;
-  if (!numbers && (!meter.fits(left) || !meter.fits(right) ||
-      !meter.spend(Math.floor((left.length + right.length) / 64)))) return unknown;
-  const cmp = numbers ? compareNumbers(left, right) : left === right ? 0 : left < right ? -1 : 1;
-  if (cmp === undefined) return unknown;
-  return { lt: cmp < 0, le: cmp <= 0, gt: cmp > 0, ge: cmp >= 0 }[op];
+  let cmp;
+  if (numbers) {
+    if (!meter.spend(Math.floor((numberSize(left) + numberSize(right)) / 16))) return unknown;
+    cmp = compareNumbers(left, right);
+    if (cmp === undefined) return unknown;
+    meter.observed?.add(expr, left, right);
+  } else {
+    if (typeof left !== 'string' || typeof right !== 'string') return unknown;
+    if (!meter.fits(left) || !meter.fits(right) || !meter.spend(Math.floor((left.length + right.length) / 64))) return unknown;
+    cmp = left === right ? 0 : left < right ? -1 : 1;
+  }
+  return { eq: cmp === 0, ne: cmp !== 0, lt: cmp < 0, le: cmp <= 0, gt: cmp > 0, ge: cmp >= 0 }[op];
 }
 
 function compute(expr, ctx, scope, meter, depth) {

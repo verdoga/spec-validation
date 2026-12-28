@@ -19,11 +19,10 @@ function projectedType(type, field, types, properties) {
   if (path.length > 64) return;
   for (const name of path) {
     const def = types.get(type);
-    if (def?.kind === 'Record') type = def.element;
-    else if (def?.kind === 'Array' || def?.kind === 'Tuple') {
+    if (def?.kind === 'Array' || def?.kind === 'Tuple') {
       if (!/^(0|[1-9]\d*)$/.test(name) || Number(name) >= 0xffffffff) return;
       type = def.elements?.[name] ?? def.element;
-    } else type = properties(type).get(name)?.type;
+    } else type = properties(type).get(name)?.type ?? (def?.kind === 'Record' ? def.element : undefined);
     if (!type) return;
   }
   return type;

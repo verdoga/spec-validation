@@ -146,15 +146,24 @@ export function analyzeImpact(ir, {graphs, targets, scenarios = []} = {}) {
   const operations = ir.operations.map(op => op.id);
   const index = impactWalker({operations, rules, invocations:calls(operations),
     flows:[...flows.values()], dependencies:edges});
+  const limit = (targets ? 64 : 16) * 1024 * 1024;
   let size = 0;
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    // После выбора compact длины путей больше не нужны. На малом остатке
+    // запроса оставляем обычный обход без построения общего индекса.
+    if (size > limit && rows.length - i >= 32) {
+      const counts = index.batch(rows.slice(i).map(row => row.key ?? row.target));
+      for (let j = 0; j < counts.length; j++) rows[i + j].counts = counts[j];
+      break;
+    }
+    const row = rows[i];
     const summary = index.walk(row.key ?? row.target);
     row.counts = {...summary.counts};
     size += summary.size;
   }
   // Меняется только представление. Для небольших запросов повторяем обход
   // с материализацией путей, для больших передаём общую таблицу зависимостей.
-  const compact = size > (targets ? 64 : 16) * 1024 * 1024;
+  const compact = size > limit;
   const {used} = index;
   const selected = new Set(used.rules);
   const byId = new Map(rules.map(rule => [rule.id, rule]));

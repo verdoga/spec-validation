@@ -18,7 +18,7 @@ function affected(types, rules, subtypes = false) {
       if (!parents.has(t.id)) parents.set(t.id, []);
       parents.get(t.id).push(t.base);
     }
-    for (const child of [t.base, t.element, ...t.elements ?? [], ...t.variants ?? [],
+    for (const child of [t.base, ...t.intersections ?? [], t.element, ...t.elements ?? [], ...t.variants ?? [],
       ...t.properties?.map(p => p.type) ?? []]) {
       if (!child) continue;
       if (!parents.has(child)) parents.set(child, []);
@@ -66,27 +66,39 @@ export function invariantIndex(ir, index) {
       byName.get(rule.subject.name).push(rule);
     }
   }
-  // Общая часть цепочки не копируется для каждого потомка. Пустые
-  // звенья ссылаются сразу на ближайшего предка с правилами.
-  function* applicable(type) {
-    let node = inherited.get(type);
-    if (!inherited.has(type)) {
-      const path = new Set();
-      let id = type;
-      while (id && !path.has(id) && !inherited.has(id)) {
-        path.add(id);
-        id = types.get(id)?.base;
-      }
-      const cycle = path.has(id);
-      node = inherited.get(id);
-      for (const name of [...path].reverse()) {
-        if (own.has(name)) node = { rules: own.get(name), next: node };
-        if (!cycle) inherited.set(name, node);
-      }
+  // База и операнды пересечения описывают то же значение. Сохраняем
+  // общие части графа правил по ссылке, сворачиваем звенья без правил
+  // и развилок. Глубина такого графа не расходует глубину фикстуры.
+  function prepare(type) {
+    const stack = [];
+    function enter(id) {
+      const t = types.get(id);
+      const sources = t?.base ? [t.base] : t?.intersections ?? [];
+      const node = { rules: own.get(id), next: [] };
+      inherited.set(id, node);
+      stack.push({ id, node, sources, position: 0 });
     }
-    while (node) {
-      yield* node.rules;
-      node = node.next;
+    enter(type);
+    while (stack.length) {
+      const frame = stack.at(-1), { id, node, sources } = frame;
+      if (frame.position < sources.length) {
+        const source = sources[frame.position++];
+        if (!inherited.has(source)) enter(source);
+        continue;
+      }
+      stack.pop();
+      node.next = [...new Set(sources.map(key => inherited.get(key)).filter(Boolean))];
+      if (!node.rules && node.next.length <= 1) inherited.set(id, node.next[0]);
+    }
+  }
+  function* applicable(type) {
+    if (!inherited.has(type)) prepare(type);
+    const root = inherited.get(type);
+    if (!root) return;
+    const pending = new Set([root]);
+    for (const node of pending) {
+      if (node.rules) yield* node.rules;
+      for (const source of node.next) pending.add(source);
     }
   }
   return { relevant, possible, parameters, applicable };
@@ -155,8 +167,9 @@ export function valueInvariants(ir, index, stop, hit, catalog = invariantIndex(i
           if (error) return error;
         }
       } else if (t?.kind === 'Record') {
+        const fields = index.properties(id);
         for (const key of Object.keys(self)) {
-          const error = child(key, t.element);
+          const error = child(key, fields.get(key)?.type ?? t.element);
           if (error) return error;
         }
       } else if (Array.isArray(self)) {

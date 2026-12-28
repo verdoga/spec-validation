@@ -43,9 +43,9 @@ function collection(call, site, stop) {
   }
   let items;
   try {
-    const { arg, steps, history, metadata, assignable } = context;
-    items = typeof forEach === 'string' ? read(context, forEach)
-      : evaluateExpression(forEach, { arg, steps, history, metadata, assignable });
+    const { arg, old, steps, history, metadata, assignable } = context;
+    const inputs = { arg, old, steps, history, metadata, assignable };
+    items = typeof forEach === 'string' ? read(inputs, forEach) : evaluateExpression(forEach, inputs);
   } catch (e) {
     stop('INVALID_CONDITION', e.message, call.step, site.rule);
   }

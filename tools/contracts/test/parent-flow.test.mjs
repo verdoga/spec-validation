@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { analyzeFormalization, analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+import { analyzeBoundaries, analyzeFormalization, analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
 
 const program = `
   model Request { id:string; }
@@ -166,6 +166,41 @@ test('статическая принадлежность параметров, 
   ]) {
     const rules = ir.rules.map(r => r !== rule ? r : { ...r, args: r.args.with(i, replacement) });
     assert.deepEqual(analyzeSpec({ ...ir, rules }).diagnostics.map(d => d.code), ['flow.' + kind]);
+  }
+});
+
+test('явное поле пересечения с Record точнее индексатора в передачах, условиях и границах', async t => {
+  const { ir } = await fixture(t, `
+    model Note { @minLength(2) subject:string; meta:{key:string;}; }
+    alias Open = Note & Record<unknown>;
+    enum Step { send }
+    op send(text:string):Open;
+    @call(Step.send,send)
+    @inputFlow(publish::parameters.note,Step.send,send::parameters.text,{field:"subject"})
+    @returnFlow(Step.send,Open,string,{field:"meta.key"})
+    @ensures(#{exists:#{path:"arg.note.extension.label"}})
+    op publish(note:Open):string;
+    @call(Step.send,send)
+    @inputFlow(deliver::parameters.fields,Step.send,send::parameters.text,{field:"extra"})
+    op deliver(fields:Record<string>):void;`);
+  run(ir, `Feature: Records
+    Scenario: Transfer
+      When I call App.publish(note={"subject":"hi","meta":{"key":"a"},"extension":{"label":"x"}}) as p
+      And I call App.send(text=$p::arg.note.subject) as x at p.App.Step.send
+      Then x is App.Open = {"subject":"hi","meta":{"key":"b"}}
+      And p is string = $x.meta.key`);
+  assert.deepEqual(analyzeBoundaries(ir, []).points.map(p => [p.path, p.value]),
+    [1, 2, 3].map(n => ['arg.note.subject', n]));
+  for (const [kind, replacement, code] of [
+    ['inputFlow', { field: 'subject.missing' }, 'flow.field'],
+    ['inputFlow', { field: 'meta' }, 'flow.type'],
+    ['returnFlow', { field: 'meta.missing' }, 'flow.field'],
+    ['ensures', { exists: { path: 'arg.note.subject.missing' } }, 'condition.path'],
+    ['ensures', { gt: [{ get: [{ path: 'arg.note' }, 'subject'] }, 0] }, 'condition.type'],
+  ]) {
+    const rules = ir.rules.map(r => r.owner === 'App.publish' && r.kind === kind
+      ? { ...r, args: r.args.with(-1, replacement) } : r);
+    assert.deepEqual(analyzeSpec({ ...ir, rules }).diagnostics.map(d => d.code), [code]);
   }
 });
 

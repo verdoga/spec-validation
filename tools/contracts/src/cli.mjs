@@ -116,6 +116,28 @@ function formalizationReport(report) {
   }
 }
 
+function* diagnosticLines(diagnostics) {
+  const groups = new Map();
+  for (const [index, d] of diagnostics.entries()) {
+    const {owner, source, message, severity, code} = d;
+    const prefix = owner + " — ";
+    const cause = owner && message.startsWith(prefix) ? message.slice(prefix.length) : undefined;
+    const key = cause && source?.file && source.line && source.column
+      ? JSON.stringify([severity, code, source.file, source.line, source.column, cause]) : index;
+    if (!groups.has(key)) groups.set(key, {first:d, cause, owners:new Set(), unchecked:0});
+    const group = groups.get(key);
+    group.owners.add(owner);
+    group.unchecked += d.uncheckedPaths?.length ?? 0;
+  }
+  for (const {first, cause, owners, unchecked} of groups.values()) {
+    const {source, severity, code} = first;
+    const place = source ? [source.file, source.line, source.column].filter(Boolean).join(":") : "";
+    let message = owners.size > 1 ? cause + ". Специализаций " + owners.size + ", пример — " + first.owner : first.message;
+    if (unchecked) message += ". Непроверенных путей " + unchecked;
+    yield [severity, code, place, message].filter(Boolean).join(" ");
+  }
+}
+
 function textReport(report) {
   const {ok, diagnostics, metrics, stage, coverage, scenarios, sensitivity} = report;
   console.log((ok ? "OK " : "FAIL ") + stage);
@@ -130,10 +152,7 @@ function textReport(report) {
   }
   for (const [name, m] of Object.entries(metrics.protocols ?? {})) graphLine("Протокол " + name, m);
   if (scenarios.length) console.log("Сценариев " + scenarios.length);
-  for (const d of diagnostics) {
-    const place = d.source ? [d.source.file, d.source.line, d.source.column].filter(Boolean).join(":") : "";
-    console.error([d.severity, d.code, place, d.message].filter(Boolean).join(" "));
-  }
+  for (const line of diagnosticLines(diagnostics)) console.error(line);
   if (coverage.status === "evaluated") {
     for (const [metric, value] of Object.entries(coverage)) {
       if (metric === "status") continue;
@@ -264,7 +283,8 @@ function pythonSummary(report) {
   const counts = data => Object.fromEntries(Object.entries(data)
     .filter(([, value]) => value === null || typeof value !== "object"));
   const brief = {ok, stage, strong, metrics: counts(metrics), coverage: counts(coverage),
-    diagnostics:diagnostics.map(({severity, code, message, source}) => ({severity, code, message, source}))};
+    diagnostics:diagnostics.map(({severity, code, message, source, owner, uncheckedPaths}) =>
+      ({severity, code, message, source, owner, uncheckedCount:uncheckedPaths?.length}))};
   for (const key of ["structural", "data", "behavior", "scenarios"]) {
     if (metrics[key]) brief.metrics[key] = counts(metrics[key]);
   }

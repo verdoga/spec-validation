@@ -6,6 +6,7 @@ import { typeIndex } from './trace-types.mjs';
 import { componentsOf, strongComponents } from './termination.mjs';
 import { checkTransitionGroup } from './transition-guards.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
+import { restrictVariants } from './expression-types.mjs';
 import { sitePath } from './iterations.mjs';
 import { checkParentFlow, parentFlow } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
@@ -156,8 +157,22 @@ export function analyzeSpec(ir) {
   const ops = new Map(ir.operations.map(op => [op.id, op]));
   const { types, accepts, known, mismatch, properties } = typeIndex(ir);
   const report = (r, code, message, severity = 'error', details = {}) => diagnostics.push({
-    ...details, severity, code, message: r.owner + ' — ' + message, rule: r.id, source: r.source,
+    ...details, severity, code, message: r.owner + ' — ' + message, owner: r.owner, rule: r.id, source: r.source,
   });
+  const missingOwners = new Map();
+  function unknownOwner(rule, message) {
+    const id = 'rule.owner:' + (missingOwners.size + 1), uncheckedPaths = [];
+    report(rule, 'rule.owner', message, 'error', { id, uncheckedPaths });
+    // У шагов, снимков и состояний собственные источники типов. Смотрим
+    // на корень до перехода от steps.<место>.arg к аргументам потомка.
+    const dependent = rule.subject ? /^self(?:\.|$)/ : /^(?:arg|result)(?:\.|$)/;
+    missingOwners.set(rule, (path, selector = path) => {
+      if (!dependent.test(selector)) return false;
+      uncheckedPaths.push({ id: id + ':path:' + (uncheckedPaths.length + 1), status: 'unchecked',
+        path, ...(selector !== path && { selector }), dependsOn: [id] });
+      return true;
+    });
+  }
   function checkScope(r, type, code) {
     const inputs = ops.get(r.owner)?.parameters.filter(p => p.type === type) ?? [];
     if (inputs.length !== 1 || inputs[0].optional) {
@@ -264,16 +279,18 @@ export function analyzeSpec(ir) {
     }
     if (r.subject) {
       const { model, name, type, kind } = r.subject;
-      const valid = kind === 'Model' ? types.has(type) : model?.endsWith('::parameters')
-        ? data.hasNode(owner) && data.getNodeAttribute(owner, 'type') === type
-        : properties(model).get(name)?.type === type;
-      if (!valid) report(r, 'rule.owner', 'Неизвестный владелец инварианта');
+      const valid = kind === 'Model' ? owner === type && types.has(type) :
+        owner === model + '.' + name && (model?.endsWith('::parameters')
+          ? data.hasNode(owner) && data.getNodeAttribute(owner, 'kind') === 'Parameter' &&
+            data.getNodeAttribute(owner, 'type') === type
+          : properties(model).get(name)?.type === type);
+      if (!valid) unknownOwner(r, 'Неизвестный владелец инварианта');
       for (const graph of [behavior, data]) {
         if (!graph.hasNode(owner)) put(graph, owner, kind, { type, source: r.source });
       }
       continue;
     }
-    if (!ops.has(owner)) report(r, 'rule.owner', 'Неизвестная операция');
+    if (!ops.has(owner)) unknownOwner(r, 'Неизвестная операция');
     if (kind === 'snapshot') {
       if (snapshots.has(owner)) report(r, 'snapshot.duplicate', 'Допустим один снимок операции');
       snapshots.set(owner, r);
@@ -323,37 +340,46 @@ export function analyzeSpec(ir) {
     }
     return 'dynamic';
   };
-  function project(type, parts, mode) {
+  const projection = { base, properties, accepts, types };
+  function project(type, parts, mode, guards) {
     let current = new Set([type]);
     // Каждую пару (тип, позиция в пути) посещаем один раз. Варианты
     // объединения могут иметь общие подтипы или циклические ссылки.
     for (let i = 0; i <= parts.length && current.size; i++) {
       const part = parts[i], next = new Set();
       const index = /^(0|[1-9]\d*)$/.test(part) && Number(part) < 0xffffffff;
+      const restricted = guards?.filter(g => g.tail === parts.length - i);
       for (const id of current) {
         if (id === 'unknown') return ['dynamic'];
         const t = types.get(id);
         if (t?.variants) {
           for (const variant of t.variants) current.add(variant);
-        } else if (part === undefined) {
-          next.add(mode === 'record' && t?.kind === 'Record' ? 'record' : base(id));
+          continue;
+        }
+        if (restricted?.length && !restrictVariants(current, id, t, mode, restricted, projection)) continue;
+        if (part === undefined) {
+          next.add(mode === 'probe' ? id : mode === 'record' && t?.kind === 'Record' ? 'record' : base(id));
         } else if (t?.kind === 'Tuple') {
           if (part === '*') {
             if (!t.elements.length) return ['dynamic'];
             for (const element of t.elements) next.add(element);
           } else if (index && Number(part) < t.elements.length) next.add(t.elements[part]);
-        } else if (t?.element && (t.kind === 'Record' || index || part === '*')) next.add(t.element);
-        else {
+        } else {
           const field = properties(id).get(part);
           if (field) next.add(field.type);
+          else if (t?.element && (t.kind === 'Record' || index || part === '*')) next.add(t.element);
         }
       }
       current = next;
     }
     return [...current];
   }
-  function checkPath(rule, path, mode, selector = path) {
-    const invalid = () => { report(rule, 'condition.path', 'Неизвестный путь ' + path); return 'dynamic'; };
+  function checkPath(rule, path, mode, selector = path, outcome, guards) {
+    const invalid = () => {
+      if (mode === 'probe') return;
+      report(rule, 'condition.path', 'Неизвестный путь ' + path);
+      return 'dynamic';
+    };
     let op = ops.get(rule.owner);
     let [root, ...parts] = selector.split('.');
     if (root === 'parent' || (root === 'self') !== !!rule.subject) return invalid();
@@ -386,27 +412,36 @@ export function analyzeSpec(ir) {
     }
     let candidates;
     if (dataPath) {
-      candidates = project(snapshots.get(rule.owner).args[0], parts.slice(1), mode);
+      candidates = project(snapshots.get(rule.owner).args[0], parts.slice(1), mode, guards);
     } else if (root === 'self' && rule.subject) {
-      candidates = project(rule.subject.type, parts, mode);
+      candidates = project(rule.subject.type, parts, mode, guards);
     } else if (root === 'arg') {
       if (!parts.length) return 'object';
       const p = op?.parameters.find(p => p.name === parts[0]);
-      candidates = p ? project(p.type, parts.slice(1), mode) : [];
+      candidates = p ? project(p.type, parts.slice(1), mode, guards) : [];
     } else if (root === 'result') {
-      candidates = op?.returns.flatMap(t => project(t, parts, mode)) ?? [];
+      candidates = op?.returns.flatMap(t => outcome === undefined || outcome === t ? project(t, parts, mode, guards) : []) ?? [];
     } else return 'dynamic';
+    if (mode === 'probe') return candidates;
+    if (mode === 'kinds') return [...new Set(candidates)];
     if (mode === 'record') return candidates.length > 0 && candidates.every(t => t === 'record');
     if (!candidates.length) return invalid();
-    return new Set(candidates).size === 1 ? candidates[0] : 'dynamic';
+    const kinds = new Set(candidates);
+    return kinds.size === 1 ? candidates[0] : [...kinds];
   }
 
   function iteration(rule) {
     const { owner } = rule;
+    const snapshot = snapshots.get(owner);
     checkIteration(rule, {
-      ops, lookup: name => calls.get(key(owner, name)), types, properties, base, accepts, mismatch, report,
-      link({ origin, name, operation, results }, { parameter, site, ...details }) {
+      ops, lookup: name => calls.get(key(owner, name)), snapshot, types, properties, base, accepts, mismatch, report,
+      skipPath: missingOwners.get(rule),
+      link({ origin, path, name, operation, results }, { parameter, site, ...details }) {
         if (origin) {
+          if (path) {
+            if (!data.hasNode(origin)) put(data, origin, 'Path', { path, source: rule.source });
+            connect(data, snapshot.id, 'snapshotValue', origin, rule);
+          }
           connect(data, origin, 'forEach', parameter, rule, { site, ...details });
           return;
         }
@@ -452,7 +487,9 @@ export function analyzeSpec(ir) {
       const events = new Set();
       const options = {
         valueOnly: !!r.subject,
-        resolvePath: (path, mode, selector) => checkPath(r, path, mode, selector),
+        variantPath: true,
+        skipPath: missingOwners.get(r),
+        resolvePath: (path, mode, selector, outcome, guards) => checkPath(r, path, mode, selector, outcome, guards),
         validState: name => protocols.get(parent(name))?.graph.hasNode(name),
         validEvent: name => ops.has(name) && events.add(name),
         validType: name => ['number', 'array', 'object'].includes(name) || !!known(name),

@@ -105,6 +105,7 @@ export function analyzeFormalization(ir, diagnostics = []) {
     const type = types.get(id);
     if (!type) continue;
     if (type.base) reached.add(type.base);
+    for (const operand of type.intersections ?? []) reached.add(operand);
     if (type.element) reached.add(type.element);
     for (const target of type.variants ?? type.elements ?? []) reached.add(target);
     for (const field of type.properties ?? []) if (!field.inherited) reached.add(field.type);
