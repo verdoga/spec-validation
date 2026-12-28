@@ -1,0 +1,25 @@
+{
+  "expressions": [
+    {"type": "Shop.Result<string>", "error": "invalid-argument"}
+  ],
+  "cases": [
+    {
+      "type": "Shop.Quantity",
+      "accept": ["1", "99"],
+      "reject": {"unassignable": ["0", "100", "3.5"]}
+    },
+    {
+      "type": "Shop.Item",
+      "accept": ["#{sku: \"P01\", quantity: 2}"],
+      "reject": {
+        "missing-property": [{"from": 0, "replace": ", quantity: 2", "with": ""}]
+      }
+    },
+    {
+      "type": "Shop.Request",
+      "each": "Shop.Channel",
+      "accept": ["#{channel: Shop.Channel.{member}, quantity: 1}"],
+      "reject": {"unassignable": [{"from": 0, "replace": "quantity: 1", "with": "quantity: 0"}]}
+    }
+  ]
+}

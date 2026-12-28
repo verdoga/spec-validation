@@ -1,0 +1,75 @@
+// Проверяем код, строку и файл одновременно. Ошибка в импорте не заменяет ожидаемый отказ.
+export async function assertLines({ tsp, virtual, describe }, lines, expected = new Map(), labels = new Map()) {
+  const { program, source } = await virtual(lines);
+  const errors = [];
+  for (const diagnostic of program.diagnostics) {
+    const location = tsp.getSourceLocation(diagnostic.target);
+    if (location?.file.path === source.path) {
+      const row = source.getLineAndCharacterOfPosition(location.pos).line;
+      if (diagnostic.severity === "error" && expected.get(row) === diagnostic.code) {
+        expected.delete(row);
+        continue;
+      }
+      const label = labels.get(row) ?? lines[row].slice(0, 180);
+      errors.push(label + " — " + diagnostic.code + " — " + diagnostic.message);
+    } else {
+      errors.push(describe(diagnostic));
+    }
+  }
+  for (const [row, code] of expected) {
+    const label = labels.get(row) ?? "Строка " + (row + 1);
+    errors.push(label + " — ожидалась " + code + " — " + lines[row].slice(0, 180));
+  }
+  if (errors.length) throw new Error(errors.slice(0, 10).join("\n") + "\nОшибок " + errors.length);
+}
+
+function enumMembers(program, name) {
+  if (!name) return [null];
+  const [type] = program.resolveTypeReference(name);
+  if (type?.kind !== "Enum" || !type.members.size) throw new Error("Нет элементов enum " + name);
+  return type.members.keys();
+}
+
+function literal(item, value, label) {
+  if (typeof value === "string") return value;
+  const base = item.accept?.[value.from];
+  if (!base || base.indexOf(value.replace) < 0 || base.indexOf(value.replace) !== base.lastIndexOf(value.replace)) {
+    throw new Error(label + " — нужна единственная подстрока " + value.replace + " в accept[" + value.from + "]");
+  }
+  if (value.replace === value.with) throw new Error(label + " — замена без изменений");
+  return base.replace(value.replace, () => value.with);
+}
+
+export async function checkExamples(context, data) {
+  const lines = [...context.imports, ...(data.declarations ?? [])];
+  const expected = new Map();
+  const labels = new Map();
+  function add(label, line, error) {
+    if (error) expected.set(lines.length, error);
+    labels.set(lines.length, label);
+    lines.push(line);
+  }
+  for (const [i, { type, error }] of (data.expressions ?? []).entries()) {
+    add("expressions[" + i + "]", "alias SpecType" + i + " = " + type + ";", error);
+  }
+  for (const [i, item] of (data.cases ?? []).entries()) {
+    const key = "cases[" + i + "]";
+    for (const member of enumMembers(context.program, item.each)) {
+      const fill = text => member === null ? text : text.replaceAll("{member}", member);
+      const test = (value, label, error) => {
+        const sample = "const specSample" + labels.size + ": " + fill(item.type) + " = " + fill(value) + ";";
+        add(label + (member ? " (" + member + ")" : ""), sample, error);
+      };
+      for (const [j, value] of (item.accept ?? []).entries()) test(value, key + ".accept[" + j + "]");
+      for (const [code, values] of Object.entries(item.reject ?? {})) {
+        for (const [j, value] of values.entries()) {
+          const label = key + ".reject." + code + "[" + j + "]";
+          test(literal(item, value, label), label, code);
+        }
+      }
+    }
+  }
+  const rejected = expected.size;
+  await assertLines(context, lines, expected, labels);
+  return "проверок " + labels.size + ", ожидаемых отказов " + rejected;
+}

@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Ограничения строковых скаляров TypeSpec",
+  "type": "object", "additionalProperties": false, "required": ["scalars"],
+  "properties": {
+    "coverAll": { "type": "boolean" },
+    "scalars": {
+      "type": "object", "minProperties": 1,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "anyOf": [{"required": ["accept"]}, {"required": ["reject"]}],
+        "properties": {
+          "accept": { "$ref": "#/definitions/values" },
+          "reject": { "$ref": "#/definitions/values" },
+          "pattern": { "type": "string" },
+          "minLength": { "type": "integer", "minimum": 0 },
+          "field": { "type": "string", "minLength": 1 },
+          "forbid": { "$ref": "#/definitions/values" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "values": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+  }
+}

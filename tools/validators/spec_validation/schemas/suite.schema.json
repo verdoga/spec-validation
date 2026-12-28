@@ -1,0 +1,98 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Набор проверок спецификаций",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version"],
+  "minProperties": 2,
+  "properties": {
+    "version": { "const": 1 },
+    "links": { "const": true },
+    "typespec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entries": { "$ref": "#/definitions/paths" },
+        "allSources": { "type": "boolean" },
+        "dependencies": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["entry", "allow"],
+            "properties": {
+              "entry": { "$ref": "#/definitions/text" },
+              "allow": { "$ref": "#/definitions/list" },
+              "require": { "$ref": "#/definitions/paths" }
+            }
+          }
+        },
+        "models": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/model" } },
+        "patterns": { "$ref": "#/definitions/text" },
+        "examples": { "$ref": "#/definitions/paths" }
+      }
+    },
+    "structurizr": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entries": { "$ref": "#/definitions/paths" },
+        "allSources": { "type": "boolean" },
+        "acyclic": { "type": "boolean" },
+        "relationshipsIn": { "$ref": "#/definitions/text" },
+        "containerCount": { "type": "integer", "minimum": 0 },
+        "components": { "$ref": "#/definitions/list" },
+        "nodes": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "minProperties": 1,
+            "properties": {
+              "only": { "$ref": "#/definitions/list" },
+              "forbid": { "$ref": "#/definitions/paths" },
+              "group": { "$ref": "#/definitions/text" },
+              "technology": { "$ref": "#/definitions/text" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "text": { "type": "string", "minLength": 1 },
+    "list": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/text" } },
+    "paths": { "type": "array", "uniqueItems": true, "minItems": 1, "items": { "$ref": "#/definitions/text" } },
+    "model": {
+      "type": "object", "additionalProperties": false, "required": ["select"], "minProperties": 2,
+      "properties": {
+        "select": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "name": { "$ref": "#/definitions/text" },
+            "base": { "$ref": "#/definitions/text" },
+            "error": { "type": "boolean" },
+            "has": { "$ref": "#/definitions/text" },
+            "except": { "$ref": "#/definitions/paths" }
+          },
+          "anyOf": [
+            {"required": ["name"]}, {"required": ["base"]}, {"required": ["error"]}, {"required": ["has"]}
+          ]
+        },
+        "base": { "$ref": "#/definitions/text" },
+        "error": { "type": "boolean" },
+        "fields": {
+          "type": "object", "minProperties": 1, "additionalProperties": { "$ref": "#/definitions/text" }
+        },
+        "inherited": { "$ref": "#/definitions/paths" },
+        "idField": { "$ref": "#/definitions/text" },
+        "instantiate": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["type"],
+            "properties": {
+              "type": { "$ref": "#/definitions/text" },
+              "extends": { "$ref": "#/definitions/text" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

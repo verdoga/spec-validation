@@ -1,0 +1,11 @@
+# Локальные зависимости и сборки
+.tools/
+node_modules/
+dist/
+build/
+*.egg-info/
+.venv/
+__pycache__/
+*.py[cod]
+*.tsbuildinfo
+coverage/

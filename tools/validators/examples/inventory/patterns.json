@@ -1,0 +1,11 @@
+{
+  "coverAll": true,
+  "scalars": {
+    "Shop.Identifier": {"accept": ["A5"], "reject": ["a5", " "]},
+    "Shop.ProductId": {
+      "minLength": 3,
+      "accept": ["P01", "PXY"],
+      "reject": ["Q01", "P0", "P0x"]
+    }
+  }
+}

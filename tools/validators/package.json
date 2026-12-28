@@ -1,0 +1,12 @@
+{
+  "name": "@spec-validation/validators",
+  "private": true,
+  "engines": { "node": "^22.18.0 || >=24.11.0" },
+  "scripts": {
+    "test": "python3 -B -m unittest discover -s tests"
+  },
+  "dependencies": {
+    "@typespec/compiler": "1.19.0",
+    "ajv": "8.21.0"
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "typespec": {
+    "entries": ["catalog.tsp"],
+    "allSources": true,
+    "dependencies": [
+      {"entry": "catalog.tsp", "allow": ["src"], "require": ["src/types.tsp"]}
+    ],
+    "models": [
+      {
+        "select": {"name": "Shop.*", "error": true},
+        "base": "Shop.Failure",
+        "idField": "code",
+        "fields": {"sku": "Shop.ProductId"},
+        "inherited": ["detail"],
+        "instantiate": [{"type": "{namespace}.Result<{type}>"}]
+      }
+    ],
+    "patterns": "patterns.json",
+    "examples": ["orders.json"]
+  },
+  "structurizr": {
+    "entries": ["store.dsl"],
+    "acyclic": true,
+    "nodes": {
+      "kiosk": {"only": ["store"], "technology": "HTTPS"},
+      "store": {"forbid": ["kiosk"]}
+    }
+  }
+}
