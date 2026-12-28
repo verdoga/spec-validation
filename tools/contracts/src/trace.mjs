@@ -2,38 +2,33 @@ import { MultiDirectedGraph } from 'graphology';
 import { evaluateCondition } from './conditions.mjs';
 import { branchId, hasBranches, metrics, outcomeId, predicate } from './coverage.mjs';
 import { typeIndex } from './trace-types.mjs';
+import { invariantIndex, valueInvariants } from './value-invariants.mjs';
 import { verifyRelations } from './trace-relations.mjs';
+import { registerCall, variables } from './trace-children.mjs';
+import { argumentReference, returnEdges, returnReferences } from './trace-references.mjs';
+import { protocolIndex, traceState } from './trace-state.mjs';
+import { snapshotEdges, violationTarget } from './trace-snapshots.mjs';
+import { protocolOf } from './termination.mjs';
+import { orderCache } from './expression-time.mjs';
+import { observeTiming, timingEdges, timingFailures, timingPolicy, verifyTiming } from './timing.mjs';
 
-const protocolOf = member => member.slice(0, member.lastIndexOf('.'));
-const memberName = member => member.split('.').at(-1);
 const emptyHits = () => Object.fromEntries(metrics.map(key => [key, []]));
 const rejectable = new Set([
   'PRECONDITION_FAILED', 'POSTCONDITION_FAILED', 'INVARIANT_FAILED',
   'TRANSITION_FORBIDDEN', 'CALL_FORBIDDEN', 'RESOURCE_REUSED', 'WAIT_REQUIRED',
+  ...timingFailures,
 ]);
 const isLiteral = type => /^(?:true|false|null|-?\d+(?:\.\d+)?|".*")$/.test(type);
 
-function snapshot(states) {
-  const values = Object.create(null);
-  for (const [name, member] of states) {
-    const keys = name.split('.');
-    let target = values;
-    for (const key of keys.slice(0, -1)) target = target[key] ??= Object.create(null);
-    target[keys.at(-1)] = memberName(member);
-  }
-  return values;
-}
-
-function params(step, op, values, index, stop) {
+function params(step, { fields, required }, { values, index, unavailable, cache }, stop, parent) {
   const arg = Object.create(null), metadata = Object.create(null);
   for (const item of step.parameters) {
-    const field = op.parameters.find(p => p.name === item.name);
+    const field = fields.get(item.name);
     if (!field) stop('UNKNOWN_PARAMETER', 'Неизвестный параметр ' + item.name);
     const key = 'arg.' + item.name;
     let value = item.value;
     if (item.ref) {
-      const [name, ...path] = item.ref.split('.');
-      const record = index.project(values.get(name), path);
+      const record = argumentReference(item.ref, parent, values, index, stop, unavailable);
       if (record.error) stop('INVALID_REFERENCE', record.error);
       if (!index.accepts(field.type, record.type)) {
         stop('TYPE_MISMATCH', key + ' ожидает ' + field.type + ', передано ' + record.type);
@@ -42,102 +37,156 @@ function params(step, op, values, index, stop) {
       metadata[key] = { type: record.type, origin: record.origin };
     } else metadata[key] = { type: field.type };
     if (value !== undefined) {
-      const error = index.mismatch(value, metadata[key].type, field, key);
-      if (error) stop('TYPE_MISMATCH', error);
+      // Повторные ссылки на одни данные в рамках сценария. Ограничения
+      // принадлежат конкретному параметру. Инварианты проверяем на каждом шаге.
+      const type = metadata[key].type;
+      let copies;
+      if (item.ref && value && typeof value === 'object') {
+        if (!cache.has(value)) cache.set(value, new Map());
+        copies = cache.get(value);
+      }
+      let fixture = copies?.get(field);
+      if (!fixture || fixture.type !== type) {
+        fixture = index.normalize(value, type, field, key);
+        if (copies && !fixture.error) copies.set(field, { type, value: fixture.value });
+      }
+      if (fixture.error) stop('TYPE_MISMATCH', fixture.error);
+      value = fixture.value;
     }
     arg[item.name] = value;
   }
-  for (const p of op.parameters) {
-    if (!p.optional && !Object.hasOwn(arg, p.name)) stop('MISSING_ARGUMENT', 'Не передан ' + p.name);
+  for (const p of required) {
+    if (!Object.hasOwn(arg, p.name)) stop('MISSING_ARGUMENT', 'Не передан ' + p.name);
   }
   return { arg, metadata };
 }
 
-function prepare(ir, item, index, stop) {
+// Индексы живут один проход по набору. Сами сценарии, наблюдения, истории
+// протоколов и индексы событий независимы даже при повторе того же сценария.
+export function createSimulator(ir) {
+  const index = typeIndex(ir);
+  const byId = new Map(ir.operations.map(op => [op.id, op])), parameters = new Map();
+  const byOwner = new Map(), timed = new Map(), transitions = new Map();
+  for (const rule of ir.rules) {
+    if (rule.kind === 'transition') {
+      const { owner, args: [from] } = rule, name = protocolOf(from);
+      if (!transitions.has(owner)) transitions.set(owner, new Map());
+      const protocols = transitions.get(owner);
+      if (!protocols.has(name)) protocols.set(name, { first: rule, states: new Map() });
+      const { states } = protocols.get(name);
+      if (!states.has(from)) states.set(from, []);
+      states.get(from).push(rule);
+      continue;
+    }
+    if (!byOwner.has(rule.owner)) byOwner.set(rule.owner, []);
+    byOwner.get(rule.owner).push(rule);
+    if (timingPolicy(rule.kind)) {
+      if (!timed.has(rule.owner)) timed.set(rule.owner, []);
+      timed.get(rule.owner).push(rule);
+    }
+  }
+  const runtime = { ir, index, byId, parameters, byOwner, timed, transitions,
+    catalog: protocolIndex(ir), invariants: invariantIndex(ir, index) };
+  const run = (item, graph, observations, change) => execute(runtime, item, graph, observations, change);
+  function calls(item) {
+    const observations = [];
+    if (item.status === 'passed' || item.status === 'negative') run(item, undefined, observations);
+    return observations;
+  }
+  return { run, calls, index };
+}
+
+function prepare(runtime, item, stop, checkValue, states, target, change) {
+  const { ir, index, byId, parameters, byOwner, timed } = runtime;
   const calls = [], names = new Map(), values = new Map();
-  const byId = new Map(ir.operations.map(op => [op.id, op]));
+  // Подмена затрагивает лишь правила владельца. Список общий для его вызовов.
+  const owner = change?.rule.kind === 'transition' ? undefined : change?.rule.owner;
+  let modified;
+  const returns = returnReferences(item, calls, names, values, index, checkValue, stop);
+  const inputs = { values, index, unavailable: returns.unavailable, cache: new WeakMap() };
   let time, latest;
   for (const step of item.steps) {
     const fail = (code, message) => stop(code, message, step);
+    if (step.action === 'snapshot' || step.action === 'state') {
+      const parent = step.action === 'snapshot' ? returns.parents.get(step.alias) :
+        !step.initial && calls.at(-1)?.step.parent;
+      states.observe(step, values, names, returns.unavailable, parent);
+    }
     if (step.action === 'time') {
       if (latest > step.time) fail('TIME_REVERSED', 'Время убывает');
       latest = time = step.time;
     }
     if (step.action === 'given') {
       if (!index.known(step.type)) fail('UNKNOWN_TYPE', 'Неизвестный тип ' + step.type);
-      const message = index.mismatch(step.value, step.type);
-      if (message) fail('TYPE_MISMATCH', message);
-      values.set(step.alias, { type: step.type, value: step.value, origin: step.alias });
+      const { value, error } = index.normalize(step.value, step.type, {}, step.alias);
+      if (error) fail('TYPE_MISMATCH', error);
+      checkValue(value, step.type, step.alias, step);
+      values.set(step.alias, { type: step.type, value, origin: step.alias, position: values.size });
     }
+    if (step.action === 'result') returns.confirm(step);
+    if (step.action === 'timing') observeTiming(names.get(step.alias), step, stop);
     if (step.action !== 'call') continue;
     const op = byId.get(ir.operationAliases?.[step.op] ?? step.op);
     if (!op) fail('UNKNOWN_OPERATION', 'Неизвестная операция ' + step.op);
-    const { arg, metadata } = params(step, op, values, index, fail);
-    const type = step.expected?.type ?? (op.returns.length === 1 ? op.returns[0] : undefined);
-    const negative = item.steps.at(-1)?.action === 'violation' && item.steps.at(-2) === step;
-    if (!type && !negative) fail('RESULT_REQUIRED', 'Укажите исход для ' + step.alias);
-    if (type && !op.returns.includes(type)) fail('INVALID_OUTCOME', 'У ' + op.id + ' нет результата ' + type);
-    let result = step.expected?.value;
-    if (result !== undefined) {
-      const message = index.mismatch(result, type, {}, 'result');
-      if (message) stop('RESULT_VALUE', message, step.expected);
-    } else if (type && isLiteral(type)) result = JSON.parse(type);
     const parent = names.get(step.parent);
-    const binding = parent?.rules.find(r => r.kind === 'call' && r.args[0] === step.site);
+    if (step.parent && !parent) fail('UNKNOWN_PARENT', 'Нет вызывающего шага ' + step.parent);
+    if (!parameters.has(op)) parameters.set(op, {
+      fields: new Map(op.parameters.map(p => [p.name, p])),
+      required: op.parameters.filter(p => !p.optional), outcomes: new Set(op.returns),
+    });
+    const signature = parameters.get(op);
+    const { arg, metadata } = params(step, signature, inputs, fail, parent);
+    for (const name of Object.keys(arg)) {
+      const path = 'arg.' + name;
+      checkValue(arg[name], metadata[path].type, path, step, { model: op.id + '::parameters', name });
+    }
+    const type = step.expected?.type ?? (op.returns.length === 1 ? op.returns[0] : undefined);
+    const negative = target === step;
+    if (!type && (!negative || item.steps.at(-2) !== step)) fail('RESULT_REQUIRED', 'Укажите исход для ' + step.alias);
+    if (type && !signature.outcomes.has(type)) fail('INVALID_OUTCOME', 'У ' + op.id + ' нет результата ' + type);
+    let result = step.expected?.value;
+    if (step.expected?.ref) {
+      if (result !== undefined) fail('INVALID_REFERENCE', 'У результата одновременно ссылка и значение');
+    } else if (result !== undefined) {
+      const fixture = index.normalize(result, type, {}, 'result');
+      if (fixture.error) stop('RESULT_VALUE', fixture.error, step.expected);
+      result = fixture.value;
+    } else if (type && isLiteral(type)) result = JSON.parse(type);
+    if (type && !negative && !step.expected?.ref) checkValue(result, type, 'result', step.expected ?? step);
+    const binding = parent?.sites?.get(step.site)?.rule;
     if (parent && binding?.args[1] !== op.id) fail('UNBOUND_CALL', 'Нет привязки шага ' + step.site);
     metadata.result = { type, origin: step.alias };
-    const vars = Object.fromEntries([...values].map(([key, v]) => [key, v.value]));
-    for (const [key, v] of values) metadata['vars.' + key] = { type: v.type, origin: v.origin };
+    const vars = variables(values, metadata, returns.unavailable, step.parent, calls.length);
+    let rules = byOwner.get(op.id) ?? [];
+    if (owner === op.id) rules = modified ??= rules.map(r => r === change.rule ? change.replacement : r);
     const call = {
-      step, op, type, result, children: [], protocols: new Map(), flowRules: new Map(), parent,
+      step, op, type, result, protocols: new Map(), flowRules: new Map(), parent,
       callRule: binding?.id,
-      rules: ir.rules.filter(r => r.owner === op.id),
+      rules, signature,
+      transitions: runtime.transitions.get(op.id),
+      timingRules: timed.get(op.id),
       context: { event: op.id, index: calls.length, time, arg, result, vars, metadata,
-        assignable: index.assignable, steps: Object.create(null) },
+        assignable: index.assignable, steps: Object.create(null), history: Object.create(null) },
     };
-    if (parent) {
-      parent.children.push(call);
-      const record = { arg, result, type };
-      let node = parent.context.steps;
-      const keys = step.site.split('.');
-      for (const key of keys.slice(0, -1)) node = node[key] ??= Object.create(null);
-      node[keys.at(-1)] = record;
-      parent.context.metadata['steps.' + step.site + '.result'] = metadata.result;
-    }
+    registerCall(call);
     calls.push(call);
     time = undefined;
     names.set(step.alias, call);
-    values.set(step.alias, { type, value: result, origin: step.alias });
+    if (step.expected?.ref) returns.add(call);
+    else values.set(step.alias, { type, value: result, origin: step.alias, position: values.size });
   }
+  returns.finish();
+  states.finish(names);
   return calls;
 }
 
-function transitions(call, states, scopes, test, hit, stop) {
-  const protocols = new Map();
-  for (const r of call.rules.filter(r => r.kind === 'transition')) {
-    const name = protocolOf(r.args[0]);
-    if (!protocols.has(name)) protocols.set(name, []);
-    protocols.get(name).push(r);
-  }
-  for (const [name, rules] of protocols) {
-    const current = states.get(name);
-    if (!current) stop('UNKNOWN_PROTOCOL', 'Протокол не зарегистрирован ' + name, call.step);
-    const scope = scopes.get(name);
-    if (scope) {
-      const inputs = call.op.parameters.filter(p => p.type === scope.type
-        && Object.hasOwn(call.context.arg, p.name));
-      if (inputs.length > 1) stop('CONDITION_UNKNOWN', 'Неоднозначный ключ ' + scope.type, call.step);
-      if (inputs.length === 1) {
-        const key = inputs[0].name, value = call.context.arg[key];
-        const token = value === undefined ? 'ref:' + call.context.metadata['arg.' + key].origin
-          : 'value:' + JSON.stringify(value);
-        if (scope.token !== undefined && scope.token !== token) {
-          stop('SCOPE_MISMATCH', 'Смена экземпляра протокола ' + name, call.step);
-        }
-        scope.token = token;
-      }
+function transitions(call, states, test, hit, stop, change) {
+  for (const [name, group] of call.transitions ?? []) {
+    const current = states.current(call, name);
+    const applicable = [];
+    for (const rule of group.states.get(current) ?? []) {
+      if (!call.type || rule.args[2] === call.type) applicable.push(rule === change?.rule ? change.replacement : rule);
     }
-    const applicable = rules.filter(r => r.args[0] === current && (!call.type || r.args[2] === call.type));
     const valid = applicable.filter(r => test(r, call));
     if (!valid.length) stop('TRANSITION_FORBIDDEN', 'Нет допустимого перехода из ' + current,
       call.step, applicable.length === 1 ? applicable[0] : undefined,
@@ -146,7 +195,7 @@ function transitions(call, states, scopes, test, hit, stop) {
       call.step, undefined, { protocol: name, state: current, rules: valid.map(r => r.id) });
     const [rule] = valid;
     call.protocols.set(name, rule.id);
-    states.set(name, rule.args[1]);
+    states.advance(call, name, rule.args[1]);
     hit('transitions', rule.id);
     hit('states', current);
     hit('states', rule.args[1]);
@@ -166,19 +215,24 @@ function graphTrace(graph, item, calls, status) {
     }
   }
   const confirmed = status === 'passed';
-  for (const { step, op, type, protocols, context, callRule, flowRules } of calls) {
+  for (const call of calls) {
+    const { step, op, type, protocols, context, callRule, flowRules } = call;
     const id = key(step.alias);
     graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, status, source: step.source });
     graph.mergeNode(op.id, { kind: 'operation' });
+    timingEdges(call, confirmed, edge, key, graph);
     edge(id, 'invokes', op.id);
     edge(step.parent ? key(step.parent) : item.id, 'step', id,
-      { site: step.site, ...(confirmed && callRule && { rule: callRule }) });
+      { site: step.site, ...(context.iteration && { iteration: context.iteration.index }),
+        ...(confirmed && callRule && { rule: callRule }) });
     if (previous) edge(previous, 'before', id);
     previous = id;
     for (const { name, ref } of step.parameters) if (ref) {
-      const [source, ...field] = ref.split('.');
+      const [origin, ...field] = ref.split('.');
+      const [source, argument] = origin.split('::');
       const ruleIds = confirmed && flowRules.get(name);
-      edge(key(source), 'dataFlow', id, { field: field.join('.'), parameter: name,
+      edge(key(source), 'dataFlow', id, { ...(argument && { argument: field.shift() }),
+        field: field.join('.'), parameter: name,
         ...(ruleIds && { rule: ruleIds[0], rules: ruleIds }) });
     }
     for (const [name, rule] of protocols) {
@@ -186,29 +240,44 @@ function graphTrace(graph, item, calls, status) {
       if (context.new) {
         const a = state(context.old), b = state(context.new);
         for (const state of [a, b]) graph.mergeNode(state, { kind: 'state' });
-        edge(a, 'beforeState', id, confirmed ? { rule } : {});
-        edge(id, 'afterState', b, confirmed ? { rule } : {});
+        const attrs = { ...(confirmed && { rule }),
+          ...(call.instances?.has(name) && { instance: call.instances.get(name) }) };
+        edge(a, 'beforeState', id, attrs);
+        edge(id, 'afterState', b, { ...attrs });
       }
     }
   }
+  for (const call of calls) snapshotEdges(call, confirmed, edge, key, graph);
+  returnEdges(calls, confirmed, edge, key);
 }
 
 // Каждая проверка создаёт собственное состояние. replay не изменяет item, IR или проект.
 export function simulate(ir, item, graph = new MultiDirectedGraph(), observations) {
-  const diagnostics = [], states = new Map(), scopes = new Map(), checked = new Set();
-  for (const r of ir.rules) if (r.kind === 'protocol') {
-    states.set(r.owner, r.args[0]);
-    if (r.args[1]) scopes.set(r.owner, { type: r.args[1] });
-  }
-  const index = typeIndex(ir);
+  return createSimulator(ir).run(item, graph, observations);
+}
+
+function execute(runtime, item, graph, observations, change) {
+  const { ir, index, byOwner, catalog, invariants } = runtime;
+  const diagnostics = [], checked = new Set();
   let status = 'passed', hits = emptyHits(), calls = [], trace, afterTrace, rejection;
   const pending = [], emptyIterations = new Set();
   const hit = (metric, id) => hits[metric].push(id);
   const expected = item.steps.at(-1)?.action === 'violation' ? item.steps.at(-1) : null;
+  const target = violationTarget(item.steps);
+  const targetOp = target && (ir.operationAliases?.[target.op] ?? target.op);
+  const eventIndex = {};
+  const needsData = target && (item.steps.some(s => s.action === 'snapshot' && !s.initial && s.alias === target.alias) ||
+    byOwner.get(targetOp)?.some(r => r.kind === 'snapshot'));
   const stop = (code, message, step, rule, details) => {
     throw Object.assign(Error(message), { diagnostic: { code, message, source: step.source,
       scenario: item.id, severity: 'error', ...(rule && { rule: rule.id }), ...details }, step });
   };
+  function checkTiming(call) {
+    if (!call.timingRules || call.measurements) return;
+    const ctx = call.context;
+    verifyTiming(call, { ...ctx, state: ctx.new ?? ctx.state, trace: afterTrace ?? trace,
+      complete: true, [orderCache]: eventIndex }, hit, stop);
+  }
   function test(rule, call, phase = 'state', defer = false) {
     const expr = predicate(rule);
     if (expr === undefined) return true;
@@ -216,7 +285,7 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
     let value;
     const observed = observations && new Set();
     try { value = evaluateCondition(expr, { ...ctx, state: ctx[phase],
-      trace: phase === 'new' ? afterTrace : trace, complete: true }, observed); }
+      trace: phase === 'new' ? afterTrace : trace, complete: true, [orderCache]: eventIndex }, observed); }
     catch (e) { stop('INVALID_CONDITION', e.message, call.step, rule); }
     if (value === null && defer) {
       pending.push([rule, call]);
@@ -235,34 +304,37 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
 
   // Отказ последнего действия не оправдывает пропущенные вызовы, неизвестные
   // условия или неверные результаты в уже завершённой части сценария.
-  if (expected && item.steps.slice(0, -2).some(s => s.action === 'call')) {
-    const prefix = simulate(ir, { ...item, steps: item.steps.slice(0, -2) });
+  const before = target && item.steps.slice(0, item.steps.lastIndexOf(target));
+  // Парсер не пропускает промежуточный отказ. Прямой вызов API также
+  // должен завершиться диагностикой, а не цепочкой рекурсивных повторов.
+  const early = item.steps.find((s, i) => s.action === 'violation' && i !== item.steps.length - 1);
+  if (early) {
+    const scenario = { ...item, status: 'invalid', hits };
+    diagnostics.push({ code: 'VIOLATION_POSITION', severity: 'error', scenario: item.id,
+      source: early.source, message: 'Нарушение ожидается только в конце сценария' });
+    if (graph) graphTrace(graph, item, [], scenario.status);
+    return { graph, diagnostics, scenario };
+  }
+  if (before?.some(s => s.action === 'call')) {
+    const prefix = execute(runtime, { ...item,
+      steps: before.filter(s => s.action !== 'snapshot' || s.alias !== target.alias) }, undefined, undefined, change);
     if (prefix.scenario.status !== 'passed') {
       const scenario = { ...item, status: prefix.scenario.status, hits: emptyHits() };
-      graphTrace(graph, item, [], scenario.status);
+      if (graph) graphTrace(graph, item, [], scenario.status);
       return { graph, diagnostics: prefix.diagnostics, scenario };
     }
   }
   try {
-    calls = prepare(ir, item, index, stop);
+    const checkValue = valueInvariants(ir, index, stop, hit, invariants, change);
+    const states = traceState(ir, index, stop, checkValue, catalog);
+    calls = prepare(runtime, item, stop, checkValue, states, target, change);
     trace = calls.map(c => c.context);
     let pos = 0, current;
     for (const step of item.steps) {
-      if (step.action === 'state') {
-        const name = protocolOf(step.state);
-        if (!states.has(name)) stop('UNKNOWN_PROTOCOL', 'Неизвестный протокол ' + name, step);
-        if (!step.initial && !current?.protocols.has(name)) {
-          stop('UNRELATED_STATE', 'Последний вызов не управляет ' + name, step);
-        }
-        if (states.get(name) !== step.state) {
-          stop('STATE_MISMATCH', 'Ожидалось ' + step.state + ', получено ' + states.get(name), step);
-        }
-        if (!step.initial) checked.add(current);
-      }
+      if (step.action === 'state' && states.assertState(step, current)) checked.add(current);
       if (step.action !== 'call') continue;
       current = calls[pos++];
-      const ctx = current.context;
-      ctx.old = ctx.state = snapshot(states);
+      states.begin(current);
       for (const r of current.rules) {
         if (r.kind === 'requires' && !test(r, current, 'state', true)) {
           stop('PRECONDITION_FAILED', 'Нарушена предпосылка ' + r.id, step, r);
@@ -271,9 +343,9 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
           stop('INVARIANT_FAILED', 'Нарушен инвариант до вызова ' + r.id, step, r);
         }
       }
-      transitions(current, states, scopes, test, hit, stop);
-      ctx.new = snapshot(states);
-      if (step.expected) checked.add(current);
+      transitions(current, states, test, hit, stop, change);
+      states.end(current);
+      if (step.expected || current.snapshot || current.timing) checked.add(current);
       hit('operations', current.op.id);
       if (current.type) hit('outcomes', outcomeId(current.op.id, current.type));
     }
@@ -282,7 +354,7 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
       if (!test(r, call)) stop(r.kind === 'requires' ? 'PRECONDITION_FAILED' : 'INVARIANT_FAILED',
         'Условие не выполнено ' + r.id, call.step, r);
     }
-    const consumed = new Set();
+    const consumed = new Set(), previous = new Set();
     for (const call of calls) {
       for (const rule of call.rules) {
         if (rule.kind === 'ensures' && !test(rule, call, 'new')) {
@@ -292,7 +364,9 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
           stop('INVARIANT_FAILED', 'Нарушен инвариант после вызова ' + rule.id, call.step, rule);
         }
       }
-      verifyRelations({ call, calls, consumed, test, hit, stop, index, emptyIterations });
+      checkTiming(call);
+      verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations });
+      previous.add(call.op.id);
     }
     if (expected) stop('VIOLATION_MISSING', 'Не получено нарушение ' + expected.code, expected);
     for (const c of calls) if (!c.parent && !checked.has(c)) {
@@ -300,8 +374,23 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
     }
   } catch (e) {
     if (!e.diagnostic) throw e;
-    if (expected && e.step === item.steps.at(-2) && e.diagnostic.code === expected.code
-        && rejectable.has(expected.code)) {
+    const last = calls.at(-1);
+    let accepted = target && e.step === target && (!needsData || last?.snapshot)
+      && e.diagnostic.code === expected.code && rejectable.has(expected.code);
+    // Ошибка постусловия может прервать проверку до измерений. Отказ до
+    // вызова не требует измерения, но явное наблюдение всегда проверяем.
+    if (accepted && !timingFailures.includes(expected.code)) {
+      if (!last) accepted = !item.steps.some(s => s.action === 'timing' && s.alias === target.alias);
+      else if (last.timing || last.context.new && expected.code !== 'PRECONDITION_FAILED') {
+        try { checkTiming(last); }
+        catch (issue) {
+          if (!issue.diagnostic) throw issue;
+          e = issue;
+          accepted = false;
+        }
+      }
+    }
+    if (accepted) {
       status = 'negative';
       const rejected = e.diagnostic.rule;
       const { code, rule, protocol, state, rules } = e.diagnostic;
@@ -316,7 +405,7 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
       diagnostics.push(e.diagnostic);
     }
   }
-  graphTrace(graph, item, calls, status);
+  if (graph) graphTrace(graph, item, calls, status);
   const { rejection: previousRejection, ...input } = item;
   const scenario = { ...input, status, hits, ...(rejection && { rejection }) };
   if (observations && (status === 'passed' || status === 'negative')) {
@@ -335,7 +424,6 @@ export function simulate(ir, item, graph = new MultiDirectedGraph(), observation
 
 // Внутренние факты по конкретным вызовам, без копирования значений в отчёт CLI.
 export function traceCalls(ir, scenario) {
-  const calls = [];
-  if (['passed', 'negative'].includes(scenario.status)) simulate(ir, scenario, undefined, calls);
-  return calls;
+  if (!['passed', 'negative'].includes(scenario.status)) return [];
+  return createSimulator(ir).calls(scenario);
 }

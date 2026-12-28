@@ -48,22 +48,31 @@ async function compileEntries() {
       entrypoint: entry, cwd: root, env: process.env,
     });
     const program = await tsp.compile(compilerHost, entry, { ...config, ...flags });
-    for (const d of [...diagnostics, ...program.diagnostics]) errors.push(name + "\n" + describe(d));
+    for (const group of [diagnostics, program.diagnostics]) {
+      for (const d of group) errors.push(name + "\n" + describe(d));
+    }
+    const rule = dependencies.get(name);
     const loaded = new Set();
     for (const [file, script] of program.sourceFiles) {
       if (program.getSourceFileLocationContext(script.file).type !== "project") continue;
       const path = local(file);
       remaining.delete(path);
-      loaded.add(path);
+      if (rule) loaded.add(path);
     }
-    const rule = dependencies.get(name);
     if (!rule) continue;
     dependencies.delete(name);
+    const allowed = new Set(rule.allow);
+    const dirs = new Set(rule.allow.map(dir => dir.replace(/\/$/, "") + "/"));
     for (const path of loaded) {
-      if (path === name) continue;
-      if (!rule.allow.some(dir => path === dir || path.startsWith(dir.replace(/\/$/, "") + "/"))) {
-        errors.push(name + " — недопустимый импорт " + path);
+      if (path === name || allowed.has(path)) continue;
+      let ok = false;
+      for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+        if (dirs.has(path.slice(0, i + 1))) {
+          ok = true;
+          break;
+        }
       }
+      if (!ok) errors.push(name + " — недопустимый импорт " + path);
     }
     for (const path of rule.require ?? []) {
       if (!loaded.has(path)) errors.push(name + " — отсутствует обязательный импорт " + path);
@@ -98,7 +107,11 @@ if (options.patterns || options.models || options.examples) {
   } else {
     const context = { tsp, ast, program, virtual, imports, describe };
     if (options.models) await run("models", () => checkModels(context, options.models));
-    if (options.patterns) await run("patterns", () => checkPatterns(context, options.patterns));
+    if (options.patterns) await run("patterns", async () => {
+      const source = new URL("./pattern-test.mjs", pathToFileURL(contractModule));
+      const { patternTest } = await import(source);
+      return checkPatterns({...context, patternTest}, options.patterns);
+    });
     for (const { name, data } of options.examples ?? []) {
       await run("examples/" + name, () => checkExamples(context, data));
     }

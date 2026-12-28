@@ -1,3 +1,4 @@
+import { patternTest } from './pattern-test.mjs';
 import { parsePattern } from './string-parser.mjs';
 
 const unknown = reason => ({ status: 'unknown', reason });
@@ -130,14 +131,19 @@ function graphFor(patterns) {
 export function patternSearch(patterns) {
   try {
     if (patterns.length > 16 || patterns.some(p => p.length > 1024)) limit();
-    const actual = patterns.map(pattern => new RegExp(pattern, 'u'));
+    const actual = patterns.map(patternTest);
     const search = graphFor(patterns);
     return (low, high) => {
       try {
         const result = search(low, high);
         if (result.status === 'witness') {
           const n = [...result.value].length;
-          if (n < low || n > high || !actual.every(re => re.test(result.value))) return unknown('unsupported-pattern');
+          if (n < low || n > high) return unknown('unsupported-pattern');
+          for (const test of actual) {
+            const match = test(result.value);
+            if (match === undefined) return unknown('pattern-limit');
+            if (!match) return unknown('unsupported-pattern');
+          }
         }
         return result;
       } catch (error) {

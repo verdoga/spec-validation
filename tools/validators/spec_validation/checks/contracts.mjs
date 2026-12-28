@@ -2,15 +2,22 @@ import { assertLines } from "./examples.mjs";
 
 function projectTypes({ tsp, program }, kind) {
   const types = new Map();
-  tsp.navigateProgram(program, {
-    [kind](type) {
-      if (!type.name || !type.node || type.templateMapper) return;
+  // Нужны именованные объявления. Повторно обходить их ссылки и базовые
+  // типы не требуется, в том числе у длинных или циклических цепочек.
+  const pending = [program.getGlobalNamespaceType()];
+  while (pending.length) {
+    const ns = pending.pop();
+    for (const type of ns[kind].values()) {
+      if (!type.name || !type.node || type.templateMapper || kind === "models" && !type.isFinished) continue;
       const location = tsp.getSourceLocation(type);
       if (program.getSourceFileLocationContext(location.file).type === "project") {
         types.set(tsp.getTypeName(type), type);
       }
-    },
-  });
+    }
+    for (const child of [...ns.namespaces.values()].reverse()) {
+      if (ns.name !== "TypeSpec" || child.name !== "Prototypes") pending.push(child);
+    }
+  }
   return types;
 }
 
@@ -19,18 +26,43 @@ function matches(name, glob) {
   return name === glob;
 }
 
+// Индексируем только те группы, которые запрашивают правила.
+function modelIndex(context, rules) {
+  const all = [], exact = new Map(), bases = new Map(), fields = new Map(), spaces = new Map();
+  for (const {select} of rules) {
+    if (select.base) bases.set(select.base, []);
+    if (select.has) fields.set(select.has, []);
+    if (select.name?.endsWith(".*")) spaces.set(select.name.slice(0, -2), []);
+  }
+  for (const [name, type] of projectTypes(context, "models")) {
+    const base = type.baseModel && context.tsp.getTypeName(type.baseModel);
+    const error = type.decorators.some(d => d.definition?.name === "@error");
+    const row = {name, type, base, error};
+    all.push(row);
+    exact.set(name, row);
+    bases.get(base)?.push(row);
+    if (fields.size) for (const key of type.properties.keys()) fields.get(key)?.push(row);
+    if (spaces.size) for (let i = name.indexOf("."); i >= 0; i = name.indexOf(".", i + 1)) {
+      spaces.get(name.slice(0, i))?.push(row);
+    }
+  }
+  return select => {
+    if (select.name && !select.name.endsWith(".*")) return exact.has(select.name) ? [exact.get(select.name)] : [];
+    return bases.get(select.base) ?? fields.get(select.has) ?? spaces.get(select.name?.slice(0, -2)) ?? all;
+  };
+}
+
 export async function checkModels(context, rules) {
   const { tsp, imports } = context;
-  const models = projectTypes(context, "model");
+  const candidates = modelIndex(context, rules);
+  const references = new Map();
   const aliases = [...imports];
   const seen = new Set();
   let instantiations = 0;
   for (const [index, rule] of rules.entries()) {
     const select = rule.select;
     let matched = 0;
-    for (const [name, type] of models) {
-      const base = type.baseModel && tsp.getTypeName(type.baseModel);
-      const error = type.decorators.some(d => d.definition?.name === "@error");
+    for (const {name, type, base, error} of candidates(select)) {
       if (select.name && !matches(name, select.name)) continue;
       if (select.except?.some(pattern => matches(name, pattern))) continue;
       if (select.base && base !== select.base) continue;
@@ -42,7 +74,8 @@ export async function checkModels(context, rules) {
       if (rule.error !== undefined && error !== rule.error) throw new Error(name + " — проверьте @error");
       for (const [key, expected] of Object.entries(rule.fields ?? {})) {
         const prop = type.properties.get(key);
-        const [wanted] = context.program.resolveTypeReference(expected);
+        if (!references.has(expected)) references.set(expected, context.program.resolveTypeReference(expected)[0]);
+        const wanted = references.get(expected);
         if (!prop || prop.optional || !wanted || (prop.type !== wanted && tsp.getTypeName(prop.type) !== expected)) {
           throw new Error(name + " — требуется поле " + key + " типа " + expected);
         }
@@ -79,8 +112,8 @@ export async function checkModels(context, rules) {
 
 // TypeSpec не применяет @pattern при присваивании литералов. Проверяем всю цепочку scalar.
 export function checkPatterns(context, data) {
-  const { tsp, ast, program } = context;
-  const types = projectTypes(context, "scalar");
+  const { tsp, ast, program, patternTest } = context;
+  const types = projectTypes(context, "scalars");
   const rules = new Map();
   const byField = new Map();
   for (const [name, type] of types) {
@@ -90,9 +123,17 @@ export function checkPatterns(context, data) {
       throw new Error("Нет примеров @pattern для " + name);
     }
     const test = data.scalars[name];
-    const forbidden = (test?.forbid ?? []).map(value => new RegExp(value, "iu"));
-    const regex = new RegExp(pattern, "u");
-    rules.set(type, value => regex.test(value) && !forbidden.some(re => re.test(value.trim())));
+    function checked(source, label, flags) {
+      const matches = patternTest(source, {flags});
+      return value => {
+        const result = matches(value);
+        if (result === undefined) throw new Error(name + " — превышен лимит проверки " + label);
+        return result;
+      };
+    }
+    const forbidden = (test?.forbid ?? []).map((value, i) => checked(value, "forbid[" + i + "]", "iu"));
+    const matches = checked(pattern, "@pattern", "u");
+    rules.set(type, value => matches(value) && !forbidden.some(check => check(value.trim())));
     if (test?.field) {
       if (byField.has(test.field)) throw new Error("Неоднозначное правило для поля " + test.field);
       byField.set(test.field, type);
@@ -140,10 +181,17 @@ export function checkPatterns(context, data) {
       const line = file.getLineAndCharacterOfPosition(pos).line + 1;
       throw new Error(file.path + ":" + line + " — недопустимое значение " + tsp.getTypeName(type));
     }
-    ast.visitChildren(node, visit);
   }
   for (const script of program.sourceFiles.values()) {
-    if (program.getSourceFileLocationContext(script.file).type === "project") visit(script);
+    if (program.getSourceFileLocationContext(script.file).type !== "project") continue;
+    const pending = [script];
+    while (pending.length) {
+      const node = pending.pop();
+      visit(node);
+      const children = [];
+      ast.visitChildren(node, child => { children.push(child); });
+      for (let i = children.length - 1; i >= 0; i--) pending.push(children[i]);
+    }
   }
   return "скаляров " + Object.keys(data.scalars).length + ", примеров " + total;
 }

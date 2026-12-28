@@ -181,18 +181,46 @@ test('Максимальный размер 0 исключает элемент,
   assert.equal((await run(t, unconstrained, call(['AB12']))).boundaries.covered, 2);
 });
 
-test('Пустой целочисленный диапазон отличается от недостатка точности JSON', async t => {
+test('Строгий режим различает два последних uint64 и требует оба свидетельства', async t => {
+  const contract = '@minValue(18446744073709551614) @maxValue(18446744073709551615) ' +
+    'scalar DocumentId extends uint64;' + read;
+  const first = { $integer: '18446744073709551614' }, last = { $integer: '18446744073709551615' };
+  const both = await run(t, contract, call(first) + call(last).replace('Scenario: Check', 'Scenario: Last'));
+  assert.equal(both.ok, true, JSON.stringify(both.diagnostics));
+  const report = JSON.parse(JSON.stringify(both.boundaries));
+  assert.equal(report.percent, 100);
+  assert.equal(report.total, 4);
+  assert.deepEqual(report.unsupported, []);
+  assert.deepEqual(report.points.map(p => p.threshold), [first, first, first, last, last, last]);
+  assert.deepEqual(report.points.map(p => p.value),
+    [{ $integer: '18446744073709551613' }, first, last, first, last, { $integer: '18446744073709551616' }]);
+  assert.deepEqual(report.points.map(p => p.available), [false, true, true, true, true, false]);
+  assert.notEqual(report.points[1].evidence[0].scenario, report.points[2].evidence[0].scenario);
+  const missing = await run(t, contract, call(first));
+  assert.deepEqual(missing.diagnostics.map(d => d.code), ['BOUNDARIES_LOW']);
+  assert.equal(missing.boundaries.covered, 2);
+  assert.deepEqual(missing.boundaries.missing, [report.points[2].id, report.points[4].id]);
+  assert.ok(report.points.every(p => p.id.includes(p.threshold.$integer)));
+});
+
+test('Пустой целочисленный диапазон и точный сосед за пределом безопасных чисел JS', async t => {
   for (const declaration of [
     '@minValueExclusive(255) scalar DocumentId extends uint8;',
     '@maxValueExclusive(-128) scalar DocumentId extends int8;',
     '@maxValueExclusive(0) scalar DocumentId extends uint64;',
+    '@minValueExclusive(18446744073709551615) scalar DocumentId extends uint64;',
+    '@maxValueExclusive(-9223372036854775808) scalar DocumentId extends int64;',
   ]) {
     const result = await run(t, declaration + read);
     assert.deepEqual(result.diagnostics.map(d => d.code), ['BOUNDARY_EMPTY_DOMAIN']);
   }
-  const large = await run(t, '@minValueExclusive(9007199254740991) scalar DocumentId extends int64;' + read);
-  assert.deepEqual(large.diagnostics.map(d => d.code), ['STRONG_INCOMPLETE']);
-  assert.equal(large.boundaries.unsupported[0].reason, 'numeric-limit');
+  const next = { $integer: '9007199254740992' };
+  const large = await run(t, '@minValueExclusive(9007199254740991) scalar DocumentId extends int64;' + read, call(next));
+  assert.deepEqual(large.diagnostics, []);
+  assert.deepEqual(large.boundaries.unsupported, []);
+  assert.equal(large.boundaries.covered, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(large.boundaries.points.map(p => p.value))),
+    [9007199254740990, 9007199254740991, next]);
   const last = await run(t, '@minValue(255) scalar DocumentId extends uint8;' + read, call(255));
   assert.equal(last.ok, true);
   assert.equal(last.boundaries.covered, 1);

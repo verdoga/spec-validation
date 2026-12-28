@@ -36,6 +36,8 @@ python3 tools/validators/validate.py --root tools/contracts/examples/approval --
 ## Параметры и общий CLI
 
 В Node.js используйте `runValidation({root, strong:true})`.
+Чтобы требовать ещё и [полноту формализации](formalization.md), добавьте
+`requireFormalization: true` или передайте оба флага `--strong --require-formalization`.
 В [наборе v1](suite.md) подходят `"strong": true` или `"stage": "strong"`
 внутри `contracts`. Лимиты, отдельные цели, `specOnly`, выбор части видов
 мутаций и пороги ниже 100% несовместимы со строгой проверкой.

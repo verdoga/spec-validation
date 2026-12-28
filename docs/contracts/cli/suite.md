@@ -12,6 +12,7 @@
   "typespec": {"entries": ["main.tsp"], "allSources": true},
   "contracts": {
     "stage": "all",
+    "requireFormalization": true,
     "entries": ["main.tsp"],
     "features": ["*.feature"],
     "graphs": false,
@@ -27,6 +28,8 @@
   пропустите соответствующий параметр. `gherkin` не принимает `entries`,
   а `compile`, `check` и `graphs` не принимают `features`.
 - `graphs: true` добавляет графы. Этап `graphs` включает экспорт без флага.
+- `requireFormalization: true` добавляет [требование поведенческих правил](formalization.md).
+  По умолчанию оно отключено. Этап `gherkin` не допускает это требование.
 - `thresholds` — непустой объект [порогов](report.md) для `all`, `coverage` и `mutations`.
 - На этих же этапах `mutationKinds` задаёт непустой список [видов](../mutations/operators.md)
   без повторов. `mutationBudget` задаёт целый лимит повторов от 0 до 9007199254740991.
@@ -39,7 +42,8 @@ python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --
 python3 tools/validators/validate.py --root tools/contracts/examples/bulletin --suite suite.json
 ```
 
-Вызов без набора требует явного `--check contracts`. Расширенный отчёт
+Без набора выберите `--check contracts`. Флаги `--strong`, `--spec-only`
+и `--require-formalization` сами добавляют этот раздел. Расширенный отчёт
 Node.js находится в поле `report` элемента `results` с `id = "contracts"`.
 При отдельной установке Python-пакета укажите `SPEC_VALIDATION_HOME`
 на каталог инструментария с установленными npm-зависимостями.

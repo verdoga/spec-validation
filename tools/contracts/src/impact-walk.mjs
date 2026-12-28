@@ -8,13 +8,17 @@ function chain(flow) {
     consumer:flow.consumer, caller:flow.owner, observations:flow.observations.map(t => t.scenario)};
 }
 
-function pathTo(node) {
-  const operation = node.id, steps = [];
-  while (node.parent) {
-    steps.push(node.parent);
-    node = node.previous;
-  }
-  return {operation, steps:steps.reverse()};
+function stepsTo(path) {
+  const steps = [];
+  for (; path; path = path.previous) steps.push(path.edge);
+  return steps.reverse();
+}
+
+function pathTo({id:operation, path}, lazy) {
+  // Длинная цепочка операций даёт квадратичное число шагов. Для одной
+  // раскрытой строки оставляем только дерево кратчайших путей и строим
+  // запрошенный массив при чтении, не удерживая остальные массивы.
+  return lazy ? {operation, get steps() { return stepsTo(path); }} : {operation, steps:stepsTo(path)};
 }
 
 // Оба представления построены на одном индексе. Вершина получает метку
@@ -24,7 +28,7 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
   const used = {operations:[], rules:[], scenarios:[]};
   function vertex(id) {
     if (!vertices.has(id)) vertices.set(id, {
-      id, seen:0, direct:0, edges:[], structural:[], parent:null, previous:null, size:0,
+      id, seen:0, direct:0, edges:[], structural:[], path:null, size:0,
       operation:false, observations:[], context:[], rule:undefined, bytes:0,
     });
     return vertices.get(id);
@@ -80,16 +84,15 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     if (rule.flow) chains++;
   }
 
-  function walk(key) {
-    const root = vertex(key);
+  function traverse(root, paths = false) {
     stamp++;
     affected.length = direct.length = touched.length = scenarios.length = directScenarios.length = 0;
     conditions = transitions = chains = 0;
-    size = 200 + bytes(key);
+    size = 200 + bytes(root.id);
     // В ширину по всем зависимостям. Первое посещение задаёт кратчайший
     // путь, в том числе в цикле. Сумма длин рёбер нужна только для выбора формы.
     queue[0] = root;
-    root.parent = null;
+    root.path = null;
     root.size = 0;
     if (!root.seen && root.operation) used.operations.push(root.id);
     root.seen = stamp;
@@ -107,8 +110,7 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
         if (next.seen === stamp) continue;
         if (!next.seen && next.operation) used.operations.push(next.id);
         next.seen = stamp;
-        next.parent = arc.edge;
-        next.previous = current;
+        if (paths) next.path = {edge:arc.edge, previous:current.path};
         next.size = current.size + arc.bytes;
         queue[tail++] = next;
       }
@@ -155,11 +157,35 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     return {size, counts};
   }
 
+  function walk(key) {
+    let node = vertex(key);
+    const prefix = [];
+    // У поля или производного типа с одним структурным выходом меняются
+    // лишь имя цели и длина пути до каждой операции. Останавливаемся до
+    // правил (особый переход к владельцу), ветвлений и при замыкании цикла.
+    while (!node.summary && !node.pending && !node.operation && !node.rule &&
+      node.edges.length === 1 && node.structural.length === 1 && !node.edges[0].to.rule) {
+      node.pending = true;
+      prefix.push(node);
+      node = node.edges[0].to;
+    }
+    node.summary ??= traverse(node);
+    while (prefix.length) {
+      const source = prefix.pop(), {size, counts} = node.summary;
+      source.pending = false;
+      source.summary = {counts, size:size + bytes(source.id) - bytes(node.id) +
+        counts.operations * source.edges[0].bytes};
+      node = source;
+    }
+    return node.summary;
+  }
+
   function details(target, key = target) {
-    walk(key);
+    const {size} = traverse(vertex(key), true);
+    const lazy = size > 64 * 1024 * 1024;
     const related = touched.filter(rule => rule.flow);
     return {target, operations:names(affected), direct:names(direct),
-      indirect:names(affected.filter(op => op.direct !== stamp)), paths:affected.map(pathTo),
+      indirect:names(affected.filter(op => op.direct !== stamp)), paths:affected.map(op => pathTo(op, lazy)),
       rules:names(touched), conditions:names(touched.filter(rule => rule.condition)),
       flows:names(related), chains:related.map(rule => rule.flow),
       transitions:names(touched.filter(rule => rule.transition)),
@@ -167,7 +193,7 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
   }
   const visited = edge => {
     const node = vertices.get(edge.source);
-    return node.seen || (edge.kind !== "state" && node.viaMember?.seen);
+    return node.seen || node.summary || (edge.kind !== "state" && (node.viaMember?.seen || node.viaMember?.summary));
   };
   return {walk, details, used, visited};
 }

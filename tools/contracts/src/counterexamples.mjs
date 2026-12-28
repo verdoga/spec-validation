@@ -19,22 +19,45 @@ export function snapshot(states) {
   return result;
 }
 
+// Один новый узел на вызов. В массив разворачиваем только читаемое
+// свидетельство, даже если на длинной трассе каждый шаг ведёт в тупик.
+export function extend(path, step) {
+  return { length: path.length + 1, previous: path, step };
+}
+
+function steps(path) {
+  const values = new Array(path.length);
+  for (; path.length; path = path.previous) values[path.length - 1] = path.step;
+  return values;
+}
+
+export function pathRecord(row, path, details) {
+  if (path.length <= 64) return { ...row, steps: steps(path), ...details };
+  return { ...row, get steps() { return steps(path); }, ...details };
+}
+
 export function witnesses(protocols, rules) {
-  const shortest = new Map();
-  function record(code, name, state, rule, steps, details) {
+  const shortest = new Map(), traps = new Map();
+  for (const [name, { report }] of protocols) {
+    if (!report.withoutExit.length) continue;
+    const reasons = new Map();
+    for (const state of report.withoutExit) reasons.set(state, 'no-terminal-path');
+    for (const state of report.deadEnds) reasons.set(state, 'dead-end');
+    for (const group of report.closedCycles) for (const state of group) reasons.set(state, 'closed-cycle');
+    traps.set(name, reasons);
+  }
+  function record(code, name, state, rule, path, details) {
     const key = [code, name, state, rule.id].join('/');
-    if (shortest.has(key) && shortest.get(key).steps.length <= steps.length) return;
-    shortest.set(key, { code, protocol: name, state, initial: protocols.get(name).initial,
-      rule: rule.id, source: rule.source, length: steps.length, steps, ...details });
+    if (shortest.has(key) && shortest.get(key).length <= path.length) return;
+    shortest.set(key, pathRecord({ code, protocol: name, state, initial: protocols.get(name).initial,
+      rule: rule.id, source: rule.source, length: path.length }, path, details));
   }
 
-  function trap(name, state, path) {
-    const { report, rule } = protocols.get(name);
-    if (!report.withoutExit.includes(state)) return;
-    const reason = report.deadEnds.includes(state) ? 'dead-end'
-      : report.closedCycles.some(group => group.includes(state)) ? 'closed-cycle' : 'no-terminal-path';
-    record('termination.no-exit', name, state, rule, path.steps,
-      { reason, ...(path.scenario && { scenario: path.scenario }) });
+  function trap(name, state, { path, scenario }) {
+    const reason = traps.get(name)?.get(state);
+    if (!reason) return;
+    const { rule } = protocols.get(name);
+    record('termination.no-exit', name, state, rule, path, { reason, ...(scenario && { scenario }) });
   }
 
   // Не объявляем неподходящий выбранный результат нарушением. Нужен один
@@ -59,7 +82,7 @@ export function witnesses(protocols, rules) {
     for (const r of owned) {
       const expr = predicate(r);
       if (expr === undefined) continue;
-      if (/"(?:next|always|eventually|until|within|before|after)":/.test(JSON.stringify(expr))) return;
+      if (/"(?:next|always|eventually|until|(?:within|before|after)(?:Each)?)":/.test(JSON.stringify(expr))) return;
       const paths = conditionPaths(expr);
       if (paths.some(p => /^(?:time|vars|steps|index|event)(?:\.|$)/.test(p))) return;
       if (paths.some(p => /^result(?:\.|$)/.test(p)) &&
@@ -78,7 +101,7 @@ export function witnesses(protocols, rules) {
     const step = { operation: op.id, source: op.source, arguments: arg, outcome: failures[0].outcome.type,
       result: failures[0].outcome.value, failed: first.code, state };
     const conflicts = selected.map(r => ({ rule: r.id, source: r.source, target: r.args[1] }));
-    record(code, name, state, rule, [...node.path, step], {
+    record(code, name, state, rule, extend(node.path, step), {
       reason: first.code, alternatives: conflicts, outcomes: op.returns,
       ...(node.scenario && { scenario: node.scenario }),
     });
@@ -86,9 +109,9 @@ export function witnesses(protocols, rules) {
 
   function finish() {
     const results = [...shortest.values()].sort((a, b) => a.length - b.length);
-    const diagnostics = results.map(({ code, rule, source, state, steps }, i) => ({
+    const diagnostics = results.map(({ code, rule, source, state, length }, i) => ({
       severity: 'warning', code, rule, source, counterexample: i,
-      message: descriptions[code] + ' — ' + state + ' (' + steps.length + ' шагов)',
+      message: descriptions[code] + ' — ' + state + ' (' + length + ' шагов)',
     }));
     return { results, diagnostics };
   }

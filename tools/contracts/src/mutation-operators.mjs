@@ -1,13 +1,15 @@
 import { predicate } from './coverage.mjs';
 import { validateCondition } from './conditions.mjs';
 import { replayChange } from './trace-relations.mjs';
+import { collectionSources, repeating } from './iterations.mjs';
+import { inputElements, parameterName, parentFlow } from './parent-flow.mjs';
 
 export const mutationKinds = Object.freeze([
   'transitionTarget', 'invertCondition', 'removeCall', 'replaceSource', 'reverseOrder', 'changeCount',
 ]);
 
 const guards = new Set([
-  'requires', 'ensures', 'invariant', 'call', 'transition', 'flow', 'derive',
+  'requires', 'ensures', 'invariant', 'call', 'transition', 'flow', 'derive', 'inputFlow', 'returnFlow',
   'consumes', 'forbids', 'finally', 'waitsFor',
 ]);
 
@@ -17,7 +19,7 @@ function inverted(rule, before) {
   const after = { not: before };
   if (!guards.has(kind)) return { before, after, skip: 'unmodeled-effect' };
   if (validateCondition(after).length) return { before, after, skip: 'condition-limit' };
-  const index = { transition: 3, call: 2, flow: 4, derive: 5 }[kind];
+  const index = { transition: 3, call: 2, flow: 4, derive: 5, inputFlow: 3, returnFlow: 3 }[kind];
   if (index === undefined) args[['requires', 'ensures', 'invariant'].includes(kind) ? 0 : 1] = after;
   else if (args[index + 1] !== undefined) args[index + 1] = after;
   else args[index] = { ...args[index], when: after };
@@ -28,7 +30,14 @@ function inverted(rule, before) {
 // Удаление проверяемой дуги не снимает независимые ограничения того же направления.
 function dependencies(group) {
   const calls = group.filter(r => r.kind === 'call');
-  const links = new Map(calls.map(r => [r.args[0], []]));
+  const links = new Map(), sites = new Map(), byOperation = new Map();
+  for (const call of calls) {
+    const [name, op] = call.args;
+    links.set(name, []);
+    sites.set(name, call);
+    if (!byOperation.has(op)) byOperation.set(op, []);
+    byOperation.get(op).push(name);
+  }
   const parallel = [];
   function add(from, to, rule) {
     links.get(from)?.push({ to, rule });
@@ -36,14 +45,20 @@ function dependencies(group) {
   for (const rule of group) {
     const [a, b, c] = rule.args;
     if (rule.kind === 'call' && c?.after) add(c.after, a, rule);
+    if (rule.kind === 'call' && c?.forEach !== undefined) {
+      // Обращение after не меняет источник массива.
+      for (const site of collectionSources(c.forEach, name => links.has(name))) add(site, a);
+    }
     if (rule.kind === 'parallel') parallel.push([a, b]);
     if (rule.kind !== 'flow' && rule.kind !== 'derive') continue;
     add(a, c, rule);
     if (rule.kind !== 'derive') continue;
-    const sites = calls.filter(r => r.args[1] === rule.args[4] && ![a, c].includes(r.args[0]));
-    if (sites.length === 1) {
-      add(a, sites[0].args[0], rule);
-      add(sites[0].args[0], c, rule);
+    const possible = byOperation.get(rule.args[4]) ?? [];
+    if (possible.length > 3) continue; // Исключаем не более двух мест.
+    const via = possible.filter(name => name !== a && name !== c);
+    if (via.length === 1) {
+      add(a, via[0], rule);
+      add(via[0], c, rule);
     }
   }
 
@@ -60,20 +75,20 @@ function dependencies(group) {
     return !edges.some(([a, b]) => reaches(b, a)) &&
       !parallel.some(([a, b]) => reaches(a, b) || reaches(b, a));
   }
-  return { calls, allows };
+  return { calls, allows, sites, byOperation };
 }
 
-function substitute(rule, { calls, allows }, ops) {
+function substitute(rule, { calls, allows, sites, byOperation }, ops) {
   const [before, result, to, , via] = rule.args;
-  const consumer = calls.find(c => c.args[0] === to)?.args[2];
+  const consumer = sites.get(to)?.args[2];
   const derived = rule.kind === 'derive';
-  const mappers = derived ? calls.filter(r => r.args[1] === via && r.args[0] !== to) : [];
+  const mappers = byOperation.get(via) ?? [];
   // Выбор только по спецификации. Два набора примеров проверяют один и тот же вариант.
   for (const { args: [site, operation] } of calls) {
     if (site === before || site === to || !ops.get(operation)?.returns.includes(result)) continue;
     if (consumer?.after === site && consumer.on !== undefined && consumer.on !== result) continue;
     if (derived) {
-      if (!mappers.some(({ args: [mapper] }) => mapper !== site &&
+      if (!mappers.some(mapper => mapper !== site && mapper !== to &&
           allows(rule, [[site, mapper], [mapper, to]]))) continue;
     } else if (!allows(rule, [[site, to]])) continue;
     return { before, after: site, args: [site, ...rule.args.slice(1)] };
@@ -81,21 +96,68 @@ function substitute(rule, { calls, allows }, ops) {
   return { before, after: null, skip: 'no-alternative' };
 }
 
-function target(rule, types) {
+function substituteParent(rule, order, ops) {
+  const [before, outcome, , options] = rule.args;
+  const change = after => ({ before, after, args: [after, ...rule.args.slice(1)] });
+  if (rule.kind === 'inputFlow') {
+    if (!order.parameters) {
+      order.parameters = new Map();
+      order.byType = new Map();
+      for (const p of ops.get(rule.owner)?.parameters ?? []) {
+        order.parameters.set(p.name, p);
+        if (!order.byType.has(p.type)) order.byType.set(p.type, []);
+        order.byType.get(p.type).push(p);
+      }
+    }
+    const source = order.parameters.get(parameterName(before));
+    const call = order.sites.get(outcome);
+    const candidate = order.byType.get(source?.type)?.find(p => p !== source);
+    if (candidate && call) {
+      const result = change(rule.owner + '::parameters.' + candidate.name);
+      if (inputElements(rule, call)) result.args[3] = { ...options, each: true };
+      return result;
+    }
+  } else {
+    for (const { args: [site, operation, repeat] } of order.calls) {
+      if (site === before || !ops.get(operation)?.returns.includes(outcome)) continue;
+      if (options?.index === undefined && repeating(repeat)) continue;
+      if (repeat?.forEach === undefined && (options?.index ?? 0) >= (repeat?.count ?? 1)) continue;
+      return change(site);
+    }
+  }
+  return { before, after: null, skip: 'no-alternative' };
+}
+
+// Для одного протокола проверяем принадлежность состояний по общему индексу.
+export function transitionAlternatives(ir) {
+  const types = new Map(ir.types?.map(t => [t.id, t])), sets = new Map();
+  return ([from, to]) => {
+    const name = from.slice(0, from.lastIndexOf('.'));
+    if (!sets.has(name)) sets.set(name, new Set(types.get(name)?.members));
+    const members = sets.get(name);
+    let alternate = from;
+    if (from === to) {
+      alternate = undefined;
+      for (const id of members) if (id !== to) { alternate = id; break; }
+    }
+    return { alternate, valid: members.has(alternate) && members.has(to) };
+  };
+}
+
+function target(rule, alternatives) {
   const [from, before] = rule.args;
-  const members = types.get(from.slice(0, from.lastIndexOf('.')))?.members ?? [];
-  const after = from === before ? members.find(m => m !== before) : from;
-  if (!members.includes(before) || !members.includes(after)) {
+  const { alternate: after, valid } = alternatives(rule.args);
+  if (!valid) {
     return { before, after: null, skip: 'no-alternative' };
   }
   return { before, after, args: [from, after, ...rule.args.slice(2)] };
 }
 
-function change(kind, rule, ops, types, order) {
+function change(kind, rule, ops, alternatives, order) {
   const { args } = rule;
   switch (kind) {
     case 'transitionTarget':
-      if (rule.kind === 'transition') return { metric: 'transitions', ...target(rule, types) };
+      if (rule.kind === 'transition') return { metric: 'transitions', ...target(rule, alternatives) };
       break;
     case 'invertCondition': {
       const expr = predicate(rule);
@@ -103,6 +165,7 @@ function change(kind, rule, ops, types, order) {
       break;
     }
     case 'replaceSource':
+      if (parentFlow(rule.kind)) return { metric: 'flows', ...substituteParent(rule, order(), ops) };
       if (rule.kind === 'flow' || rule.kind === 'derive') {
         return { metric: 'flows', ...substitute(rule, order(), ops) };
       }
@@ -130,7 +193,7 @@ function change(kind, rule, ops, types, order) {
 
 export function* plans(ir, kinds) {
   const ops = new Map(ir.operations?.map(op => [op.id, op]));
-  const types = new Map(ir.types?.map(t => [t.id, t]));
+  const alternatives = transitionAlternatives(ir);
   const groups = new Map(), orders = new Map();
   for (const rule of ir.rules) {
     if (!groups.has(rule.owner)) groups.set(rule.owner, []);
@@ -143,7 +206,7 @@ export function* plans(ir, kinds) {
     };
     for (const kind of mutationKinds) {
       if (!kinds.includes(kind)) continue;
-      const modification = change(kind, rule, ops, types, order);
+      const modification = change(kind, rule, ops, alternatives, order);
       if (!modification) continue;
       const { metric, before, after, args, skip } = modification;
       const replacement = { ...rule, args: args ?? rule.args, [replayChange]: kind };

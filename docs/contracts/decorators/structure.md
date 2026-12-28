@@ -1,7 +1,8 @@
 # Структурная проекция
 
 `compileSpec({root, entries})` возвращает граф Graphology `MultiDirectedGraph`,
-массивы `operations`, `types`, `rules`, `diagnostics` и словарь `operationAliases`.
+массивы `operations`, `types`, `rules`, `diagnostics`, [исключения](formalization.md)
+`formalizationExceptions` и словарь `operationAliases`.
 Каждое правило имеет идентификатор, владельца `owner`, имя `kind`, позиционные
 `args` и координаты исходника `source` с нумерацией от единицы.
 Идентификаторы правил содержат позицию объявления, поэтому после перемещения

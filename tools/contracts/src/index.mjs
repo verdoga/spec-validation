@@ -1,5 +1,6 @@
 import { compileSpec } from "./compiler.mjs";
 import { analyzeSpec, graphMetrics } from "./analysis.mjs";
+import { analyzeFormalization } from "./formalization.mjs";
 import { runScenarios } from "./gherkin.mjs";
 import { assessSensitivity } from "./sensitivity.mjs";
 import { assessMutations, mutationKinds } from "./mutations.mjs";
@@ -14,10 +15,12 @@ export { expandImpact } from "./impact.mjs";
 import { analyzeComplexity } from "./complexity.mjs";
 
 export { compileSpec, analyzeSpec, graphMetrics, runScenarios, assessSensitivity, assessMutations, mutationKinds };
+export { analyzeFormalization };
 export { exploreBehavior, analyzeBoundaries, minimizeScenarios, analyzeImpact, analyzeComplexity };
 export { analysisStages } from "./stages.mjs";
 export { InputError } from "./pipeline-options.mjs";
 export { evaluateCondition, validateCondition, analyzeCondition, conditionPaths } from "./conditions.mjs";
+export { validateExpression, expressionType, evaluateExpression, unknown } from "./conditions.mjs";
 export { parseFeature } from "./gherkin.mjs";
 export { simulate } from "./trace.mjs";
 export { vocabulary } from "./vocabulary.mjs";
@@ -33,6 +36,7 @@ export async function runValidation(options = {}) {
   const wants = key => full || stage === key;
   const score = scoringStages.includes(stage);
   const diagnostics = [], metrics = {}, graphs = {};
+  const append = entries => { for (const entry of entries) diagnostics.push(entry); };
   const result = {
     stage, strong, ok: false, diagnostics, metrics, entries, features, scenarios: [],
     coverage: {status: "not-evaluated"}, sensitivity: {status: "not-evaluated"}, mutations: {status: "not-evaluated"},
@@ -47,7 +51,7 @@ export async function runValidation(options = {}) {
     if (!entries.length) diagnostics.push({severity:"error", code:"MISSING_SPEC", message:"Нет точек входа .tsp"});
     else {
       ir = await compileSpec(opts);
-      diagnostics.push(...ir.diagnostics);
+    append(ir.diagnostics);
     }
     if (failed(diagnostics)) blocker = "compile-error";
     else {
@@ -55,10 +59,12 @@ export async function runValidation(options = {}) {
       metrics.types = ir.types.length;
       metrics.rules = ir.rules.length;
       graph("structural", ir.structural);
-      if (stage === "compile" || stage === "structural") metrics.structural = graphMetrics(ir.structural);
+      if (!opts.requireFormalization && (stage === "compile" || stage === "structural")) {
+        metrics.structural = graphMetrics(ir.structural);
+      }
       else {
         const analysis = analyzeSpec(ir);
-        diagnostics.push(...analysis.diagnostics);
+        append(analysis.diagnostics);
         Object.assign(metrics, analysis.metrics);
         graph("data", analysis.data);
         graph("behavior", analysis.behavior);
@@ -71,13 +77,22 @@ export async function runValidation(options = {}) {
       }
     }
   }
+  // Отсутствие обязательств не мешает проверять имеющиеся правила и трассы.
+  if (wants("formalization") || opts.requireFormalization) {
+    const report = blocker === "compile-error" ? skipped(blocker) : analyzeFormalization(ir, diagnostics);
+    result.formalization = { required: opts.requireFormalization, ...report };
+    if (opts.requireFormalization) for (const { id, source, reason } of report.operations?.missing ?? []) {
+      diagnostics.push({ severity: "error", code: "formalization.missing", operation: id, source, reason,
+        message: id + " — нет проверяемого поведенческого правила или обоснованного исключения" });
+    }
+  }
   if (blocker && !strong) return result;
   const {sensitivity, mutations, boundaries, ...thresholds} = opts.thresholds;
   const needsTrace = score || features.length > 0;
   let invalid = false;
   if (needsTrace) {
     const run = await runScenarios(blocker ? null : ir, {root:opts.root, features, thresholds: blocker ? {} : thresholds});
-    diagnostics.push(...run.diagnostics);
+    append(run.diagnostics);
     result.scenarios = run.scenarios;
     result.coverage = run.coverage;
     invalid = run.diagnostics.some(d => d.severity === "error" &&
@@ -113,7 +128,7 @@ export async function runValidation(options = {}) {
   }
   const add = (name, section) => {
     result[name] = section;
-    diagnostics.push(...(section.diagnostics ?? []));
+    append(section.diagnostics ?? []);
   };
   const discover = full || discoveryStages.includes(stage);
   if (wants("boundaries") || stage === "minimize" || (discover && stage !== "termination")) {
@@ -122,7 +137,7 @@ export async function runValidation(options = {}) {
   if (discover) {
     const data = exploreBehavior(ir, {boundaries:result.boundaries, scenarios, strong, stage,
       depth:opts.depth, budget:opts.explorationBudget});
-    diagnostics.push(...data.diagnostics);
+    append(data.diagnostics);
     for (const key of discoveryStages) if (wants(key)) result[key] = data[key];
   }
   if (wants("impact")) add("impact", analyzeImpact(ir, {targets, graphs, scenarios}));

@@ -52,7 +52,8 @@ JS
 ```
 
 В успешной трассе `attributes.rule` у ребра `step` ведёт к `@call`, у
-подтверждённого `dataFlow` к `@flow` или `@derive`, а у `beforeState` и
+подтверждённого `dataFlow` к `@flow`, `@derive`, [`@inputFlow` или
+`@returnFlow`](../decorators/parent-flow.md), а у `beforeState` и
 `afterState` к `@transition`. Подстановка литерала вместо ссылки разобрана
 [в примерах нарушений](errors.md).
 

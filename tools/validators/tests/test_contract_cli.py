@@ -147,3 +147,38 @@ class ContractCliTest(unittest.TestCase):
             with self.subTest(section=section):
                 self.suite(section)
                 self.assertIn("suite.json",self.cli("--suite","suite.json",status=2)["error"])
+
+    def test_formalization_in_suite_and_standalone(self):
+        source = 'import "@spec-validation/contracts"; using Spec; namespace Wire;\n'
+        path = self.root / "main.tsp"
+        path.write_text(source + 'op feed():void;', encoding="utf-8")
+        self.suite({"stage": "formalization"})
+        section = self.cli("--suite", "suite.json")["results"][0]["report"]["formalization"]
+        self.assertEqual(section["operations"]["percent"], 0)
+        self.assertFalse(section["required"])
+        self.suite({"requireFormalization": True, "specOnly": True})
+        snapshot = self.snapshot()
+        item = self.cli("--suite", "suite.json", status=1)["results"][0]
+        self.assertIn("Формализация, операции", item["message"])
+        error = item["report"]["diagnostics"][0]
+        self.assertEqual((error["code"], error["operation"]), ("formalization.missing", "Wire.feed"))
+        self.assertEqual(error["source"], {"file": "main.tsp", "line": 2, "column": 1})
+        self.assertEqual(snapshot, self.snapshot())
+        path.write_text(source + '@formalizationException("Внешний источник") op feed():void;', encoding="utf-8")
+        item = self.cli("--require-formalization", "--spec-only")["results"][0]
+        self.assertIn("Исключение Wire.feed — Внешний источник", item["message"])
+        self.assertIsNone(item["report"]["formalization"]["operations"]["percent"])
+        self.assertEqual(item["report"]["coverage"]["reason"], "spec-only")
+
+    def test_formalization_combines_with_strong_and_rejects_bad_options(self):
+        for section in ({"requireFormalization": 1}, {"stage": "gherkin", "requireFormalization": True},
+                        {"stage": "formalization", "features": ["*.feature"]}):
+            self.suite(section)
+            self.assertIn("suite.json", self.cli("--suite", "suite.json", status=2)["error"])
+        self.assertIn("strong", self.cli("--spec-only", "--strong", status=2)["error"])
+        self.root = self.root.parent / "approval"
+        shutil.copytree(VALIDATORS.parent / "contracts/examples/approval", self.root)
+        report = self.cli("--strong", "--require-formalization", status=1)["results"][0]["report"]
+        self.assertEqual(report["formalization"]["operations"]["percent"], 40)
+        self.assertEqual(report["coverage"]["operations"]["percent"], 100)
+        self.assertTrue(all(d["code"] == "formalization.missing" for d in report["diagnostics"]))

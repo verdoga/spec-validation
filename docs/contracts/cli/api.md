@@ -27,6 +27,7 @@ console.log(data.order, data.size);
 |---|---|
 | `await compileSpec({root, entries})` | [Модель](../decorators/structure.md) и структурный граф. В `entries` нужны конкретные файлы |
 | `analyzeSpec(ir)` | `diagnostics`, `metrics`, графы `data`, `behavior` |
+| `analyzeFormalization(ir, diagnostics)` | [Полнота формализации](formalization.md). Передайте диагностику `analyzeSpec` для исключения ошибочных правил |
 | `graphMetrics(graph)` | Размеры и показатели структуры графа |
 | `parseFeature(content, file)` | Сценарии и диагностика одного текста |
 | `vocabulary` | Массив шаблонов EN и RU, их связей и примеров из `--vocabulary --format json` |
@@ -36,6 +37,7 @@ console.log(data.order, data.size);
 | `mutationKinds` | Перечень допустимых [видов мутаций](../mutations/operators.md) |
 | `assessMutations(ir, scenarios, {kinds, budget})` | [Сводка и результаты](../mutations/README.md) по видам. Третий аргумент необязателен. Передайте сценарии из успешного `runScenarios` для того же `ir` |
 | `validateCondition`, `analyzeCondition`, `evaluateCondition` | [Проверки выражений](../conditions/README.md) |
+| `validateExpression`, `expressionType`, `evaluateExpression` | Ошибки, тип и значение выражения. Экспорт `unknown` позволяет отличить неизвестное значение от `null` |
 
 У `runValidation` эти параметры называются `mutationKinds` и `mutationBudget`.
 Порог задают через `thresholds: {mutations: 90}`.

@@ -69,6 +69,8 @@ Docker не нужен при проверке. Для каждой точки �
 | `--list` | Список проверок без обращения к проекту. |
 | `--list-stages` | Доступные [этапы контрактов](../../docs/contracts/cli/stages.md) и примеры команд. |
 | `--strong` | [Строгий режим](../../docs/contracts/cli/strong.md) и все проверки переданного набора. |
+| `--require-formalization` | [Требование правил поведения](../../docs/contracts/cli/formalization.md) у операций. Совместимо с `--strong`. |
+| `--spec-only` | Проверка контрактов без Gherkin на этапах с необязательными сценариями, кроме `strong`. |
 | `--help` | Справка. |
 
 Без `--suite` и `--entry` инструмент обнаруживает `main.tsp` в произвольных каталогах.
@@ -84,7 +86,8 @@ python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --
 python3 tools/validators/validate.py --root . --check links --format json
 ```
 
-Проверка `contracts` запускается по `--check contracts` или через
+Проверка `contracts` запускается по `--check contracts`, `--strong`,
+`--require-formalization`, `--spec-only` или через
 [раздел набора](../../docs/contracts/cli/suite.md). Для неё в JSON-результате
 есть поле `report` с графами при запросе, диагностикой, покрытием
 и [сводкой мутаций](../../docs/contracts/mutations/README.md).

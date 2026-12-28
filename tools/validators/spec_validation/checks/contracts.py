@@ -1,5 +1,6 @@
 """Вызов той же цепочки Node.js, что доступна через spec-contracts."""
 import json
+import os
 import subprocess
 
 from ..runtime import TOOLKIT
@@ -16,6 +17,28 @@ def mutation_line(data):
             f"без проверки {data['untested']}, исключено {data['skipped']}")
 
 
+def formalization_lines(report):
+    if report["status"] != "evaluated":
+        yield "Формализация — " + report["reason"]
+        return
+    for key, name in (("operations", "операции"), ("models", "модели"), ("properties", "свойства")):
+        group = report[key]
+        rate = "нет требований" if group["percent"] is None else f"{group['percent']:.2f}%"
+        missing, exempt = group["missing"], group["exempt"]
+        missing_count = group.get("missingCount", len(missing))
+        exempt_count = group.get("exemptCount", len(exempt))
+        yield (f"Формализация, {name} — {group['covered']}/{group['total']} ({rate}), "
+               f"пропущено {missing_count}, исключено {exempt_count}")
+        for item in exempt[:5]:
+            yield f"  Исключение {item['id']} — {item['reason']}"
+        for item in missing[:5]:
+            loc = item.get("source") or {}
+            place = ":".join(str(loc[k]) for k in ("file", "line", "column") if k in loc)
+            yield f"  Нет правила {item['id']} {place}"
+        if missing_count > 5 or exempt_count > 5:
+            yield "  Все записи — --format json"
+
+
 def summary(report):
     lines = []
     if report.get("overrides"):
@@ -23,6 +46,8 @@ def summary(report):
     metrics = report.get("metrics", {})
     if "operations" in metrics:
         lines.append(f"операций {metrics['operations']}, правил {metrics['rules']}")
+    if "formalization" in report:
+        lines.extend(formalization_lines(report["formalization"]))
     for name in ("structural", "data", "behavior", "scenarios"):
         if name in metrics:
             g = metrics[name]
@@ -69,7 +94,9 @@ def summary(report):
                 if key == "total" and name == "impact" and "mode" in section:
                     continue
                 labels.append(f"{key}={section[key]}")
-        if "kept" in section:
+        if "keptCount" in section:
+            labels.append(f"kept={section['keptCount']}")
+        elif "kept" in section:
             labels.append(f"kept={len(section['kept'])}")
         lines.append(name+" — "+", ".join(labels))
     for name in ("gherkin", "coverage", "mutations", "sensitivity"):
@@ -82,7 +109,8 @@ def summary(report):
     return "\n".join(lines)
 
 
-def check(root, options):
+def check(root, options, *, text=False, report_file=None):
+    """По умолчанию API возвращает полный словарь. Для CLI достаточно сводки."""
     module = TOOLKIT / "tools/contracts/src/cli.mjs"
     if not module.is_file():
         raise FileNotFoundError(f"Не найден {module}. Проверьте SPEC_VALIDATION_HOME.")
@@ -96,6 +124,8 @@ def check(root, options):
         cmd.append("--mutation-kind=" + kind)
     if options.get("strong"):
         cmd.append("--strong")
+    if options.get("requireFormalization"):
+        cmd.append("--require-formalization")
     if options.get("specOnly"):
         cmd.append("--spec-only")
     for target in options.get("targets", ()):
@@ -110,13 +140,35 @@ def check(root, options):
         cmd.append(f"--threshold={metric}={minimum}")
     if options.get("graphs"):
         cmd.append("--graphs")
-    result = subprocess.run(cmd, text=True, encoding="utf-8", capture_output=True, timeout=300)
-    if not result.stdout.strip():
+    env = os.environ.copy()
+    bridge = "SPEC_VALIDATION_PYTHON_BRIDGE"
+    if text or report_file is not None:
+        env[bridge] = json.dumps(dict(format="text" if text else "json", overrides=options.get("overrides")))
+    else:
+        env.pop(bridge, None)
+    result = subprocess.run(cmd, text=True, encoding="utf-8", stdout=report_file or subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=300, env=env)
+    if report_file is not None:
+        report_file.seek(0)
+        first = report_file.readline()
+    else:
+        first = result.stdout
+    if not first or first.isspace():
         raise ValueError(result.stderr.strip() or f"Node.js завершился с кодом {result.returncode}")
-    report = json.loads(result.stdout)
+    report = json.loads(first)
+    # При ошибке параметров Node возвращает обычный короткий JSON без второй строки.
+    streamed = report_file is not None and "summary" in report
+    if streamed:
+        report = report["summary"]
+        start = report_file.tell()
+        report_file.seek(os.fstat(report_file.fileno()).st_size - 2)
+        if result.returncode != (0 if report["ok"] else 1) or report_file.tell() < start or report_file.read() != "}\n":
+            raise ValueError(result.stderr.strip() or "Не получен полный отчёт контрактов")
+        report_file.seek(start)
     if options.get("overrides"):
         report["overrides"] = options["overrides"]
-    item = dict(id="contracts", ok=report["ok"] and not result.returncode, message=summary(report), report=report)
+    item = dict(id="contracts", ok=report["ok"] and not result.returncode, message=summary(report),
+                report=report_file if streamed else report)
     if result.returncode == 2:
         item["inputError"] = True
     return item

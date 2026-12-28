@@ -6,6 +6,7 @@
   },
   "contracts": {
     "stage": "all",
+    "requireFormalization": true,
     "entries": ["main.tsp"],
     "features": ["*.feature"],
     "thresholds": {

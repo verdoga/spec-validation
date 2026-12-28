@@ -129,6 +129,46 @@ test('Дробные числа имеют ближайших соседей, к
   assert.equal(result.unsupported[0].reason, 'temporal-context');
 });
 
+test('Константа integer слева от пути задаёт точные соседние значения и сравнение', async t => {
+  const ir = await fixture(t, '@requires(#{le: #[#{integer:"-9007199254740992"}, #{path:"arg.n"}]}) ' +
+    'op check(n:integer):void;');
+  const negative = run(ir, 'When I call App.check(n={"$integer":"-9007199254740993"}) as bad\n' +
+    'Then violation PRECONDITION_FAILED');
+  const positive = run(ir, 'When I call App.check(n={"$integer":"-9007199254740992"}) as a\nThen a is void\n' +
+    'When I call App.check(n=-9007199254740991) as b\nThen b is void', 'ok.feature');
+  const report = analyzeBoundaries(ir, [negative, positive]);
+  assert.equal(report.percent, 100);
+  assert.deepEqual(report.points.map(p => p.operator), ['ge', 'ge', 'ge']);
+  assert.deepEqual(JSON.parse(JSON.stringify(report.points.map(p => p.value))),
+    [{ $integer: '-9007199254740993' }, { $integer: '-9007199254740992' }, -9007199254740991]);
+  assert.deepEqual(report.points.map(p => p.evidence.map(e => e.alias)), [['bad'], ['a'], ['b']]);
+});
+
+test('Для соседа с 4097 цифрами анализ сообщает об ограничении без подстановки приближения', () => {
+  const exactBounds = { minValue: '9'.repeat(4096) };
+  const operations = [{ id: 'check', parameters: [{ name: 'n', type: 'integer', exactBounds }] }];
+  const report = analyzeBoundaries({ operations, types: [], rules: [] });
+  assert.equal(report.total, 1);
+  assert.equal(report.points[1].value.$integer, exactBounds.minValue);
+  assert.equal(report.points[2].value, null);
+  assert.deepEqual(report.unsupported.map(p => [p.position, p.reason]), [['above', 'numeric-limit']]);
+});
+
+test('Снимки до и после дают отдельные наблюдения с учётом инварианта свойства', async t => {
+  const ir = await fixture(t, 'model Reading { @invariant(#{ge: #[#{path:"self"}, 0]}) total:int32; }\n' +
+    '@snapshot(Reading) @requires(#{eq: #[#{path:"old.data.total"}, 0]})\n' +
+    '@ensures(#{le: #[#{path:"new.data.total"}, 1]}) op change():void;');
+  const scenario = run(ir, 'Given snapshot before a = {"total":0}\nWhen I call App.change() as a\n' +
+    'Then snapshot after a = {"total":1}\nAnd a is void');
+  const report = analyzeBoundaries(ir, [scenario]);
+  assert.deepEqual(report.unsupported, []);
+  const old = report.points.filter(p => p.path === 'old.data.total');
+  const next = report.points.filter(p => p.path === 'new.data.total');
+  assert.deepEqual(old.map(p => p.reason), ['invariant', undefined, undefined]);
+  assert.deepEqual(old.map(p => p.evidence.length), [0, 1, 0]);
+  assert.deepEqual(next.map(p => p.evidence.length), [0, 1, 0]);
+});
+
 test('Строгий пример Approval проходит целиком и различает три контрольных ошибки', async t => {
   const sample = fileURLToPath(new URL('../examples/approval/', import.meta.url));
   const root = await mkdtemp(join(tmpdir(), 'spec-approval-'));

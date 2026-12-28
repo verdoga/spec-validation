@@ -1,18 +1,26 @@
 """Обход дерева исходников без каталогов зависимостей и VCS."""
+import os
 import re
+from fnmatch import fnmatch
 from pathlib import Path
 
 SKIP = {".git", ".hg", ".svn", ".venv", "__pycache__", "node_modules", ".tools"}
 
 
 def files(root: Path, suffix: str):
-    for path in sorted(root.iterdir()):
-        if path.name in SKIP or path.is_symlink():
+    def children(path):
+        with os.scandir(path) as items:
+            return sorted(items, key=lambda item: item.name, reverse=True)
+
+    pending = children(root)
+    while pending:
+        item = pending.pop()
+        if item.name in SKIP or item.is_symlink():
             continue
-        if path.is_dir():
-            yield from files(path, suffix)
-        elif path.suffix == suffix and path.is_file():
-            yield path
+        if item.is_dir():
+            pending.extend(children(item.path))
+        elif item.name.endswith(suffix) and item.is_file() and Path(item.name).suffix == suffix:
+            yield Path(item.path)
 
 
 def local_file(root: Path, path: Path) -> Path:
@@ -24,25 +32,58 @@ def local_file(root: Path, path: Path) -> Path:
     return target
 
 
-def entries(root, suffix, patterns=()):
+def matches(parts, pattern):
+    """Маска относительно корня. ** поглощает целые каталоги, без рекурсии glob."""
+    i = j = 0
+    star = None
+    while i < len(parts):
+        if j < len(pattern) and pattern[j] == "**":
+            star, start = j, i
+            j += 1
+        elif j < len(pattern) and fnmatch(parts[i], pattern[j]):
+            i += 1
+            j += 1
+        elif star is not None and start < len(parts) - 1:
+            start += 1
+            i, j = start, star + 1
+        else:
+            return False
+    return j == len(pattern)
+
+
+def workspace(path):
+    with path.open(encoding="utf-8-sig") as source:
+        return any(re.match(r"^\s*workspace\b", line) for line in source)
+
+
+def entries(root, suffix, patterns=(), *, sources=None):
     """Явные пути и маски отсчитываются от проверяемого корня."""
-    sources = list(files(root, suffix))
+    if sources is None:
+        sources = list(files(root, suffix))
     if not sources:
         raise ValueError(f"В {root} нет файлов {suffix}")
     if not patterns:
         if suffix == ".dsl":
-            workspaces = [p for p in sources if re.search(
-                r"^\s*workspace\b", p.read_text(encoding="utf-8-sig"), re.MULTILINE)]
+            workspaces = [p for p in sources if workspace(p)]
             if not workspaces:
                 raise ValueError("Не найдено объявление workspace. Укажите --entry.")
             return workspaces
         return [p for p in sources if p.name == "main.tsp"] or sources
     found = set()
+    available = set(sources)
     for pattern in patterns:
-        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+        relative = Path(pattern)
+        if relative.is_absolute() or ".." in relative.parts:
             raise ValueError(f"Ожидается относительный путь внутри проекта — {pattern}")
-        matches = set(root.glob(pattern)).intersection(sources)
-        if not matches:
+        if any("**" in part and part != "**" for part in relative.parts):
+            raise ValueError(f"** должна занимать целый сегмент пути — {pattern}")
+        if str(pattern).endswith((os.sep, os.altsep or os.sep)):
+            matched = set()
+        elif any(c in str(pattern) for c in "*?["):
+            matched = {p for p in sources if matches(p.relative_to(root).parts, relative.parts)}
+        else:
+            matched = available.intersection((root / relative,))
+        if not matched:
             raise ValueError(f"Не найдено точек входа {suffix} по маске {pattern}")
-        found.update(matches)
+        found.update(matched)
     return sorted(found)

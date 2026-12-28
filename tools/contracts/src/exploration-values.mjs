@@ -46,8 +46,8 @@ function product(fields, cap, limit) {
   return results;
 }
 
-export function inputs(ir, boundaries, strong, limited, observations = new Map(), details = []) {
-  const hints = new Map(), types = new Map(ir.types.map(t => [t.id, t])), index = typeIndex(ir);
+export function inputs(ir, boundaries, strong, limited, observations = new Map(), details = [], index = typeIndex(ir)) {
+  const hints = new Map(), { types } = index;
   const domains = new Map(), sizes = new Map();
   const combinations = strong ? 96 : 32, perField = strong ? 24 : 12;
   const maxDepth = strong ? 6 : 4;
@@ -87,11 +87,17 @@ export function inputs(ir, boundaries, strong, limited, observations = new Map()
     details.push({ limit: code, operation: op.id, source: op.source, path, ...info });
   }
   function fields(operation, specs, path, depth, schema = path, tuple = false) {
-    return product(specs.map(p => {
+    const choices = [];
+    for (const p of specs) {
+      if (remaining < 0) {
+        if (!p.optional) return [];
+        continue;
+      }
       const location = tuple ? schema + '[' + p.name + ']' : schema + '.' + p.name;
       const list = values(operation, p, path + '.' + p.name, depth, location);
-      return [p.name, p.optional ? [undefined, ...list] : list];
-    }), combinations, code => limit(operation, path, code));
+      choices.push([p.name, p.optional ? [undefined, ...list] : list]);
+    }
+    return product(choices, combinations, code => limit(operation, path, code));
   }
   function values(operation, spec, path, depth, schema = path) {
     if (--remaining < 0) {
@@ -122,7 +128,9 @@ export function inputs(ir, boundaries, strong, limited, observations = new Map()
           if (length > maxSize) { fail('value-size', { reason: 'json-size' }); return false; }
         }
       }
-      if (index.mismatch(value, original, spec)) return false;
+      const match = index.normalize(value, original, spec);
+      if (match.reason) fail('no-values', { reason: match.reason });
+      if (match.error) return false;
       const encoded = JSON.stringify(value);
       if (encoded.length > maxSize) { fail('value-size', { reason: 'json-size' }); return false; }
       if (distinct.size === perField && !distinct.has(encoded)) { fail('values'); return false; }
@@ -141,9 +149,10 @@ export function inputs(ir, boundaries, strong, limited, observations = new Map()
       return false;
     }
     const candidates = [];
-    const bounds = [spec];
+    const bounds = [spec], visited = new Set(bounds);
     let name = original, def = types.get(name);
-    while (def?.kind === 'Scalar' && !numeric.test(name) && def.base && !bounds.includes(def)) {
+    while (def?.kind === 'Scalar' && !numeric.test(name) && def.base && !visited.has(def)) {
+      visited.add(def);
       bounds.push(def);
       name = def.base;
       def = types.get(name);
@@ -179,10 +188,12 @@ export function inputs(ir, boundaries, strong, limited, observations = new Map()
             { reason: probe.reason, ...(size !== undefined && { size }) });
         }
       }
-    } else if (def?.kind === 'Enum') candidates.push(...def.values);
-    else if (def?.kind === 'Union') {
+    } else if (def?.kind === 'Enum') {
+      for (const value of def.values) if (!offer(value) && distinct.size === perField) break;
+    } else if (def?.kind === 'Union') {
       for (const type of def.variants) {
         candidates.push(...values(operation, { ...spec, type }, path, depth + 1, schema + '<' + type + '>'));
+        if (remaining < 0) break;
       }
     } else if (def?.kind === 'Model') candidates.push(...fields(operation, def.properties ?? [], path, depth + 1, schema));
     else if (def?.kind === 'Record') candidates.push({});
@@ -190,7 +201,7 @@ export function inputs(ir, boundaries, strong, limited, observations = new Map()
       const specs = def.elements.map((type, i) => ({ type, name: String(i) }));
       candidates.push(...fields(operation, specs, path, depth + 1, schema, true).map(row => Object.values(row)));
     } else if (def?.kind === 'Array') {
-      candidates.push([]);
+      offer([]);
       const lengths = new Set([1, 2, ...requested, ...bounds.flatMap(t => [t.minItems, t.maxItems])]);
       let elements;
       for (const size of lengths) {
@@ -200,7 +211,7 @@ export function inputs(ir, boundaries, strong, limited, observations = new Map()
         // Проверяем размер сериализации до выделения массива для заданного порога.
         const item = elements.find(v => 1 + size * (JSON.stringify(v).length + 1) <= maxSize);
         if (item === undefined) { fail('value-size', { reason: 'json-size', size }); continue; }
-        candidates.push(Array(size).fill(item));
+        if (!offer(Array(size).fill(item)) && distinct.size === perField) break;
       }
     } else {
       const parent = types.get(name.slice(0, name.lastIndexOf('.')));

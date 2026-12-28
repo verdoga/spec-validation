@@ -3,8 +3,9 @@
 export const ruleKey = Symbol.for("@spec-validation/contracts/rules/v1");
 
 const names = [
-  "protocol", "transition", "call", "flow", "derive",
-  "requires", "ensures", "invariant",
+  "snapshot",
+  "protocol", "transition", "call", "flow", "derive", "inputFlow", "returnFlow",
+  "requires", "ensures", "invariant", "formalizationException",
   "reads", "writes", "creates", "consumes", "invalidates",
   "acquires", "releases", "exclusive", "atomic",
   "emits", "handles", "trigger", "authorizedBy",

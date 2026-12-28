@@ -9,31 +9,46 @@ function reachable(starts, next) {
   return seen;
 }
 
-// Итеративный алгоритм Косарайю. Возвращает компоненты в порядке
-// от источников к стокам, его также использует проекция вызовов.
-export function strongComponents(graph, states = new Set(graph.nodes())) {
+// Итеративный алгоритм Косарайю. Кадр хранит оставшихся соседей
+// одной вершины. В плотном графе не ставим в стек копию кадра на каждое
+// входящее ребро. Метрикам достаточно одной компоненты за раз.
+export function* componentsOf(graph, nodes = graph.nodes(), allowed) {
   const seen = new Set(), order = [];
-  for (const start of states) {
-    const stack = [[start, false]];
+  function frame(id) {
+    seen.add(id);
+    return { id, next: graph.outNeighbors(id) };
+  }
+  for (const start of nodes) {
+    if (seen.has(start)) continue;
+    const stack = [frame(start)];
     while (stack.length) {
-      const [x, done] = stack.pop();
-      if (done) { order.push(x); continue; }
-      if (seen.has(x)) continue;
-      seen.add(x);
-      stack.push([x, true]);
-      for (const y of graph.outNeighbors(x)) if (!seen.has(y)) stack.push([y, false]);
+      const current = stack.at(-1);
+      if (!current.next.length) {
+        order.push(stack.pop().id);
+        continue;
+      }
+      const child = current.next.pop();
+      if (!seen.has(child) && (!allowed || allowed.has(child))) stack.push(frame(child));
     }
   }
   seen.clear();
-  const groups = [];
   for (const start of order.reverse()) {
     if (seen.has(start)) continue;
-    const component = reachable([start], x =>
-      graph.inNeighbors(x).filter(y => states.has(y) && !seen.has(y)));
-    for (const x of component) seen.add(x);
-    groups.push([...component].sort());
+    seen.add(start);
+    const group = [start];
+    for (const id of group) graph.forEachInNeighbor(id, child => {
+      if (seen.has(child) || allowed && !allowed.has(child)) return;
+      seen.add(child);
+      group.push(child);
+    });
+    yield group;
   }
-  return groups;
+}
+
+// Компоненты идут от источников к стокам. Этот порядок требуется при
+// вычислении глубины графа вызовов и проверке параллельных шагов.
+export function strongComponents(graph, states) {
+  return Array.from(componentsOf(graph, states, states), members => members.sort());
 }
 
 function cycles(graph, states) {
@@ -47,7 +62,7 @@ function cycles(graph, states) {
   return { closedCycles, openCycles };
 }
 
-export function topology(ir) {
+export function topology(ir, { reports = true } = {}) {
   const protocols = new Map(), types = new Map(ir.types.map(t => [t.id, t]));
   for (const rule of ir.rules) {
     if (rule.kind !== 'protocol') continue;
@@ -63,10 +78,12 @@ export function topology(ir) {
     const graph = protocols.get(protocolOf(from))?.graph;
     if (graph?.hasNode(from) && graph.hasNode(to)) graph.addDirectedEdgeWithKey(rule.id, from, to);
   }
+  if (!reports) return protocols;
   for (const p of protocols.values()) {
     const { initial, graph, terminal, members } = p;
     const reachableStates = reachable([initial], x => graph.outNeighbors(x));
-    const canFinish = reachable(terminal, x => graph.inNeighbors(x));
+    const endings = new Set(terminal);
+    const canFinish = reachable(endings, x => graph.inNeighbors(x));
     const filter = fn => members.filter(x => reachableStates.has(x) && fn(x));
     p.report = {
       status: terminal.length ? 'evaluated' : 'not-evaluated',
@@ -75,7 +92,7 @@ export function topology(ir) {
       unreachable: members.filter(x => !reachableStates.has(x)),
       canFinish: members.filter(x => canFinish.has(x)),
       withoutExit: terminal.length ? filter(x => !canFinish.has(x)) : [],
-      deadEnds: filter(x => !graph.outDegree(x) && !terminal.includes(x)),
+      deadEnds: filter(x => !graph.outDegree(x) && !endings.has(x)),
       ...cycles(graph, reachableStates),
     };
   }

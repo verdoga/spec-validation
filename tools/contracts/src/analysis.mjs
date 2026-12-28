@@ -1,16 +1,22 @@
 import { DirectedGraph, MultiDirectedGraph } from 'graphology';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { analyzeCondition, conditionPaths, evaluateCondition, validateCondition } from './conditions.mjs';
+import { analyzeCondition, conditionPaths, evaluateCondition, validateCondition, validateExpression } from './conditions.mjs';
 import { predicate } from './coverage.mjs';
 import { typeIndex } from './trace-types.mjs';
+import { componentsOf, strongComponents } from './termination.mjs';
+import { checkTransitionGroup } from './transition-guards.mjs';
+import { checkIteration } from './iteration-analysis.mjs';
+import { sitePath } from './iterations.mjs';
+import { checkParentFlow, parentFlow } from './parent-flow.mjs';
+import { checkTiming, timingPolicy } from './timing.mjs';
 
 const annotation = ['requires', 'ensures', 'invariant'];
 const optionSchema = new Map([
-  ['protocol', [2, 'terminal']], ['transition', [3, 'when']],
+  ['protocol', [2, 'terminal', 'instances']], ['transition', [3, 'when']],
   ['call', [2, 'after', 'on', 'count', 'always', 'when', 'forEach', 'parameter']],
+  ['inputFlow', [3, 'field', 'each', 'when']], ['returnFlow', [3, 'field', 'index', 'when']],
   ['flow', [4, 'field', 'when']], ['derive', [5, 'field', 'when']],
 ]);
-const numeric = new Set(['timeout', 'retry', 'scheduled', 'delivers']);
 const flags = new Set(['async', 'cancellable', 'idempotent']);
 const effect = new Set(['reads', 'writes', 'creates', 'invalidates', 'consumes', 'emits', 'handles', 'trigger']);
 const relations = new Set(['waitsFor', 'finally', 'compensates', 'forbids']);
@@ -29,52 +35,65 @@ function connect(graph, x, kind, y, rule, details = {}) {
 
 /** Итеративный обход Коса́райю. Параллельные дуги учитываются в степени и ранге. */
 export function graphMetrics(graph) {
-  const nodes = graph.nodes(), seen = new Set(), order = [];
+  const nodes = graph.nodes(), seen = new Set();
   let components = 0, scc = 0, cyclic = 0, branches = 0, fanIn = 0, fanOut = 0;
-  function walk(start, neighbours, finish) {
-    const stack = [[start, false]];
-    let count = 0;
-    while (stack.length) {
-      const [x, ended] = stack.pop();
-      if (ended) { finish(x); continue; }
-      if (seen.has(x)) continue;
-      seen.add(x);
-      count++;
-      if (finish) stack.push([x, true]);
-      for (const y of neighbours(x)) if (!seen.has(y)) stack.push([y, false]);
-    }
-    return count;
-  }
   for (const x of nodes) {
     fanIn = Math.max(fanIn, graph.inDegree(x));
     fanOut = Math.max(fanOut, graph.outDegree(x));
     if (graph.outDegree(x) > 1) branches++;
-    if (!seen.has(x)) {
-      components++;
-      walk(x, n => graph.neighbors(n));
-    }
+    if (seen.has(x)) continue;
+    components++;
+    seen.add(x);
+    const stack = [x];
+    while (stack.length) graph.forEachNeighbor(stack.pop(), child => {
+      if (seen.has(child)) return;
+      seen.add(child);
+      stack.push(child);
+    });
   }
   seen.clear();
-  for (const x of nodes) if (!seen.has(x)) walk(x, n => graph.outNeighbors(n), n => order.push(n));
-  seen.clear();
-  for (const x of order.reverse()) {
-    if (seen.has(x)) continue;
+  for (const group of componentsOf(graph, nodes)) {
     scc++;
-    if (walk(x, n => graph.inNeighbors(n)) > 1 || graph.hasDirectedEdge(x, x)) cyclic++;
+    if (group.length > 1 || graph.hasDirectedEdge(group[0], group[0])) cyclic++;
   }
   return { nodes: graph.order, edges: graph.size, components, scc, cyclic, branches, fanIn, fanOut,
     rank: graph.size - graph.order + components };
 }
 
 function reachable(graph, start) {
-  const seen = new Set(), todo = [start];
-  while (todo.length) {
-    const x = todo.pop();
-    if (seen.has(x) || !graph.hasNode(x)) continue;
-    seen.add(x);
-    for (const target of graph.outNeighbors(x)) todo.push(target);
-  }
+  const seen = new Set();
+  if (graph.hasNode(start)) seen.add(start);
+  for (const x of seen) graph.forEachOutNeighbor(x, target => seen.add(target));
   return seen;
+}
+
+// Компоненты уже расположены топологически. На цепочке одного интервала
+// достаточно для ответа о порядке любых двух шагов. Ветвления с разрывами
+// проверяем обходом только тех компонент, где цель ещё достижима.
+function orderIndex(graph, parts, rank) {
+  const nodes = parts.map((_, i) => ({ index: i, through: i, last: i, next: [] }));
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i];
+    for (const step of parts[i]) graph.forEachOutNeighbor(step, to => {
+      const child = nodes[rank.get(to)];
+      if (child === node) return;
+      node.next.push(child);
+      if (child.index === i + 1) node.through = child.through;
+      node.last = Math.max(node.last, child.last);
+    });
+  }
+  return (a, b) => {
+    const root = nodes[rank.get(a)], target = rank.get(b);
+    if (!root || target === undefined || target < root.index || target > root.last) return false;
+    if (target <= root.through) return true;
+    const todo = new Set([root]);
+    for (const node of todo) for (const child of node.next) {
+      if (target < child.index || target > child.last) continue;
+      if (target <= child.through) return true;
+      todo.add(child);
+    }
+    return false;
+  };
 }
 
 function argumentBounds(op, types) {
@@ -86,6 +105,7 @@ function argumentBounds(op, types) {
     function bounds(schema) {
       for (const [k, rel] of [['minValue', 'ge'], ['minValueExclusive', 'gt'], ['maxValue', 'le'], ['maxValueExclusive', 'lt']]) {
         if (schema?.[k] !== undefined) constraints.push({ [rel]: [path, schema[k]] });
+        if (schema?.exactBounds?.[k] !== undefined) constraints.push({ [rel]: [path, { integer: schema.exactBounds[k] }] });
       }
     }
     bounds(p);
@@ -116,7 +136,7 @@ function snapshot(member) {
 function contradictsState(rule, conditions) {
   const [from, to] = rule.args;
   const old = snapshot(from), after = snapshot(to);
-  for (const r of [...conditions.filter(r => annotation.includes(r.kind)), rule]) {
+  for (const r of [...conditions, rule]) {
     const expr = predicate(r);
     if (expr === undefined || validateCondition(expr).length) continue;
     const paths = conditionPaths(expr);
@@ -128,84 +148,56 @@ function contradictsState(rule, conditions) {
   }
 }
 
-// Ищем свидетельство пропущенной ветви вокруг границ сравнений, без перебора int32.
-function gapWitness(group, op, types, clauses) {
-  if (group.length < 2 || !op) return;
-  const guards = group.map(predicate);
-  if (guards.some(g => g === undefined)) return;
-  const paths = new Set(guards.flatMap(conditionPaths));
-  if (paths.size !== 1) return;
-  const [path] = paths;
-  const param = op.parameters.find(p => 'arg.' + p.name === path);
-  if (!param || param.optional) return;
-  let name = param.type;
-  for (let i = 0; i < 64 && types.get(name)?.base && !/^(?:u?int\d+|integer|safeint)$/.test(name); i++) {
-    name = types.get(name).base;
-  }
-  if (!/^(?:u?int\d+|integer|safeint)$/.test(name)) return;
-  const candidates = new Set([0]);
-  if (clauses.some(c => conditionPaths(c).some(p => /^arg\./.test(p) && p !== path))) return;
-  const relevant = clauses;
-  if ([...relevant, ...guards].some(c => validateCondition(c).length)) return;
-  function collect(tree) {
-    if (candidates.size > 256) return;
-    if (Number.isSafeInteger(tree)) {
-      for (const n of [tree, tree - 1, tree + 1]) if (Number.isSafeInteger(n)) candidates.add(n);
-    } else if (tree && typeof tree === 'object') Object.values(tree).forEach(collect);
-  }
-  [...relevant, ...guards].forEach(collect);
-  const old = snapshot(group[0].args[0]);
-  for (const n of candidates) {
-    const ctx = { arg: { [param.name]: n }, old, state: old };
-    if (relevant.every(c => evaluateCondition(c, ctx) === true) &&
-        guards.every(c => evaluateCondition(c, ctx) === false)) {
-      return { path, value: n };
-    }
-  }
-}
-
-function checkTransitionGroup(rules, report, ops, types, clauses) {
-  const sample = rules[0];
-  const operation = ops.get(sample.owner);
-  const uncovered = operation?.returns.filter(name => !rules.some(r => r.args[2] === name)) ?? [];
-  if (uncovered.length) report(sample, 'transition.missing',
-    'Нет явного перехода из ' + sample.args[0] + ' для ' + uncovered.join(', '), 'warning');
-  const byOutcome = new Map();
-  for (const rule of rules) list(byOutcome, rule.args[2], rule);
-  for (const group of byOutcome.values()) {
-    const witness = gapWitness(group, operation, types, clauses);
-    if (witness) report(group[0], 'transition.gap', 'Ни одна охрана не действует при ' +
-      witness.path + '=' + witness.value + ', исход ' + group[0].args[2], 'warning', { witness });
-  }
-  for (let i = 0; i < rules.length; i++) {
-    const rule = rules[i];
-    for (const second of rules.slice(i + 1)) {
-      if (rule.args[2] !== second.args[2]) continue;
-      const a = predicate(rule) ?? true, b = predicate(second) ?? true;
-      if (analyzeCondition({ and: [a, b] }).length) continue;
-      const certain = equal(a, b) || a === true || b === true;
-      report(second, 'transition.overlap', 'Ветви для ' + rule.args[0] + ' и ' + rule.args[2] +
-        (certain ? ' имеют совпадающую или безусловную охрану' : ' могут пересекаться'),
-      certain ? 'error' : 'warning');
-    }
-  }
-}
-
 export function analyzeSpec(ir) {
   const behavior = new MultiDirectedGraph(), data = new MultiDirectedGraph();
+  const snapshots = new Map(), snapshotScopes = new Map();
   const diagnostics = [], protocols = new Map(), protocolMetrics = new Map(), calls = new Map();
   const transitions = new Map(), rulesByOwner = new Map(), precedences = new Map(), signatures = new Set();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
-  const types = new Map(ir.types.map(t => [t.id, t])), { accepts, known } = typeIndex(ir);
+  const { types, accepts, known, mismatch, properties } = typeIndex(ir);
   const report = (r, code, message, severity = 'error', details = {}) => diagnostics.push({
     ...details, severity, code, message: r.owner + ' — ' + message, rule: r.id, source: r.source,
   });
+  function checkScope(r, type, code) {
+    const inputs = ops.get(r.owner)?.parameters.filter(p => p.type === type) ?? [];
+    if (inputs.length !== 1 || inputs[0].optional) {
+      report(r, code, 'Нужен один обязательный параметр типа ' + type);
+    }
+  }
   const put = (g, id, kind, attrs = {}) => g.mergeNode(id, { kind, ...attrs });
-  const cycle = (r, a, b, code) => {
+  const pendingOrder = new Map(), orderQueries = new Map();
+  const callSites = new Map(), resources = { acquires: new Set(), releases: new Set() };
+  const sitesOf = (owner, callee) => callSites.get(owner)?.get(callee) ?? [];
+  function mappers(owner, via, from, to) {
+    return sitesOf(owner, via).filter(q => q.args[0] !== from && q.args[0] !== to).map(q => q.args[0]);
+  }
+  const orderEdge = (r, a, b, code) => {
     const graph = precedences.get(r.owner);
     if (!graph || !graph.hasNode(a) || !graph.hasNode(b)) return;
-    if (reachable(graph, b).has(a)) report(r, code, 'Циклический порядок ' + a + ' → ' + b);
     graph.mergeDirectedEdge(a, b);
+    list(pendingOrder, r.owner, { r, a, b, code });
+  };
+  // Одно свидетельство на циклическую компоненту за фазу. Последнее
+  // добавленное внутри неё ребро уже имеет обратный путь по остальным.
+  const checkOrder = () => {
+    for (const [owner, added] of pendingOrder) {
+      const membership = new Map(), witnesses = new Map();
+      const graph = precedences.get(owner), parts = strongComponents(graph);
+      for (const [i, part] of parts.entries()) {
+        for (const name of part) membership.set(name, i);
+      }
+      if (rulesByOwner.get(owner).some(r => r.kind === 'parallel' || r.kind === 'derive')) {
+        orderQueries.set(owner, orderIndex(graph, parts, membership));
+      }
+      for (const edge of added) {
+        const from = membership.get(edge.a);
+        if (from === membership.get(edge.b)) witnesses.set(from, edge);
+      }
+      for (const { r, a, b, code } of witnesses.values()) {
+        report(r, code, 'Циклический порядок ' + a + ' → ' + b);
+      }
+    }
+    pendingOrder.clear();
   };
 
   for (const op of ir.operations) {
@@ -227,9 +219,16 @@ export function analyzeSpec(ir) {
   for (const r of ir.rules) {
     const { owner, kind, args } = r, [a, b, c] = args;
     list(rulesByOwner, owner, r);
-    const signature = JSON.stringify([owner, kind, args]);
-    if (signatures.has(signature)) report(r, 'rule.duplicate', 'Повтор правила ' + kind);
-    signatures.add(signature);
+    if (kind === 'acquires' || kind === 'releases') resources[kind].add(a);
+    // У прямого вызова API ограничение глубины ещё не проверено. Не
+    // разворачиваем ошибочное условие для сравнения дубликатов. Ниже
+    // обычная проверка условия укажет путь и причину отказа.
+    const expression = timingPolicy(kind) ? a : predicate(r);
+    if (!expression || typeof expression !== 'object' || !validateExpression(expression).length) {
+      const signature = JSON.stringify([owner, kind, args]);
+      if (signatures.has(signature)) report(r, 'rule.duplicate', 'Повтор правила ' + kind);
+      signatures.add(signature);
+    }
     const schema = optionSchema.get(kind);
     if (schema) {
       const [index, ...allowed] = schema;
@@ -243,27 +242,60 @@ export function analyzeSpec(ir) {
     }
     if (kind === 'protocol') {
       if (protocols.has(owner)) report(r, 'protocol.duplicate', 'Начальное состояние уже объявлено');
-      const members = types.get(owner)?.members ?? [];
-      if (!members.includes(a)) report(r, 'protocol.initial', 'Начальное состояние вне протокола ' + a);
+      const members = new Set(types.get(owner)?.members ?? []);
+      if (!members.has(a)) report(r, 'protocol.initial', 'Начальное состояние вне протокола ' + a);
+      if (c?.instances !== undefined && typeof c.instances !== 'boolean') {
+        report(r, 'rule.option', 'instances должен быть логическим');
+      }
+      if (c?.instances && !b) report(r, 'protocol.scope', 'Для нескольких экземпляров нужен ключ');
       const terminal = c?.terminal ?? [];
-      if (!Array.isArray(terminal) || terminal.some(x => !members.includes(x)) || new Set(terminal).size !== terminal.length) {
+      if (!Array.isArray(terminal) || terminal.some(x => !members.has(x)) || new Set(terminal).size !== terminal.length) {
         report(r, 'protocol.terminal', 'Некорректный список конечных состояний');
       }
       const graph = new MultiDirectedGraph();
       protocols.set(owner, { rule: r, graph, terminal: new Set(Array.isArray(terminal) ? terminal : []) });
       for (const state of members) {
         const attrs = { protocol: owner, initial: state === a, terminal: protocols.get(owner).terminal.has(state),
-          scope: b, source: r.source };
+          scope: b, ...(c?.instances && { instances: true }), source: r.source };
         put(behavior, state, 'State', attrs);
         put(graph, state, 'State', attrs);
       }
       continue;
     }
+    if (r.subject) {
+      const { model, name, type, kind } = r.subject;
+      const valid = kind === 'Model' ? types.has(type) : model?.endsWith('::parameters')
+        ? data.hasNode(owner) && data.getNodeAttribute(owner, 'type') === type
+        : properties(model).get(name)?.type === type;
+      if (!valid) report(r, 'rule.owner', 'Неизвестный владелец инварианта');
+      for (const graph of [behavior, data]) {
+        if (!graph.hasNode(owner)) put(graph, owner, kind, { type, source: r.source });
+      }
+      continue;
+    }
     if (!ops.has(owner)) report(r, 'rule.owner', 'Неизвестная операция');
+    if (kind === 'snapshot') {
+      if (snapshots.has(owner)) report(r, 'snapshot.duplicate', 'Допустим один снимок операции');
+      snapshots.set(owner, r);
+      const model = types.get(a);
+      if (model?.kind !== 'Model' || model.template) report(r, 'snapshot.model', 'Нужна конкретная модель снимка');
+      if (b) checkScope(r, b, 'snapshot.scope');
+      if (snapshotScopes.has(a) && snapshotScopes.get(a) !== b) {
+        report(r, 'snapshot.scope', 'Разные ключи снимков для ' + a);
+      }
+      if (!snapshotScopes.has(a)) snapshotScopes.set(a, b);
+      if (!data.hasNode(a)) put(data, a, 'Model', { source: model?.source });
+      put(data, r.id, 'Snapshot', { type: a, scope: b, source: r.source });
+      connect(data, a, 'snapshot', r.id, r);
+      connect(data, r.id, 'observes', owner, r);
+      continue;
+    }
     if (kind === 'call') {
       const id = key(owner, a);
       if (calls.has(id)) report(r, 'call.site', 'Повторная привязка шага ' + a);
       calls.set(id, r);
+      if (!callSites.has(owner)) callSites.set(owner, new Map());
+      list(callSites.get(owner), b, r);
       if (!precedences.has(owner)) precedences.set(owner, new DirectedGraph());
       precedences.get(owner).mergeNode(a);
       for (const g of [data, behavior]) put(g, id, 'CallSite', { step: a, operation: b, owner, source: r.source });
@@ -272,89 +304,127 @@ export function analyzeSpec(ir) {
     }
   }
 
-  // Узкое статическое знание. Объединение с разными допустимыми типами оставляем динамическим.
-  const base = (type, seen = new Set()) => {
-    if (seen.has(type)) return 'dynamic';
-    seen.add(type);
-    const t = types.get(type);
-    if (['string', 'boolean', 'null'].includes(type)) return type;
-    if (/^(?:numeric|integer|safeint|u?int\d+|float\d*|decimal\d*|-?\d+(?:\.\d+)?)$/.test(type)) return 'number';
-    if (type?.startsWith('"')) return 'string';
-    if (type === 'true' || type === 'false') return 'boolean';
-    if (t?.kind === 'Array' || t?.kind === 'Tuple') return 'array';
-    if (t?.kind === 'Model' || t?.kind === 'Record') return 'object';
-    return t?.base ? base(t.base, seen) : 'dynamic';
-  };
-  function project(type, parts, depth = 0) {
-    if (depth > 64 || type === 'unknown') return ['dynamic'];
-    const t = types.get(type);
-    if (t?.variants) return t.variants.flatMap(v => project(v, parts, depth + 1));
-    if (!parts.length) return [base(type)];
-    if (t?.element && (t.kind === 'Record' || /^\d+$/.test(parts[0]))) return project(t.element, parts.slice(1), depth + 1);
-    const field = t?.properties?.find(p => p.name === parts[0]);
-    return field ? project(field.type, parts.slice(1), depth + 1) : [];
+  if (snapshots.size && [...protocols.keys()].some(n => n === 'data' || n.startsWith('data.'))) {
+    for (const r of snapshots.values()) report(r, 'snapshot.name', 'Путь data уже занят протоколом');
   }
-  function checkPath(rule, path) {
+  // Узкое статическое знание. Объединение с разными допустимыми типами оставляем динамическим.
+  const base = type => {
+    const seen = new Set();
+    while (type && !seen.has(type)) {
+      seen.add(type);
+      const t = types.get(type);
+      if (['string', 'boolean', 'null'].includes(type)) return type;
+      if (/^(?:numeric|integer|safeint|u?int\d+|float\d*|decimal\d*|-?\d+(?:\.\d+)?)$/.test(type)) return 'number';
+      if (type.startsWith('"')) return 'string';
+      if (type === 'true' || type === 'false') return 'boolean';
+      if (t?.kind === 'Array' || t?.kind === 'Tuple') return 'array';
+      if (t?.kind === 'Model' || t?.kind === 'Record') return 'object';
+      type = t?.base;
+    }
+    return 'dynamic';
+  };
+  function project(type, parts, mode) {
+    let current = new Set([type]);
+    // Каждую пару (тип, позиция в пути) посещаем один раз. Варианты
+    // объединения могут иметь общие подтипы или циклические ссылки.
+    for (let i = 0; i <= parts.length && current.size; i++) {
+      const part = parts[i], next = new Set();
+      const index = /^(0|[1-9]\d*)$/.test(part) && Number(part) < 0xffffffff;
+      for (const id of current) {
+        if (id === 'unknown') return ['dynamic'];
+        const t = types.get(id);
+        if (t?.variants) {
+          for (const variant of t.variants) current.add(variant);
+        } else if (part === undefined) {
+          next.add(mode === 'record' && t?.kind === 'Record' ? 'record' : base(id));
+        } else if (t?.kind === 'Tuple') {
+          if (part === '*') {
+            if (!t.elements.length) return ['dynamic'];
+            for (const element of t.elements) next.add(element);
+          } else if (index && Number(part) < t.elements.length) next.add(t.elements[part]);
+        } else if (t?.element && (t.kind === 'Record' || index || part === '*')) next.add(t.element);
+        else {
+          const field = properties(id).get(part);
+          if (field) next.add(field.type);
+        }
+      }
+      current = next;
+    }
+    return [...current];
+  }
+  function checkPath(rule, path, mode, selector = path) {
     const invalid = () => { report(rule, 'condition.path', 'Неизвестный путь ' + path); return 'dynamic'; };
     let op = ops.get(rule.owner);
-    let [root, ...parts] = path.split('.');
-    if (root === 'steps' && parts.length) {
-      const match = rulesByOwner.get(rule.owner).find(r => r.kind === 'call' &&
-        (path === 'steps.' + r.args[0] || path.startsWith('steps.' + r.args[0] + '.')));
+    let [root, ...parts] = selector.split('.');
+    if (root === 'parent' || (root === 'self') !== !!rule.subject) return invalid();
+    if (root === 'time' || root === 'index' || root === 'event') {
+      if (parts.length) return invalid();
+      return root === 'event' ? 'string' : 'number';
+    }
+    if (root === 'iteration') return path === 'iteration.index' ? 'number' : invalid();
+    if (root === 'steps' || root === 'history') {
+      const lookup = name => calls.get(key(rule.owner, name));
+      const match = sitePath(selector, lookup);
       if (!match) return invalid();
-      op = ops.get(match.args[1]);
-      [root, ...parts] = parts.slice(match.args[0].split('.').length);
+      op = ops.get(lookup(match.site).args[1]);
+      if (root === 'history') {
+        if (!match.parts.length) return 'array';
+        const index = match.parts.shift();
+        if (index !== '*' && (!/^(0|[1-9]\d*)$/.test(index) || Number(index) >= 0xffffffff)) return invalid();
+      }
+      [root, ...parts] = match.parts;
       if (!root) return 'object';
       if (root === 'type' && !parts.length) return 'string';
       if (root !== 'arg' && root !== 'result') return invalid();
     }
-    if (['state', 'old', 'new'].includes(root) && parts.length) {
+    const dataPath = (root === 'old' || root === 'new') && parts[0] === 'data' && snapshots.has(rule.owner);
+    if (!dataPath && ['state', 'old', 'new'].includes(root) && parts.length) {
       const name = parts.join('.');
       if (protocols.has(name)) return 'string';
       if ([...protocols.keys()].some(n => n.startsWith(name + '.'))) return 'object';
       return invalid();
     }
     let candidates;
-    if (root === 'arg') {
+    if (dataPath) {
+      candidates = project(snapshots.get(rule.owner).args[0], parts.slice(1), mode);
+    } else if (root === 'self' && rule.subject) {
+      candidates = project(rule.subject.type, parts, mode);
+    } else if (root === 'arg') {
       if (!parts.length) return 'object';
       const p = op?.parameters.find(p => p.name === parts[0]);
-      candidates = p ? project(p.type, parts.slice(1)) : [];
+      candidates = p ? project(p.type, parts.slice(1), mode) : [];
     } else if (root === 'result') {
-      candidates = op?.returns.flatMap(t => project(t, parts)) ?? [];
+      candidates = op?.returns.flatMap(t => project(t, parts, mode)) ?? [];
     } else return 'dynamic';
+    if (mode === 'record') return candidates.length > 0 && candidates.every(t => t === 'record');
     if (!candidates.length) return invalid();
     return new Set(candidates).size === 1 ? candidates[0] : 'dynamic';
   }
 
-  function checkIteration(rule, source, target, { forEach, parameter, count }) {
-    if (count !== undefined) report(rule, 'call.count', 'Нельзя совместить count и forEach');
-    const parts = typeof forEach === 'string' ? forEach.split('.') : [];
-    const [root, first, ...rest] = parts;
-    let field = source?.parameters.find(p => p.name === first);
-    for (const name of rest) {
-      if (!field || field.optional) break;
-      field = types.get(field.type)?.properties?.find(p => p.name === name);
-    }
-    const collection = field && !field.optional && types.get(field.type);
-    const validPath = root === 'arg' && parts.length > 1 &&
-      !parts.some(name => !name || ['constructor', 'prototype', '__proto__'].includes(name));
-    const input = target?.parameters.find(p => target.id + '::parameters.' + p.name === parameter);
-    if (!input) report(rule, 'call.parameter', 'В forEach нужен параметр вызываемой операции');
-    if (!validPath || collection?.kind !== 'Array' || !collection.element) {
-      report(rule, 'call.collection', 'В forEach нужен путь к обязательному массиву аргументов');
-      return;
-    }
-    if (!input) return;
-    if (!accepts(input.type, collection.element)) {
-      report(rule, 'call.element', 'Элемент ' + collection.element + ' несовместим с ' + input.type);
-    }
-    const origin = source.id + '::parameters.' + first;
-    connect(data, origin, 'forEach', parameter, rule, { path: forEach, element: collection.element,
-      site: rule.args[0] });
+  function iteration(rule) {
+    const { owner } = rule;
+    checkIteration(rule, {
+      ops, lookup: name => calls.get(key(owner, name)), types, properties, base, accepts, mismatch, report,
+      link({ origin, name, operation, results }, { parameter, site, ...details }) {
+        if (origin) {
+          connect(data, origin, 'forEach', parameter, rule, { site, ...details });
+          return;
+        }
+        const from = key(owner, name), to = key(owner, site);
+        for (const result of results) if (result !== 'void') {
+          connect(data, operation + '::result:' + result, 'produces', from, rule);
+        }
+        connect(data, from, 'forEach', to, rule, { ...details, target: parameter });
+        connect(data, to, 'supplies', parameter, rule);
+        orderEdge(rule, name, site, 'call.cycle');
+        connect(behavior, from, 'precedes', to, rule, { forEach: true });
+      },
+    });
   }
 
-  const contextByOwner = new Map(), impossible = new Set();
+  const contextByOwner = new Map(), annotations = new Map(), impossible = new Set();
   for (const [owner, rules] of rulesByOwner) {
+    annotations.set(owner, rules.filter(r => annotation.includes(r.kind)));
     const required = rules.filter(r => ['requires', 'invariant'].includes(r.kind));
     const clauses = [...argumentBounds(ops.get(owner), types), ...required.map(predicate)];
     contextByOwner.set(owner, clauses);
@@ -373,19 +443,24 @@ export function analyzeSpec(ir) {
   }
   for (const r of ir.rules) {
     const { owner, kind, args } = r, [a, b, c, d] = args;
-    if (kind === 'protocol') continue;
-    const expr = predicate(r);
+    if (kind === 'protocol' || kind === 'snapshot') continue;
+    const policy = timingPolicy(kind);
+    const expr = policy ? a : predicate(r);
     let valid = !impossible.has(owner);
-    if (expr !== undefined) {
+    if (expr !== undefined || policy) {
       const before = diagnostics.length;
-      const issues = analyzeCondition(expr, {
-        resolvePath: path => checkPath(r, path),
+      const events = new Set();
+      const options = {
+        valueOnly: !!r.subject,
+        resolvePath: (path, mode, selector) => checkPath(r, path, mode, selector),
         validState: name => protocols.get(parent(name))?.graph.hasNode(name),
-        validEvent: name => ops.has(name),
+        validEvent: name => ops.has(name) && events.add(name),
         validType: name => ['number', 'array', 'object'].includes(name) || !!known(name),
-      });
+      };
+      const issues = policy ? [] : analyzeCondition(expr, options);
+      const paths = policy ? checkTiming(r, options, report) : conditionPaths(expr);
       const clauses = contextByOwner.get(owner);
-      if (!issues.length && valid && ['transition', 'call', 'flow', 'derive'].includes(kind) && clauses?.length) {
+      if (!issues.length && valid && ['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow'].includes(kind) && clauses?.length) {
         const gap = contradiction([...clauses, expr]);
         if (gap) issues.push(gap);
       }
@@ -393,28 +468,44 @@ export function analyzeSpec(ir) {
       for (const diag of issues) report(r, diag.code, diag.path + ' ' + diag.message);
       const target = kind === 'call' ? key(owner, a) : owner;
       for (const g of [behavior, data]) {
-        put(g, r.id, 'Condition', { expr, source: r.source });
-        connect(g, r.id, annotation.includes(kind) ? kind : 'guards', target, r);
+        if (policy) {
+          put(g, r.id, 'Policy', { policy: kind, args, source: r.source });
+          connect(g, owner, kind, r.id, r);
+        } else {
+          put(g, r.id, 'Condition', { expr, source: r.source });
+          connect(g, r.id, annotation.includes(kind) ? kind : 'guards', target, r);
+        }
       }
-      for (const path of conditionPaths(expr)) {
+      for (const name of events) connect(behavior, name, 'event', r.id, r);
+      for (const path of paths) {
         const id = owner + '::' + (path.startsWith('arg.') ? 'parameters.' + path.slice(4) : path);
         if (!data.hasNode(id)) put(data, id, 'Path', { path, source: r.source });
+        if (snapshots.has(owner) && /^(old|new)\.data(\.|$)/.test(path)) {
+          connect(data, snapshots.get(owner).id, 'snapshotValue', id, r);
+        }
         connect(data, id, 'operand', r.id, r);
       }
     }
-    if (annotation.includes(kind)) continue;
+    if (policy || annotation.includes(kind)) continue;
     if (kind === 'transition') {
       const protocol = protocols.get(parent(a));
       if (!protocol || !protocol.graph.hasNode(a) || !protocol.graph.hasNode(b)) {
         report(r, 'transition.protocol', 'Переход между разными или незаданными протоколами ' + a + ' → ' + b);
         continue;
       }
+      if (protocol.rule.args[2]?.instances) {
+        const scope = protocol.rule.args[1];
+        checkScope(r, scope, 'protocol.scope');
+        if (snapshots.has(owner) && snapshots.get(owner).args[1] !== scope) {
+          report(r, 'snapshot.scope', 'Ключ снимка должен совпадать с ключом ' + parent(a));
+        }
+      }
       if (protocol.terminal.has(a)) report(r, 'transition.terminal', 'Переход из конечного состояния ' + a);
       if (!ops.get(owner)?.returns.includes(c)) {
         report(r, 'transition.outcome', 'Отсутствует исход ' + c);
         valid = false;
       }
-      const conflict = valid && contradictsState(r, rulesByOwner.get(owner));
+      const conflict = valid && contradictsState(r, annotations.get(owner));
       if (conflict) {
         report(r, 'condition.contradiction', 'Переход ' + a + ' → ' + b + ' противоречит ' + conflict.id);
         valid = false;
@@ -430,7 +521,7 @@ export function analyzeSpec(ir) {
     if (kind === 'call') {
       if (!ops.has(b)) report(r, 'call.callee', 'Отсутствует операция ' + b);
       const { after, on, count, always } = c ?? {};
-      if (c?.forEach !== undefined || c?.parameter !== undefined) checkIteration(r, ops.get(owner), ops.get(b), c);
+      if (c?.forEach !== undefined || c?.parameter !== undefined) iteration(r);
       if (count !== undefined && !isPositive(count)) report(r, 'call.count', 'count должен быть целым положительным числом');
       if (always !== undefined && typeof always !== 'boolean') report(r, 'rule.option', 'always должен быть логическим');
       if (on !== undefined && (always || !after)) report(r, 'call.on', 'on требует after и несовместим с always');
@@ -439,15 +530,30 @@ export function analyzeSpec(ir) {
         if (!before) report(r, 'call.after', 'Неизвестный предшествующий шаг ' + after);
         else {
           if (on !== undefined && !ops.get(before.args[1])?.returns.includes(on)) report(r, 'call.on', 'Нет исхода ' + on + ' у ' + after);
-          cycle(r, after, a, 'call.cycle');
+          orderEdge(r, after, a, 'call.cycle');
           connect(behavior, key(owner, after), 'precedes', key(owner, a), r, { on, always });
         }
       }
       continue;
     }
+    if (parentFlow(kind)) {
+      checkParentFlow(r, {
+        ops, lookup: name => calls.get(key(owner, name)), types, properties, accepts, report,
+        link(name, details) {
+          const site = key(owner, name), input = kind === 'inputFlow';
+          const fromSite = input ? owner : site, toSite = input ? site : owner;
+          connect(behavior, fromSite, kind, toSite, r);
+          if (input) connect(data, site, 'supplies', details.target, r);
+          else connect(data, details.origin, 'produces', site, r);
+          connect(data, input ? details.origin : site, kind, input ? site : details.target, r,
+            { ...details, fromSite, toSite });
+        },
+      });
+      continue;
+    }
     if (kind === 'flow' || kind === 'derive') continue;
-    if (flags.has(kind) || numeric.has(kind)) {
-      if (numeric.has(kind) && !isPositive(args.at(-1))) report(r, 'rule.argument', 'Число в ' + kind + ' должно быть положительным');
+    if (flags.has(kind) || kind === 'delivers') {
+      if (kind === 'delivers' && !isPositive(args.at(-1))) report(r, 'rule.argument', 'Число в ' + kind + ' должно быть положительным');
       put(behavior, r.id, 'Policy', { policy: kind, args, source: r.source });
       connect(behavior, owner, kind, r.id, r);
       continue;
@@ -460,11 +566,11 @@ export function analyzeSpec(ir) {
     }
     if (relations.has(kind)) {
       if (!ops.has(a)) report(r, 'rule.argument', 'Неизвестная операция ' + a);
-      if (kind === 'finally' && !rulesByOwner.get(owner).some(child => child.kind === 'call' && child.args[1] === a)) {
+      if (kind === 'finally' && !sitesOf(owner, a).length) {
         report(r, 'call.finally', 'Не объявлен шаг обязательного завершения ' + a);
       }
       if (kind === 'forbids' && valid) {
-        for (const call of rulesByOwner.get(owner).filter(x => x.kind === 'call' && x.args[1] === a)) {
+        for (const call of sitesOf(owner, a)) {
           const guard = predicate(call) ?? true;
           if (!analyzeCondition({ and: [expr ?? true, guard] }).length) {
             report(r, 'call.forbidden', 'Операция ' + a + ' вызывается и запрещена',
@@ -481,7 +587,7 @@ export function analyzeSpec(ir) {
     }
     if (kind === 'acquires' || kind === 'releases') {
       const match = kind === 'acquires' ? 'releases' : 'acquires';
-      if (!ir.rules.some(other => other.kind === match && other.args[0] === a)) {
+      if (!resources[match].has(a)) {
         report(r, 'resource.unpaired', 'У ресурса ' + a + ' нет @' + match, 'warning');
       }
     }
@@ -494,6 +600,7 @@ export function analyzeSpec(ir) {
     }
   }
 
+  checkOrder();
   // После регистрации всех шагов и порядка проверяем происхождение и направление данных.
   for (const r of ir.rules) {
     const { owner, kind, args } = r;
@@ -519,12 +626,12 @@ export function analyzeSpec(ir) {
     if (consumer.args[2]?.after === from && consumer.args[2]?.on !== undefined && consumer.args[2].on !== result) {
       report(r, 'flow.outcome', 'Исход потока не соответствует условию запуска ' + to);
     }
-    cycle(r, from, to, 'flow.order');
+    orderEdge(r, from, to, 'flow.order');
     let provided = result;
     if (field !== undefined) {
       if (typeof field !== 'string' || !field.length) provided = undefined;
       else for (const name of field.split('.')) {
-        provided = types.get(provided)?.properties?.find(p => p.name === name)?.type;
+        provided = properties(provided).get(name)?.type;
         if (!provided) break;
       }
       if (!provided) {
@@ -534,12 +641,11 @@ export function analyzeSpec(ir) {
     }
     if (via) {
       const mapper = ops.get(via);
-      const sites = rulesByOwner.get(owner).filter(q => q.kind === 'call' && q.args[1] === via &&
-        q.args[0] !== from && q.args[0] !== to).map(q => q.args[0]);
+      const sites = mappers(owner, via, from, to);
       if (!sites.length) report(r, 'flow.mapper', 'Нет отдельного шага для преобразования ' + via);
       if (sites.length === 1) {
-        cycle(r, from, sites[0], 'flow.order');
-        cycle(r, sites[0], to, 'flow.order');
+        orderEdge(r, from, sites[0], 'flow.order');
+        orderEdge(r, sites[0], to, 'flow.order');
       }
       const required = mapper?.parameters.filter(p => !p.optional);
       if (required?.length !== 1 || !accepts(required[0].type, provided) ||
@@ -559,26 +665,36 @@ export function analyzeSpec(ir) {
     }
   }
 
+  checkOrder();
   for (const [owner, rules] of rulesByOwner) {
     const order = precedences.get(owner);
+    const precedes = orderQueries.get(owner) ?? ((a, b) => a === b && order.hasNode(a));
     for (const r of rules) {
       if (r.kind === 'derive' && order) {
         const [from, , to, , via] = r.args;
-        const candidates = rules.filter(q => q.kind === 'call' && q.args[1] === via &&
-          q.args[0] !== from && q.args[0] !== to).map(q => q.args[0]);
+        const candidates = mappers(owner, via, from, to);
         if (candidates.length > 1 && !candidates.some(id =>
-          !reachable(order, id).has(from) && !reachable(order, to).has(id))) {
+          !precedes(id, from) && !precedes(to, id))) {
           report(r, 'flow.order', 'Ни один вызов ' + via + ' не может находиться между ' + from + ' и ' + to);
         }
       }
       if (r.kind !== 'parallel' || !order) continue;
       const [a, b] = r.args;
-      if (reachable(order, a).has(b) || reachable(order, b).has(a)) {
+      if (precedes(a, b) || precedes(b, a)) {
         report(r, 'call.parallel', 'Параллельные шаги имеют последовательную зависимость');
       }
     }
   }
-  for (const rules of transitions.values()) checkTransitionGroup(rules, report, ops, types, contextByOwner.get(rules[0].owner));
+  for (const rules of transitions.values()) {
+    const { owner, args } = rules[0];
+    const required = annotations.get(owner).filter(r => r.kind !== 'ensures').map(predicate);
+    const operation = ops.get(owner), invariants = new Map();
+    for (const p of operation?.parameters ?? []) {
+      const rows = rulesByOwner.get(owner + '::parameters.' + p.name);
+      if (rows) invariants.set(p.name, rows.filter(r => r.subject && r.kind === 'invariant').map(predicate));
+    }
+    checkTransitionGroup(rules, report, operation, types, required, snapshot(args[0]), mismatch, invariants);
+  }
   for (const [name, { rule, graph, terminal }] of protocols) {
     const visited = reachable(graph, rule.args[0]);
     const unreachable = [], deadEnds = [];

@@ -1,5 +1,6 @@
-import { simulate } from './trace.mjs';
+import { createSimulator } from './trace.mjs';
 import { mutationKinds, plans } from './mutation-operators.mjs';
+import { timingFailures } from './timing.mjs';
 
 export { mutationKinds };
 
@@ -7,6 +8,7 @@ export { mutationKinds };
 // или отсутствие наблюдения не служат свидетельством обнаружения ошибки.
 const observations = {
   transitionTarget: new Set(['STATE_MISMATCH', 'TRANSITION_FORBIDDEN', 'TRANSITION_AMBIGUOUS',
+    ...timingFailures,
     'PRECONDITION_FAILED', 'POSTCONDITION_FAILED', 'INVARIANT_FAILED', 'CALL_FORBIDDEN',
     'CALL_COUNT', 'FLOW_ORIGIN', 'RESOURCE_REUSED', 'WAIT_REQUIRED', 'FINALLY_MISSING']),
   invertCondition: new Set(['PRECONDITION_FAILED', 'POSTCONDITION_FAILED', 'INVARIANT_FAILED',
@@ -37,7 +39,7 @@ function evidence(scenarios) {
   return index;
 }
 
-function compare({ kind, rule }, original, replay) {
+export function mutationOutcome({ kind, rule }, original, replay) {
   const { status, hits } = replay.scenario;
   if (status === original.status) {
     if (kind === 'replaceSource' && !hits.flows.includes(rule.id)) return 'alternative-unobserved';
@@ -57,23 +59,38 @@ function compare({ kind, rule }, original, replay) {
   return 'inconclusive';
 }
 
-function assess(plan, ir, index, limits) {
-  const { rule, kind, before, after, skip, metric, replacement } = plan;
+// Для минимизации восстанавливаем наблюдения после первой детекции.
+// Инвертируем только покрытые пары и сохраняем порядок правил внутри сценария.
+export function individualPlans(ir, scenarios, kinds) {
+  const index = evidence(scenarios), rows = new Map();
+  for (const plan of plans(ir, [...kinds, 'transitionTarget'])) {
+    if (plan.skip) continue;
+    for (const scenario of index.get(plan.metric)?.get(plan.rule.id) ?? []) {
+      if (!rows.has(scenario)) rows.set(scenario, { mutation: [], sensitivity: [] });
+      const row = rows.get(scenario);
+      if (kinds.includes(plan.kind)) row.mutation.push(plan);
+      if (plan.kind === 'transitionTarget') row.sensitivity.push(plan);
+    }
+  }
+  return rows;
+}
+
+function assess(plan, replayScenario, index, limits) {
+  const { rule, kind, before, after, skip, metric } = plan;
   const item = { id: kind + ':' + rule.id, kind, rule: rule.id, source: rule.source, owner: rule.owner,
     before, after, scenarios: [] };
   if (skip) return { ...item, status: 'skipped', reason: skip };
   const candidates = index.get(metric)?.get(rule.id);
   if (!candidates?.length) return { ...item, status: 'untested', reason: 'uncovered' };
-  let variant, reason, survived = false;
+  let reason, survived = false;
   for (const scenario of candidates) {
     if (limits.replays >= limits.budget) {
       limits.truncated = true;
       return { ...item, status: 'untested', reason: 'budget' };
     }
     limits.replays++;
-    variant ??= { ...ir, rules: ir.rules.map(r => r === rule ? replacement : r) };
-    const replay = simulate(variant, scenario);
-    const outcome = compare(plan, scenario, replay);
+    const replay = replayScenario(scenario, plan);
+    const outcome = mutationOutcome(plan, scenario, replay);
     const { code, source } = replay.diagnostics[0] ?? {};
     item.scenarios.push({ id: scenario.id, status: replay.scenario.status, outcome,
       ...(code && { code, source }) });
@@ -106,7 +123,9 @@ export function assessMutations(ir, scenarios = [], { budget = 1000, kinds = mut
   const limits = { budget, replays: 0, truncated: false };
   const index = evidence(scenarios);
   const results = [];
-  if (ir) for (const plan of plans(ir, kinds)) results.push(assess(plan, ir, index, limits));
+  let simulator;
+  const replay = (scenario, plan) => (simulator ??= createSimulator(ir)).run(scenario, undefined, undefined, plan);
+  if (ir) for (const plan of plans(ir, kinds)) results.push(assess(plan, replay, index, limits));
   const byKind = Object.fromEntries(mutationKinds.filter(k => kinds.includes(k))
     .map(kind => [kind, summarize(results.filter(r => r.kind === kind))]));
   return { ...summarize(results), budget, truncated: limits.truncated, byKind, results };

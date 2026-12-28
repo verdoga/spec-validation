@@ -1,5 +1,8 @@
-import { isDeepStrictEqual as equal } from 'node:util';
+import { checkCall, pairedProducer } from './trace-iterations.mjs';
 import { predicate } from './coverage.mjs';
+import { checkAtomic } from './trace-snapshots.mjs';
+import { checkInput, checkReturn } from './trace-parent-flow.mjs';
+import { suppliedReference } from './trace-references.mjs';
 
 // Метка доступна только при повторе в памяти. Синтаксис @call и @flow
 // остаётся прежним, включая запрет count: 0 и контроль привязки шага.
@@ -8,9 +11,13 @@ export const replayChange = Symbol('spec-validation.mutation');
 function consume(call, rule, consumed, stop) {
   const [name] = rule.args;
   const resource = name.startsWith('"');
-  const candidates = call.op.parameters.filter(p =>
-    name === call.op.id + '::parameters.' + p.name || (!p.optional && p.type === name));
-  const field = candidates.length === 1 ? candidates[0] : null;
+  const { signature } = call;
+  if (!signature.resources) {
+    const fields = signature.resources = new Map();
+    for (const p of call.op.parameters) fields.set(call.op.id + '::parameters.' + p.name, p);
+    for (const p of signature.required) fields.set(p.type, fields.has(p.type) ? null : p);
+  }
+  const field = signature.resources.get(name);
   const record = field && call.context.metadata['arg.' + field.name];
   const value = field && call.context.arg[field.name];
   if (!resource && (!record || (value === undefined && !record.origin))) {
@@ -22,79 +29,45 @@ function consume(call, rule, consumed, stop) {
   consumed.add(key);
 }
 
-function checkCall(rule, call, enabled, hit, stop, emptyIterations) {
-  const [site, , options = {}] = rule.args;
-  const instances = call.children.filter(c => c.step.site === site);
-  const predecessor = call.children.filter(c => c.step.site === options.after);
-  if (options.after) enabled &&= predecessor.some(c => !options.on || c.type === options.on);
-  if (!enabled) {
-    if (instances.length) stop('CALL_FORBIDDEN', 'Условие вызова не выполнено ' + site, instances[0].step, rule);
-    return;
-  }
-  let items, parameter;
-  if (options.forEach !== undefined) {
-    items = options.forEach.split('.').reduce((value, field) =>
-      value && Object.hasOwn(value, field) ? value[field] : undefined, call.context);
-    if (!Array.isArray(items)) {
-      stop('CONDITION_UNKNOWN', 'Нет наблюдаемого массива ' + options.forEach, call.step, rule);
-    }
-    parameter = options.parameter.split('::parameters.').at(-1);
-  }
-  const change = rule[replayChange];
-  if (change === 'removeCall' && instances.length) {
-    stop('CALL_FORBIDDEN', 'Шаг исключён из выполнения ' + site, instances[0].step, rule);
-  }
-  const count = change === 'removeCall' ? 0
-    : (items?.length ?? options.count ?? 1) + (change === 'changeCount' ? 1 : 0);
-  if (instances.length !== count) stop('CALL_COUNT',
-    'Шаг ' + site + ' ожидался ' + count + ' раз, встретился ' + instances.length, call.step, rule);
-  if (items?.length === 0) emptyIterations.add(rule.id);
-  for (const [i, step] of instances.entries()) {
-    if (items) {
-      if (!Object.hasOwn(step.context.arg, parameter)) {
-        stop('CALL_ELEMENT', 'Не передан параметр ' + parameter, step.step, rule);
-      }
-      const value = step.context.arg[parameter];
-      if (value === undefined) stop('CONDITION_UNKNOWN', 'Нет значения ' + parameter, step.step, rule);
-      if (!equal(value, items[i])) {
-        stop('CALL_ELEMENT', 'Шаг ' + site + ' ожидает ' + options.forEach + '[' + i + ']', step.step, rule);
-      }
-    }
-    const reverse = change === 'reverseOrder';
-    if (options.after && !predecessor.some(c => (!options.on || c.type === options.on)
-        && (reverse ? c.context.index > step.context.index : c.context.index < step.context.index))) {
-      const direction = reverse ? [site, options.after] : [options.after, site];
-      stop('CALL_ORDER', 'Нарушена зависимость ' + direction.join(' → '), step.step, rule);
-    }
-    hit('calls', rule.id);
-  }
-}
-
 function checkFlow(rule, call, hit, stop, index) {
   const [source, type, target, param] = rule.args;
   const name = param.split('::parameters.').at(-1);
   const derive = rule.kind === 'derive';
   const options = rule.args[derive ? 5 : 4];
   const suffix = options?.field ? '.' + options.field : '';
-  const origins = call.children.filter(c => c.step.site === source && c.type === type);
-  for (const consumer of call.children.filter(c => c.step.site === target)) {
-    const actual = consumer.step.parameters.find(p => p.name === name)?.ref;
-    if (rule[replayChange] === 'replaceSource') {
-      // Нельзя перепутать два источника, если второй ещё не доступен в
-      // этой группе вызовов. Для @derive граница — сам преобразователь.
-      const receiver = derive ? call.children.find(c => c.step.alias === actual) : consumer;
-      if (!receiver || !origins.some(p => p.context.index < receiver.context.index &&
-          (!options?.field || !index.project({ type, value: p.result, origin: p.step.alias },
-            options.field.split('.')).error))) continue;
+  const site = call.sites.get(source);
+  const origins = site.outcomes.get(type) ?? [];
+  const replacement = rule[replayChange] === 'replaceSource';
+  const available = c => c && c.type === type && (!options?.field ||
+    !index.project({ type, value: c.result, origin: c.step.alias }, options.field.split('.')).error);
+  const earliest = replacement && origins.find(available);
+  for (const consumer of call.sites.get(target).all) {
+    const actual = suppliedReference(consumer, name);
+    const receiver = derive ? call.aliases.get(actual) : consumer;
+    const mapper = derive && receiver && call.sites.get(receiver.step.site);
+    const expectedMapper = mapper && pairedProducer(mapper, consumer, call.sites);
+    // При отборе по исходу на шаге преобразования его номер уже
+    // относится к отфильтрованной последовательности источников.
+    const direct = call.sites.get(target).rule.args[2];
+    let expected = pairedProducer(site, consumer, call.sites);
+    if (mapper && !(direct?.after === source && direct.on !== undefined)) {
+      const viaSource = pairedProducer(site, receiver, call.sites);
+      if (viaSource !== undefined) expected = viaSource;
     }
-    const matches = origins.some(producer => {
-      if (producer.context.index >= consumer.context.index) return false;
-      const ref = producer.step.alias + suffix;
-      if (!derive) return actual === ref;
-      return call.children.some(via => via.op.id === rule.args[4] && via.step.alias === actual
-        && via.context.index > producer.context.index && via.context.index < consumer.context.index
-        && via.op.parameters.some(p => !p.optional && via.step.parameters.some(a => a.name === p.name && a.ref === ref)));
-    });
+    if (replacement) {
+      // Для мутации альтернативный источник должен быть доступен
+      // к моменту передачи. В @derive это сам преобразователь.
+      const alternative = expected === undefined ? earliest : available(expected) && expected;
+      if (!alternative || !receiver || alternative.context.index >= receiver.context.index) continue;
+    }
+    const input = derive && receiver?.signature.required[0];
+    const ref = derive ? receiver && suppliedReference(receiver, input?.name) : actual;
+    const producer = ref && call.aliases.get(ref.split('.', 1)[0]);
+    const matches = producer && producer.step.site === source && producer.type === type &&
+      (expected === undefined || producer === expected) && ref === producer.step.alias + suffix &&
+      producer.context.index < receiver.context.index && (!derive ||
+        (receiver.op.id === rule.args[4] && receiver.step.site !== source && receiver.step.site !== target &&
+          receiver.context.index < consumer.context.index && (expectedMapper === undefined || receiver === expectedMapper)));
     if (!matches) stop('FLOW_ORIGIN', 'Неверный источник аргумента ' + param + ' для ' + target, consumer.step, rule);
     if (!consumer.flowRules.has(name)) consumer.flowRules.set(name, []);
     consumer.flowRules.get(name).push(rule.id);
@@ -102,31 +75,35 @@ function checkFlow(rule, call, hit, stop, index) {
   }
 }
 
-export function verifyRelations({ call, calls, consumed, test, hit, stop, index, emptyIterations }) {
+export function verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations }) {
   for (const rule of call.rules) {
     if (['requires', 'ensures', 'invariant', 'transition'].includes(rule.kind)) continue;
+    if (rule.kind === 'returnFlow' && call.type !== rule.args[2]) continue;
     const enabled = predicate(rule) === undefined || test(rule, call);
     if (rule.kind === 'call') {
-      checkCall(rule, call, enabled, hit, stop, emptyIterations);
+      checkCall(rule, call, enabled, hit, stop, emptyIterations, rule[replayChange]);
       continue;
     }
     if (!enabled) continue;
     const [target] = rule.args;
     switch (rule.kind) {
+      case 'inputFlow': checkInput(rule, call, hit, stop, index, rule[replayChange] === 'replaceSource'); break;
+      case 'returnFlow': checkReturn(rule, call, hit, stop, index, rule[replayChange] === 'replaceSource'); break;
       case 'flow': case 'derive': checkFlow(rule, call, hit, stop, index); break;
+      case 'atomic': checkAtomic(call, rule, index, stop); break;
       case 'consumes': consume(call, rule, consumed, stop); break;
       case 'forbids': {
-        const denied = call.children.find(c => c.op.id === target);
+        const denied = call.byOperation?.get(target);
         if (denied) stop('CALL_FORBIDDEN', 'Запрещён вызов ' + target, denied.step, rule);
         break;
       }
       case 'finally':
-        if (!call.children.some(c => c.op.id === target)) {
+        if (!call.byOperation?.has(target)) {
           stop('FINALLY_MISSING', 'Пропущено обязательное завершение ' + target, call.step, rule);
         }
         break;
       case 'waitsFor':
-        if (!calls.some(c => c.op.id === target && c.context.index < call.context.index)) {
+        if (!previous.has(target)) {
           stop('WAIT_REQUIRED', 'Нет предшествующего вызова ' + target, call.step, rule);
         }
         break;

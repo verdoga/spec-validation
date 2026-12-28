@@ -11,7 +11,7 @@ const listing = analysisStages.map(row => row.id.padEnd(16) + row.description +
   "\n  " + row.example).join("\n");
 
 const help = `spec-contracts --root DIR [--stage STAGE | --strong] [--entry PATTERN] [--feature PATTERN | --spec-only]
-               [--target NAME] [--depth N] [--exploration-budget N]
+               [--require-formalization] [--target NAME] [--depth N] [--exploration-budget N]
                [--mutation-kind KIND] [--mutation-budget N]
                [--threshold METRIC=PERCENT] [--graphs] [--format text|json]
 spec-contracts --vocabulary [--format text|json]  словарь шагов Gherkin
@@ -21,6 +21,7 @@ spec-contracts --list-stages [--format text|json]  список режимов �
 --target выбирает цель анализа влияния, можно повторять для разных имён.
 Большой отчёт impact содержит общий граф зависимостей. Для подробностей укажите --target.
 --spec-only отключает Gherkin на этапах с необязательными сценариями, кроме strong.
+--require-formalization требует поведенческое правило или обоснованное исключение для каждой операции.
 --depth и --exploration-budget задают глубину и число попыток поиска.
 --entry, --feature и --threshold можно повторять. Маски задаются от корня проекта.
 --mutation-kind можно повторять, по умолчанию проверяются все виды
@@ -37,7 +38,8 @@ function parse() {
   try {
     ({values} = parseArgs({options: {
       root: str, stage: str, format: str, entry: many, feature: many, threshold: many,
-      strong: {type:"boolean"}, "spec-only":{type:"boolean"}, target: many, depth: many, "exploration-budget": many,
+      strong: {type:"boolean"}, "spec-only":{type:"boolean"}, "require-formalization":{type:"boolean"},
+      target: many, depth: many, "exploration-budget": many,
       list: {type:"boolean"}, "list-stages": {type:"boolean"},
       "mutation-kind": many, "mutation-budget": many,
       graphs: {type: "boolean"}, vocabulary: {type: "boolean"}, help: {type: "boolean", short: "h"},
@@ -74,6 +76,7 @@ function parse() {
     return Number(list[0]);
   }
   return {format, options: {root, stage, entries, features, graphs, thresholds,
+    requireFormalization:values["require-formalization"],
     strong:values.strong, specOnly:values["spec-only"], targets:values.target, depth:integer("depth"),
     explorationBudget:integer("exploration-budget"),
     mutationKinds:values["mutation-kind"], mutationBudget:integer("mutation-budget")}};
@@ -97,12 +100,29 @@ function mutationReport(report, details) {
   }
 }
 
+function formalizationReport(report) {
+  if (report.status !== "evaluated") return console.log("Формализация — " + report.reason);
+  for (const [key, name] of [["operations", "операции"], ["models", "модели"], ["properties", "свойства"]]) {
+    const { covered, total, percent, missing, exempt } = report[key];
+    const rate = percent === null ? "нет требований" : percent.toFixed(2) + "%";
+    console.log("Формализация, " + name + " — " + covered + "/" + total + " (" + rate +
+      "), пропущено " + missing.length + ", исключено " + exempt.length);
+    for (const { id, reason } of exempt.slice(0, 5)) console.log("  Исключение " + id + " — " + reason);
+    for (const { id, source } of missing.slice(0, 5)) {
+      const location = source ? [source.file, source.line, source.column].join(":") : "";
+      console.log("  Нет правила " + id + " " + location);
+    }
+    if (missing.length > 5 || exempt.length > 5) console.log("  Все записи — --format json");
+  }
+}
+
 function textReport(report) {
   const {ok, diagnostics, metrics, stage, coverage, scenarios, sensitivity} = report;
   console.log((ok ? "OK " : "FAIL ") + stage);
   if (metrics.operations !== undefined) {
     console.log("Операций " + metrics.operations + ", типов " + metrics.types + ", правил " + metrics.rules);
   }
+  if (report.formalization) formalizationReport(report.formalization);
   const graphLine = (label, m) => console.log(label + " — узлов " + m.nodes + ", рёбер " + m.edges +
     ", ветвлений " + m.branches + ", циклических компонент " + m.cyclic + ", ранг " + m.rank);
   for (const kind of ["structural", "data", "behavior", "scenarios"]) {
@@ -220,8 +240,8 @@ function detailLines(report, limit) {
     if (!p.available || p.evidence.length) continue;
     const label = p.measure === "value" ? p.path : p.measure+"("+p.path+")";
     const place = [p.source?.file, p.source?.line, p.source?.column].filter(Boolean).join(":");
-    const detail = [p.position, p.operator+" "+p.threshold, place].filter(Boolean).join(", ");
-    lines.push("Без наблюдения — "+p.operation+" "+label+" = "+p.value+" ("+detail+")");
+    const detail = [p.position, p.operator+" "+(p.threshold?.$integer ?? p.threshold), place].filter(Boolean).join(", ");
+    lines.push("Без наблюдения — "+p.operation+" "+label+" = "+(p.value?.$integer ?? p.value)+" ("+detail+")");
   }
   return {lines:lines.slice(0,limit), total};
 }
@@ -236,6 +256,55 @@ const designSummary = {
   boundaries: v => "граничных точек " + v.covered + "/" + v.total,
   minimize: v => "оставить " + v.kept.length + "/" + v.total + ", проверено " + (v.verified ? "да" : "нет"),
 };
+
+// Внутренний обмен с Python CLI. Сводка содержит только данные для summary(),
+// включая все диагностики. Полный JSON при запросе идёт отдельным потоком.
+function pythonSummary(report) {
+  const {ok, stage, strong, diagnostics, metrics, coverage, mutations, formalization} = report;
+  const counts = data => Object.fromEntries(Object.entries(data)
+    .filter(([, value]) => value === null || typeof value !== "object"));
+  const brief = {ok, stage, strong, metrics: counts(metrics), coverage: counts(coverage),
+    diagnostics:diagnostics.map(({severity, code, message, source}) => ({severity, code, message, source}))};
+  for (const key of ["structural", "data", "behavior", "scenarios"]) {
+    if (metrics[key]) brief.metrics[key] = counts(metrics[key]);
+  }
+  if (coverage.status === "evaluated") {
+    for (const [key, data] of Object.entries(coverage)) {
+      if (key !== "status") brief.coverage[key] = counts(data);
+    }
+  }
+  for (const key of ["gherkin", "sensitivity", "mutations", "impact", "complexity", "termination",
+    "reachability", "counterexamples", "boundaries", "minimize", "formalization"]) {
+    if (report[key]) brief[key] = counts(report[key]);
+  }
+  if (report.minimize?.kept) brief.minimize.keptCount = report.minimize.kept.length;
+  if (mutations.results) {
+    brief.mutations.byKind = mutations.byKind;
+    brief.mutations.results = [];
+    if (stage === "mutations") for (const {status, kind, rule, reason} of mutations.results) {
+      if (status !== "detected") brief.mutations.results.push({status, kind, rule, reason});
+    }
+  }
+  if (formalization?.status === "evaluated") {
+    for (const key of ["operations", "models", "properties"]) {
+      const {missing, exempt} = formalization[key];
+      brief.formalization[key] = {...counts(formalization[key]), missing:missing.slice(0,5),
+        exempt:exempt.slice(0,5), missingCount:missing.length, exemptCount:exempt.length};
+    }
+  }
+  return brief;
+}
+
+async function writeReport(report) {
+  const bridge = process.env.SPEC_VALIDATION_PYTHON_BRIDGE;
+  if (!bridge) return writeJsonReport(report, process.stdout);
+  const {format, overrides} = JSON.parse(bridge);
+  const summary = pythonSummary(report);
+  if (format === "text") return writeJsonReport({...summary, graphs:report.graphs}, process.stdout);
+  if (overrides?.length) report.overrides = overrides;
+  console.log(JSON.stringify({summary}));
+  return writeJsonReport(report, process.stdout);
+}
 
 const args = process.argv.slice(2);
 let json = args.includes("--format=json") || args.some((a,i) => a === "--format" && args[i+1] === "json");
@@ -255,7 +324,7 @@ try {
     const report = await runValidation(options);
     if (json) {
       writing = true;
-      await writeJsonReport(report, process.stdout);
+      await writeReport(report);
     } else textReport(report);
     process.exitCode = report.ok ? 0 : 1;
   }

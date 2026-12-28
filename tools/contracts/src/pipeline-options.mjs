@@ -10,14 +10,18 @@ export const discoveryStages = ["termination", "reachability", "counterexamples"
 export const fullStages = ["all", "strong"];
 export const scoringStages = ["coverage", "mutations", "minimize", ...fullStages];
 const known = ["root", "entries", "features", "stage", "thresholds", "graphs", "mutationKinds",
-  "mutationBudget", "targets", "depth", "explorationBudget", "strong", "specOnly"];
+  "mutationBudget", "targets", "depth", "explorationBudget", "strong", "specOnly", "requireFormalization"];
 const skip = new Set([".git", ".hg", ".svn", ".venv", "__pycache__", "node_modules", ".tools"]);
-async function sources(root, relative = "", found = []) {
-  for (const entry of await readdir(join(root, relative), {withFileTypes: true})) {
-    if (skip.has(entry.name) || entry.isSymbolicLink()) continue;
-    const path = relative ? relative + "/" + entry.name : entry.name;
-    if (entry.isDirectory()) await sources(root, path, found);
-    if (entry.isFile() && /\.(tsp|feature)$/.test(path)) found.push(path);
+async function sources(root) {
+  const found = [], pending = [""];
+  while (pending.length) {
+    const relative = pending.pop();
+    for (const entry of await readdir(join(root, relative), {withFileTypes: true})) {
+      if (skip.has(entry.name) || entry.isSymbolicLink()) continue;
+      const path = relative ? relative + "/" + entry.name : entry.name;
+      if (entry.isDirectory()) pending.push(path);
+      if (entry.isFile() && /\.(tsp|feature)$/.test(path)) found.push(path);
+    }
   }
   return found;
 }
@@ -31,18 +35,41 @@ function select(files, extension, patterns) {
   if (!Array.isArray(patterns) || !patterns.length) {
     throw new InputError("Ожидается непустой список путей " + extension);
   }
-  const found = new Set();
+  const found = new Set(), paths = new Set(candidates), used = new Set();
   for (const pattern of patterns) {
     if (typeof pattern !== "string" || isAbsolute(pattern) || !pattern || pattern.includes("\\") ||
         pattern.split("/").includes("..") || pattern.startsWith("!")) {
       throw new InputError("Ожидается относительный путь внутри проекта — " + pattern);
     }
     const glob = pattern.replace(/^\.\//, "");
-    const matches = candidates.filter(path => path === glob || matchesGlob(path, glob));
-    if (!matches.length) throw new InputError("Не найден файл " + extension + " по маске " + pattern);
-    for (const match of matches) found.add(match);
+    if (used.has(glob)) continue;
+    used.add(glob);
+    // В списке явно перечисленных файлов не нужен повторный обход каталога.
+    if (paths.has(glob) && !/[*?[(+@!{]/.test(glob)) {
+      found.add(glob);
+      continue;
+    }
+    let matched = false;
+    for (const path of candidates) {
+      if (path !== glob && !matchesGlob(path, glob)) continue;
+      found.add(path);
+      matched = true;
+    }
+    if (!matched) throw new InputError("Не найден файл " + extension + " по маске " + pattern);
   }
   return [...found].sort();
+}
+
+// Итерируем до первой ошибки, включая пропуски разреженного массива JS.
+// Разворачивание через spread сначала выделило бы память на все позиции.
+function distinctList(list, valid) {
+  if (!Array.isArray(list) || !list.length) return false;
+  const seen = new Set();
+  for (const value of list) {
+    if (!valid(value) || seen.has(value)) return false;
+    seen.add(value);
+  }
+  return true;
 }
 
 function checkOptions(options, stage, thresholds) {
@@ -54,6 +81,12 @@ function checkOptions(options, stage, thresholds) {
     explorationBudget, mutationKinds: kinds, mutationBudget } = options;
   if (typeof graphs !== "boolean") throw new InputError("Параметр graphs должен быть логическим");
   if (typeof strong !== "boolean") throw new InputError("Параметр strong должен быть логическим");
+  if (options.requireFormalization !== undefined && typeof options.requireFormalization !== "boolean") {
+    throw new InputError("Параметр requireFormalization должен быть логическим");
+  }
+  if (options.requireFormalization && !analysis.typespec) {
+    throw new InputError("Для requireFormalization нужен этап с TypeSpec");
+  }
   if (options.specOnly !== undefined && (typeof options.specOnly !== "boolean" ||
       analysis.features !== "optional" || (options.specOnly && (strong || stage === "strong" || features !== undefined)))) {
     throw new InputError("specOnly допустим с необязательным Gherkin, без strong и features");
@@ -73,12 +106,11 @@ function checkOptions(options, stage, thresholds) {
       throw new InputError(name + " должен быть неотрицательным безопасным целым числом");
     }
   }
-  if (kinds !== undefined && (!Array.isArray(kinds) || !kinds.length || new Set(kinds).size !== kinds.length ||
-      [...kinds].some(kind => !mutationKinds.includes(kind)))) {
+  if (kinds !== undefined && !distinctList(kinds, kind => mutationKinds.includes(kind))) {
     throw new InputError("В mutationKinds нужны виды мутаций без повторов из списка " + mutationKinds.join(", "));
   }
-  if (targets !== undefined && (!["impact", ...fullStages].includes(stage) || !Array.isArray(targets) ||
-      !targets.length || [...targets].some(t => typeof t !== "string" || !t.trim()) || new Set(targets).size !== targets.length)) {
+  if (targets !== undefined && (!["impact", ...fullStages].includes(stage) ||
+      !distinctList(targets, t => typeof t === "string" && t.trim()))) {
     throw new InputError("Для impact или all задайте targets непустым списком разных имён");
   }
   if ((depth !== undefined || explorationBudget !== undefined) &&
@@ -123,5 +155,6 @@ export async function input(options) {
   return {root: project, stage: strong ? "strong" : stage, strong, thresholds,
     graphs: stage === "graphs" || graphStages.includes(stage) || graphs,
     entries: tsp, features: scenarios, targets, depth, explorationBudget, specOnly: options.specOnly,
+    requireFormalization: options.requireFormalization ?? false,
     mutations: strong ? {budget: Number.MAX_SAFE_INTEGER} : {kinds, budget}};
 }

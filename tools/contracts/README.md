@@ -23,6 +23,7 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage a
 
 - [Объявления TypeSpec](lib/main.tsp) и [каталог](../../docs/contracts/decorators/README.md).
 - [Модуль ESM](src/index.mjs) и [API](../../docs/contracts/cli/api.md).
-- [20 этапов](../../docs/contracts/cli/stages.md), [анализ модели](../../docs/contracts/design/README.md) и [строгая проверка](../../docs/contracts/cli/strong.md).
+- [21 этап](../../docs/contracts/cli/stages.md), [анализ модели](../../docs/contracts/design/README.md) и [строгая проверка](../../docs/contracts/cli/strong.md).
+- [Полнота формализации](../../docs/contracts/cli/formalization.md) и флаг `--require-formalization`.
 - [Пример набора](examples/dispatch/suite.json) для [общего CLI](../validators/README.md).
 - [Тесты](test/) запускаются через `npm test --workspace @spec-validation/contracts`.

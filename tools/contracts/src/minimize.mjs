@@ -1,8 +1,8 @@
 import { analyzeBoundaries } from './boundaries.mjs';
 import { metrics } from './coverage.mjs';
-import { assessMutations } from './mutations.mjs';
-import { assessSensitivity } from './sensitivity.mjs';
-import { simulate } from './trace.mjs';
+import { assessMutations, individualPlans, mutationOutcome } from './mutations.mjs';
+import { assessSensitivity, sensitivityOutcome } from './sensitivity.mjs';
+import { createSimulator } from './trace.mjs';
 
 // Строка матрицы — реально исполненный сценарий. Названия сценариев могут совпадать.
 function obligations(scenarios, boundaries) {
@@ -45,34 +45,60 @@ function matrix(rows) {
   return choices;
 }
 
+// Дерево максимумов. В листе — позиция строки в исходном порядке,
+// при равенстве оценок всегда выбираем левую. Закрытое требование меняет
+// оценки только своих свидетелей, причём за весь поиск ровно один раз.
+function greedyCover(rows, choices, forced, open) {
+  const ids = [...rows.keys()], position = new Map(ids.map((id, i) => [id, i]));
+  const size = 2 ** Math.ceil(Math.log2(ids.length));
+  const gain = new Uint32Array(size);
+  for (const key of open) for (const id of choices.get(key)) gain[position.get(id)]++;
+  const tree = new Uint32Array(size * 2);
+  // Дополнительные листья всегда имеют собственную нулевую оценку.
+  for (let i = 0; i < size; i++) tree[size + i] = i;
+  const update = i => {
+    const a = tree[2 * i], b = tree[2 * i + 1];
+    tree[i] = gain[a] >= gain[b] ? a : b;
+  };
+  for (let i = size - 1; i > 0; i--) update(i);
+  const selected = new Set(forced);
+  while (open.size) {
+    const best = ids[tree[1]];
+    selected.add(best);
+    for (const key of rows.get(best)) {
+      if (!open.delete(key)) continue;
+      for (const id of choices.get(key)) {
+        const index = position.get(id);
+        gain[index]--;
+        for (let i = Math.floor((size + index) / 2); i; i = Math.floor(i / 2)) update(i);
+      }
+    }
+  }
+  const counts = new Map();
+  for (const id of selected) for (const key of rows.get(id)) counts.set(key, (counts.get(key) ?? 0) + 1);
+  for (const id of [...selected].reverse()) {
+    if (forced.has(id)) continue;
+    const keys = rows.get(id);
+    if ([...keys].some(key => counts.get(key) === 1)) continue;
+    selected.delete(id);
+    for (const key of keys) counts.set(key, counts.get(key) - 1);
+  }
+  return selected;
+}
+
 function solve(rows, choices, strong) {
   // Все единственные свидетели необходимы, затем выбираем максимальный выигрыш.
   const forced = new Set(), initial = new Set(choices.keys());
   for (const ids of choices.values()) if (ids.length === 1) forced.add(ids[0]);
   function cover(open, id) { for (const key of rows.get(id)) open.delete(key); }
   for (const id of forced) cover(initial, id);
+  if (!initial.size) return { selected: forced, optimal: true };
+  const greedy = greedyCover(rows, choices, forced, new Set(initial));
   const gain = (id, open) => {
     let n = 0;
     for (const key of rows.get(id)) if (open.has(key)) n++;
     return n;
   };
-  const greedy = new Set(forced), todo = new Set(initial);
-  while (todo.size) {
-    let best, max = 0;
-    for (const id of rows.keys()) {
-      const score = gain(id, todo);
-      if (score > max) { best = id; max = score; }
-    }
-    greedy.add(best);
-    cover(todo, best);
-  }
-  for (const id of [...greedy].reverse()) {
-    if (forced.has(id)) continue;
-    if ([...rows.get(id)].every(k => choices.get(k).some(other => other !== id && greedy.has(other)))) {
-      greedy.delete(id);
-    }
-  }
-  if (!initial.size) return { selected: forced, optimal: true };
   if (rows.size > (strong ? 50 : 24) || choices.size > (strong ? 5000 : 1500)) {
     return { selected: greedy, optimal: false, reason: 'greedy-size' };
   }
@@ -109,7 +135,8 @@ export function minimizeScenarios(ir, scenarios = [], { boundaries, mutations, s
   if (!ids.length) return keepAll('no-scenarios');
   if (new Set(ids).size < ids.length) return keepAll('duplicate-id');
   if (scenarios.some(s => !['passed', 'negative'].includes(s.status))) return keepAll('invalid-scenarios');
-  const baseline = scenarios.map(s => simulate(ir, s).scenario);
+  const simulator = createSimulator(ir);
+  const baseline = scenarios.map(s => simulator.run(s).scenario);
   if (baseline.some((s, i) => s.status !== scenarios[i].status)) return keepAll('invalid-baseline');
   boundaries ??= analyzeBoundaries(ir, baseline, { strong });
   const limits = strong ? { budget: Number.MAX_SAFE_INTEGER } : {};
@@ -131,19 +158,25 @@ export function minimizeScenarios(ir, scenarios = [], { boundaries, mutations, s
   let budget = strong ? 50000 : 5000;
   let complete = true;
   if (baseline.length > 1 && (mutations.detected || sensitivity.detected)) {
-    for (const s of baseline) {
-      const single = assessMutations(ir, [s], { ...settings, budget });
-      observations(rows, single, 'mutation', required);
-      budget -= single.replays;
-      const state = assessSensitivity(ir, [s], { budget });
-      observations(rows, state, 'sensitivity', required);
-      budget -= state.replays;
-      if (single.truncated || state.truncated) { complete = false; break; }
+    const individual = individualPlans(ir, baseline, settings.kinds);
+    replay: for (const s of baseline) {
+      const plans = individual.get(s);
+      if (!plans) continue;
+      for (const metric of ['mutation', 'sensitivity']) for (const plan of plans[metric]) {
+        if (!budget) { complete = false; break replay; }
+        budget--;
+        const result = simulator.run(s, undefined, undefined, plan);
+        const state = metric === 'sensitivity';
+        const status = state ? sensitivityOutcome(result) : mutationOutcome(plan, s, result);
+        const id = state ? plan.rule.id : plan.kind + ':' + plan.rule.id;
+        const key = metric + ':' + status + ':' + id;
+        if (required.has(key)) rows.get(s.id).add(key);
+      }
     }
   }
   const solution = solve(rows, matrix(rows), strong);
   const chosen = baseline.filter(s => solution.selected.has(s.id));
-  const replay = chosen.map(s => simulate(ir, s).scenario);
+  const replay = chosen.map(s => simulator.run(s).scenario);
   if (replay.some((s, i) => s.status !== chosen[i].status)) return keepAll('replay-failed', required.size);
   const reduced = obligations(replay, analyzeBoundaries(ir, replay, { strong }));
   const checked = assessMutations(ir, replay, settings), states = assessSensitivity(ir, replay, options);

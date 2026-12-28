@@ -6,6 +6,7 @@ import * as tsp from "@typespec/compiler";
 import { SyntaxKind, visitChildren } from "@typespec/compiler/ast";
 import { MultiDirectedGraph } from "graphology";
 import { ruleKey } from "./decorators.mjs";
+import { parseInteger } from "./exact.mjs";
 
 const unix = path => path.split(sep).join("/");
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -42,19 +43,56 @@ function typeName(type) {
 }
 
 const standard = {
-  minValue: tsp.getMinValue, maxValue: tsp.getMaxValue,
-  minValueExclusive: tsp.getMinValueExclusive, maxValueExclusive: tsp.getMaxValueExclusive,
-  minItems: tsp.getMinItems, maxItems: tsp.getMaxItems,
-  minLength: tsp.getMinLength, maxLength: tsp.getMaxLength, pattern: tsp.getPattern,
+  minValue: tsp.getMinValueAsNumeric, maxValue: tsp.getMaxValueAsNumeric,
+  minValueExclusive: tsp.getMinValueExclusiveAsNumeric, maxValueExclusive: tsp.getMaxValueExclusiveAsNumeric,
+  minItems: tsp.getMinItemsAsNumeric, maxItems: tsp.getMaxItemsAsNumeric,
+  minLength: tsp.getMinLengthAsNumeric, maxLength: tsp.getMaxLengthAsNumeric, pattern: tsp.getPattern,
 };
 
-function constraints(program, type) {
-  const entries = [];
-  for (const [name, get] of Object.entries(standard)) {
-    const value = get(program, type);
-    if (value !== undefined) entries.push([name, value]);
+// В TypeSpec 1.19 смежные int64 и uint64 иногда делят тип литерала
+// из-за ключа кэша JS number. Идём по связанным символам, включая using,
+// до исходного литерала и запоминаем результат для всей цепочки const.
+function boundLiteral(program, node, cache) {
+  const path = new Set();
+  while (node?.kind === SyntaxKind.TypeReference && !cache.has(node) && !path.has(node)) {
+    path.add(node);
+    const id = node.target.kind === SyntaxKind.MemberExpression ? node.target.id : node.target;
+    const symbols = program.checker.resolveRelatedSymbols(id);
+    const decl = symbols?.length === 1 ? symbols[0].declarations[0] : undefined;
+    node = decl?.kind === SyntaxKind.ConstStatement ? decl.value : undefined;
   }
-  return Object.fromEntries(entries);
+  const literal = node?.kind === SyntaxKind.NumericLiteral ? tsp.Numeric(node.valueAsString) : cache.get(node);
+  for (const ref of path) cache.set(ref, literal);
+  return literal;
+}
+
+function constraints(program, type, invalid, literals) {
+  const entries = {};
+  for (const [name, get] of Object.entries(standard)) {
+    let value = get(program, type);
+    if (value === undefined) continue;
+    if (tsp.isNumeric(value)) {
+      const arg = type.decorators?.find(d => d.definition?.name === "@" + name &&
+        d.definition.namespace?.name === "TypeSpec")?.args[0]?.node;
+      const original = boundLiteral(program, arg, literals);
+      if (original) value = original;
+      if (value.isInteger) {
+        const text = value.toString();
+        value = parseInteger(text);
+        if (value === undefined) { invalid(name); continue; }
+        if (!Number.isSafeInteger(value)) {
+          if (!original || !name.includes("Value")) { invalid(name); continue; }
+          (entries.exactBounds ??= {})[name] = text;
+          continue;
+        }
+      } else {
+        value = value.asNumber();
+        if (value === null) { invalid(name); continue; }
+      }
+    }
+    entries[name] = value;
+  }
+  return entries;
 }
 
 function literal(value) {
@@ -66,49 +104,67 @@ function literal(value) {
   return value;
 }
 
-function condition(value) {
-  if (value?.valueKind === "EnumValue" && value.value?.kind === "EnumMember") return typeName(value.value);
-  if (tsp.isNumeric(value) || typeof value === "number") return literal(value);
-  if (Array.isArray(value)) return value.map(condition);
-  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
-  if (value?.entityKind === "Value" || !value || typeof value !== "object") {
-    throw new Error("В условии допустимы только JSON-значения");
-  }
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, condition(v)]));
-}
-
-function options(model, path = new Set(), reference = typeName) {
-  if (path.has(model)) throw new Error("Циклический объект в параметрах правила");
-  const visited = new Set(path).add(model);
-  const fields = [];
-  for (const p of tsp.walkPropertiesInherited(model)) {
-    if (p.optional) throw new Error("Параметр правила должен быть задан явно — " + p.name);
-    const t = p.type;
-    const value = p.name === "on" ? reference(t) : optionValue(t, visited);
-    fields.push([p.name, value]);
-  }
-  return Object.fromEntries(fields);
-}
-
-function optionValue(type, path) {
-  switch (type.kind) {
-    case "String": case "Boolean": return type.value;
-    case "Number": return literal(type.numericValue ?? type.value);
-    case "Tuple": return type.values.map(x => optionValue(x, path));
-    case "Model": return options(type, path);
-    case "Intrinsic": if (type.name === "null") return null;
-  }
-  return typeName(type);
-}
-
-const optionIndex = { protocol: 2, call: 2, transition: 3, flow: 4, derive: 5 };
+const optionIndex = { protocol: 2, call: 2, transition: 3, flow: 4, derive: 5, inputFlow: 3, returnFlow: 3 };
 function normalize({kind, args}, reference) {
+  // Число узлов считаем с повторами. Модель, вложенная в два поля на
+  // каждом уровне, даёт экспоненциальный JSON даже при малой глубине.
+  const path = new Set();
+  let remaining = 100_000, textLeft = 16_777_216;
+  function text(value) {
+    if ((textLeft -= value.length) < 0) throw new Error("Превышен размер текста аргумента правила");
+    return value;
+  }
+  function convert(value, option = false, depth = 0) {
+    if (--remaining < 0 || depth > 256) throw new Error("Превышен размер или глубина аргумента правила");
+    if (typeof value === "string") return text(value);
+    if (value === null || typeof value === "boolean") return value;
+    if (value?.valueKind === "EnumValue" && value.value?.kind === "EnumMember") return text(typeName(value.value));
+    if (tsp.isNumeric(value) || typeof value === "number") return literal(value);
+    if (option) {
+      switch (value.kind) {
+        case "String": return text(value.value);
+        case "Boolean": return value.value;
+        case "Number": return literal(value.numericValue ?? value.value);
+        case "Intrinsic": if (value.name === "null") return null;
+          return typeName(value);
+        case "Model": case "Tuple": break;
+        default: return text(typeName(value));
+      }
+    } else if (value?.entityKind === "Value" || !value || typeof value !== "object") {
+      throw new Error("В условии допустимы только JSON-значения");
+    }
+    if (path.has(value)) throw new Error("Циклический объект в параметрах правила");
+    path.add(value);
+    const child = v => convert(v, option, depth + 1);
+    const items = option ? value.kind === "Tuple" && value.values : Array.isArray(value) && value;
+    let result;
+    if (items) {
+      if (items.length > remaining) throw new Error("Превышен размер аргумента правила");
+      result = items.map(child);
+    } else if (option) {
+      const fields = [];
+      for (const p of tsp.walkPropertiesInherited(value)) {
+        if (p.optional) throw new Error("Параметр правила должен быть задан явно — " + p.name);
+        fields.push([text(p.name), p.name === "on" ? text(reference(p.type)) : child(p.type)]);
+      }
+      result = Object.fromEntries(fields);
+    } else {
+      const keys = Object.keys(value);
+      if (keys.length > remaining) throw new Error("Превышен размер аргумента правила");
+      result = Object.fromEntries(keys.map(k => [text(k), child(value[k])]));
+    }
+    path.delete(value);
+    return result;
+  }
+
   return args.map((arg, i) => {
-    if (i === optionIndex[kind]) return options(arg, new Set(), reference);
+    if (i === optionIndex[kind]) return convert(arg, true);
     if (arg?.entityKind === "Type") return reference(arg);
-    return condition(arg);
+    return convert(arg);
   });
 }
+
+class TypeLimit extends Error {}
 
 function extract(program, root, ir) {
   const graph = ir.structural;
@@ -122,9 +178,12 @@ function extract(program, root, ir) {
   const declarations = [];
   const source = type => location(root, type);
   const local = type => type?.node && tsp.getLocationContext(program, type).type === "project";
-  const invalidPatterns = new Set();
+  const invalidPatterns = new Set(), literals = new Map();
   function checked(type, id) {
-    const schema = constraints(program, type);
+    const schema = constraints(program, type, name => ir.diagnostics.push({
+      code: "numeric-bound-limit", severity: "error", source: source(type),
+      message: id + " — значение @" + name + " вне поддерживаемой точности",
+    }), literals);
     if (schema.pattern !== undefined) {
       try {
         new RegExp(schema.pattern, "u");
@@ -143,17 +202,43 @@ function extract(program, root, ir) {
 
   // getTypeName не показывает необязательность и ограничения полей
   // анонимной модели. У двух разных форм не должно быть общего узла.
+  const names = new Map(), pendingNames = new Set();
   function reference(type) {
     if (parameterTypes.has(type)) return parameterTypes.get(type);
+    if (names.has(type)) return names.get(type);
+    if (pendingNames.has(type) || pendingNames.size >= 256) {
+      throw new TypeLimit("Слишком глубокий или циклический идентификатор типа");
+    }
+    pendingNames.add(type);
+    try {
+      const name = buildName(type);
+      if (name.length > 65_536) throw new TypeLimit("Слишком длинный идентификатор типа");
+      names.set(type, name);
+      return name;
+    } finally {
+      pendingNames.delete(type);
+    }
+  }
+
+  function joined(parts, sep) {
+    let size = 0;
+    for (const part of parts) {
+      size += part.length + sep.length;
+      if (size - sep.length > 65_536) throw new TypeLimit("Слишком длинный идентификатор типа");
+    }
+    return parts.join(sep);
+  }
+
+  function buildName(type) {
     if (type.kind === "UnionVariant") return reference(type.type);
     if (type.kind === "Union" && !type.name) {
-      return [...type.variants.values()].map(v => reference(v.type)).join(" | ");
+      return joined([...type.variants.values()].map(v => reference(v.type)), " | ");
     }
-    if (type.kind === "Tuple") return "[" + type.values.map(reference).join(", ") + "]";
+    if (type.kind === "Tuple") return "[" + joined(type.values.map(reference), ", ") + "]";
     if (type.kind !== "Model" && type.kind !== "Union") return typeName(type);
     const args = type.templateMapper?.args.map(arg =>
       arg.entityKind === "Type" ? reference(arg) : tsp.getEntityName(arg)) ?? [];
-    const suffix = args.length ? "<" + args.join(", ") + ">" : "";
+    const suffix = args.length ? "<" + joined(args, ", ") + ">" : "";
     if (type.kind === "Union") {
       const params = type.node?.templateParameters?.map(p => p.id.sv) ?? [];
       return typeName(type) + (suffix || (params.length ? "<" + params.join(", ") + ">" : ""));
@@ -171,7 +256,10 @@ function extract(program, root, ir) {
       const name = args[0] ?? reference(element);
       return (element.kind === "Union" && !element.name ? "(" + name + ")" : name) + "[]";
     }
-    if (args.length && type.name) return typeName(type).split("<",1)[0] + suffix;
+    if (args.length && type.name) {
+      // Не раскрываем аргументы ещё раз внутри getTypeName.
+      return typeName({ ...type, templateMapper: undefined }).split("<", 1)[0] + suffix;
+    }
     return typeName(type);
   }
 
@@ -207,26 +295,55 @@ function extract(program, root, ir) {
         }
       }
     }
-    for (const child of ns.namespaces.values()) collect(child);
   }
-  collect(program.getGlobalNamespaceType());
+  const namespaces = [program.getGlobalNamespaceType()];
+  while (namespaces.length) {
+    const ns = namespaces.pop();
+    collect(ns);
+    for (const child of [...ns.namespaces.values()].reverse()) namespaces.push(child);
+  }
 
+  // Метод может быть унаследован через несколько поверхностей. Каждую
+  // ступень рассматриваем один раз, независимо от порядка объявлений.
+  const depths = new Map();
   function depth(op) {
-    if (!op.interface || op.node.parent === op.interface.node) return 0;
-    const parents = op.interface.sourceInterfaces
-      .map(i => i.operations.get(op.name)).filter(parent => parent?.node === op.node);
-    return 1 + Math.min(...parents.map(depth));
+    const stack = [op];
+    while (stack.length) {
+      const current = stack.at(-1);
+      if (!depths.has(current)) {
+        if (!current.interface || current.node.parent === current.interface.node) {
+          depths.set(current, 0);
+        } else {
+          let closest = Infinity, added = false;
+          for (const base of current.interface.sourceInterfaces) {
+            const parent = base.operations.get(current.name);
+            if (parent?.node !== current.node) continue;
+            if (depths.has(parent)) closest = Math.min(closest, depths.get(parent));
+            else { stack.push(parent); added = true; }
+          }
+          if (added) continue;
+          depths.set(current, closest + 1);
+        }
+      }
+      stack.pop();
+    }
+    return depths.get(op);
   }
   const concrete = [];
   for (const group of groups.values()) {
-    const [original] = group.sort((a,b) => depth(a) - depth(b) || typeName(a).localeCompare(typeName(b)));
+    let original = group[0];
+    for (let i = 1; i < group.length; i++) {
+      const op = group[i], distance = depth(op), best = depth(original);
+      if (distance < best || distance === best && typeName(op).localeCompare(typeName(original)) < 0) original = op;
+    }
     concrete.push(original);
+    const canonical = typeName(original);
     for (const op of group) {
-      opNames.set(typeName(op), typeName(original));
-      parameterTypes.set(op.parameters, typeName(original) + "::parameters");
+      opNames.set(typeName(op), canonical);
+      parameterTypes.set(op.parameters, canonical + "::parameters");
       for (const iface of op.interface?.sourceInterfaces ?? []) {
         const baseOp = iface.operations.get(op.name);
-        if (baseOp?.node === op.node) opNames.set(typeName(baseOp), typeName(original));
+        if (baseOp?.node === op.node) opNames.set(typeName(baseOp), canonical);
       }
     }
   }
@@ -236,43 +353,71 @@ function extract(program, root, ir) {
     if (!ns?.name) return "";
     const id = typeName(ns);
     if (!graph.hasNode(id) || !graph.getNodeAttribute(id, "kind")) {
-      node(id, "Namespace");
-      edge(namespace(ns.namespace), "contains", id);
+      let child = id;
+      while (true) {
+        node(child, "Namespace");
+        ns = ns.namespace;
+        if (!ns?.name) break;
+        const parent = typeName(ns);
+        const done = graph.hasNode(parent) && graph.getNodeAttribute(parent, "kind");
+        edge(parent, "contains", child);
+        if (done) break;
+        child = parent;
+      }
     }
     return id;
   }
 
-  function parameter(p, owner, isArg) {
+  function parameter(p, owner, isArg, type, inherited = false) {
     const key = owner + (isArg ? "::parameters." : ".") + p.name;
-    const details = { name: p.name, optional: p.optional, type: visit(p.type), ...checked(p, key) };
+    const details = { name: p.name, optional: p.optional, type, ...checked(p, key) };
+    if (inherited) details.inherited = true;
     node(key, isArg ? "Parameter" : "Property", {...details, source: source(p)});
     edge(owner, isArg ? "hasParameter" : "hasProperty", key);
     edge(key, "hasType", details.type);
     return details;
   }
 
+  // Явный стек сохраняет порядок обхода и регистрацию до спуска в
+  // циклическую ссылку. Родитель получает id уже обработанного потомка.
   function visit(type) {
-    if (type.kind === "Operation") return opNames.get(typeName(type)) ?? typeName(type);
-    const id = reference(type);
-    if (seen.has(id)) return id;
-    seen.add(id);
+    const stack = [];
+    while (true) {
+      let id = reference(type);
+      if (type.kind === "Operation") id = opNames.get(id) ?? id;
+      else if (!seen.has(id)) {
+        seen.add(id);
+        stack.push(describe(type, id));
+      }
+      while (stack.length) {
+        const step = stack.at(-1).next(id);
+        if (!step.done) { type = step.value; break; }
+        stack.pop();
+        id = step.value;
+      }
+      if (!stack.length) return id;
+    }
+  }
+
+  function* describe(type, id) {
     const item = {id, kind: type.kind};
     if (local(type)) item.source = source(type);
     node(id, type.kind);
-    // Учитываем ссылочные циклы до спуска к полям.
     switch (type.kind) {
       case "Scalar": {
         if (type.baseScalar) {
-          item.base = visit(type.baseScalar);
+          item.base = yield type.baseScalar;
           edge(id, "extends", item.base);
         }
         Object.assign(item, checked(type, id));
         break;
       }
       case "Model": {
+        if (!type.name) item.anonymous = true;
+        if (tsp.isTemplateDeclaration(type)) item.template = true;
         Object.assign(item, checked(type, id));
         if (type.baseModel) {
-          item.base = visit(type.baseModel);
+          item.base = yield type.baseModel;
           edge(id, "extends", item.base);
           // У наследника массива TypeSpec оставляет индексатор на предке.
           const base = descriptions.get(item.base);
@@ -282,36 +427,41 @@ function extract(program, root, ir) {
             edge(id, "element", item.element);
           }
         }
-        if (type.sourceModel) edge(id, "is", visit(type.sourceModel));
+        if (type.sourceModel) edge(id, "is", yield type.sourceModel);
         if (type.indexer?.value) {
           item.kind = tsp.isArrayModelType(type) ? "Array" : "Record";
-          item.element = visit(type.indexer.value);
+          item.element = yield type.indexer.value;
           edge(id, "element", item.element);
         }
         if (item.kind !== "Array") {
-          item.properties = [...tsp.walkPropertiesInherited(type)].map(p => parameter(p, id, false));
+          item.properties = [];
+          for (const p of tsp.walkPropertiesInherited(type)) {
+            item.properties.push(parameter(p, id, false, yield p.type, !type.properties.has(p.name)));
+          }
           if (tsp.isErrorModel(program, type)) item.error = true;
         }
         if (type.templateMapper) {
           const declaration = type.namespace?.models.get(type.name);
-          if (declaration && local(declaration)) edge(id, "specializes", visit(declaration));
+          if (declaration && local(declaration)) edge(id, "specializes", yield declaration);
           for (const arg of type.templateMapper.args) {
-            if (arg.entityKind === "Type") edge(id, "references", visit(arg));
+            if (arg.entityKind === "Type") edge(id, "references", yield arg);
           }
         }
         break;
       }
       case "Union": {
-        item.variants = [...type.variants.values()].map(v => visit(v.type));
+        item.variants = [];
+        for (const v of type.variants.values()) item.variants.push(yield v.type);
         for (const variant of item.variants) edge(id, "hasVariant", variant);
         if (type.templateMapper) {
           const declaration = type.namespace?.unions.get(type.name);
-          if (declaration && local(declaration)) edge(id, "specializes", visit(declaration));
+          if (declaration && local(declaration)) edge(id, "specializes", yield declaration);
         }
         break;
       }
       case "Tuple": {
-        item.elements = type.values.map(visit);
+        item.elements = [];
+        for (const value of type.values) item.elements.push(yield value);
         for (const value of item.elements) edge(id, "element", value);
         break;
       }
@@ -326,9 +476,9 @@ function extract(program, root, ir) {
         break;
       }
       case "Interface": {
-        for (const base of type.sourceInterfaces) edge(id, "extends", visit(base));
+        for (const base of type.sourceInterfaces) edge(id, "extends", yield base);
         for (const op of type.operations.values()) {
-          const canonical = visit(op);
+          const canonical = yield op;
           edge(id, typeName(op) === canonical ? "declares" : "inherits", canonical);
         }
         break;
@@ -345,15 +495,24 @@ function extract(program, root, ir) {
     edge(namespace(decl.namespace), decl.kind === "Operation" ? "declares" : "contains", id);
   }
 
-  function outcomes(type, visited = new Set()) {
+  const outcomesByType = new Map();
+  function outcomes(type) {
     if (type.kind !== "Union") return [type];
-    if (visited.has(type)) return [];
-    visited.add(type);
-    return [...type.variants.values()].flatMap(v => outcomes(v.type, visited));
+    if (outcomesByType.has(type)) return outcomesByType.get(type);
+    const visited = new Set(), leaves = [], pending = [type];
+    while (pending.length) {
+      const current = pending.pop();
+      if (visited.has(current)) continue;
+      visited.add(current);
+      if (current.kind !== "Union") leaves.push(current);
+      else for (const v of [...current.variants.values()].reverse()) pending.push(v.type);
+    }
+    outcomesByType.set(type, leaves);
+    return leaves;
   }
   for (const op of [...templates.values(), ...concrete]) {
     const id = typeName(op);
-    const parameters = [...op.parameters.properties.values()].map(p => parameter(p, id, true));
+    const parameters = [...op.parameters.properties.values()].map(p => parameter(p, id, true, visit(p.type)));
     const returns = [...new Set(outcomes(op.returnType).map(visit))];
     const record = {id, parameters, returns, source: source(op)};
     if (templates.get(op.node) !== op) {
@@ -370,20 +529,25 @@ function extract(program, root, ir) {
   }
   for (const script of program.sourceFiles.values()) {
     if (program.getSourceFileLocationContext(script.file).type !== "project") continue;
-    function alias(n) {
+    const pending = [script];
+    while (pending.length) {
+      const n = pending.pop();
       if (n.kind === SyntaxKind.AliasStatement && !n.templateParameters.length) {
         const symbol = program.checker.getTypeForNode(n);
-        if (!symbol || !symbol.kind) return;
+        if (!symbol?.kind) continue;
         const id = "alias:" + n.id.sv + "@" + unix(relative(root, script.file.path)) + "#" + n.pos;
         node(id, "Alias", {name: n.id.sv, source: source(n)});
         edge(id, "references", visit(symbol));
       }
-      visitChildren(n, alias);
+      if (n === script || n.kind === SyntaxKind.NamespaceStatement) {
+        const children = [];
+        visitChildren(n, child => {
+          if (child.kind === SyntaxKind.NamespaceStatement || child.kind === SyntaxKind.AliasStatement) children.push(child);
+        });
+        for (const child of children.reverse()) pending.push(child);
+      }
     }
-    alias(script);
   }
-  ir.types = [...descriptions.values()];
-
   // TypeSpec выдаёт свойство исходного шаблона даже для
   // Specialization.op::parameters.x. Восстанавливаем конкретную
   // операцию из узла ссылки, сохранив область видимости импорта.
@@ -397,13 +561,38 @@ function extract(program, root, ir) {
     return op.kind === "Operation" ? visit(op) + "::parameters." + arg.name : typeName(arg);
   }
 
-  const rules = new Map();
+  const rules = new Map(), exceptions = new Map();
   for (const [target, records] of program.stateMap(ruleKey)) {
-    const owner = opNames.get(typeName(target)) ?? typeName(target);
+    // У анонимной модели и конкретной специализации владелец совпадает
+    // с узлом структурного графа. Сведения о self не меняют args операции.
+    let subject;
+    if (target.kind === "Model") subject = { kind: target.kind, type: reference(target) };
+    if (target.kind === "ModelProperty") subject = { kind: target.kind, name: target.name,
+      model: reference(target.model), type: reference(target.type) };
+    const owner = subject?.model ? subject.model + "." + subject.name :
+      subject?.type ?? opNames.get(typeName(target)) ?? typeName(target);
     for (const record of records) {
       const loc = source(record.node) ?? source(target);
+      if (record.kind === "formalizationException") {
+        const reason = record.args[0].trim();
+        const previous = exceptions.get(owner);
+        if (!reason) ir.diagnostics.push({code: "formalization.reason", severity: "error", source: loc,
+          message: owner + " — укажите причину исключения из проверки полноты"});
+        else if (!previous) exceptions.set(owner, {owner, reason, source: loc});
+        else if (previous.source.file !== loc.file || previous.source.line !== loc.line ||
+                 previous.source.column !== loc.column) {
+          ir.diagnostics.push({code: "formalization.duplicate", severity: "error", source: loc,
+            message: owner + " — повторное исключение из проверки полноты"});
+        }
+        continue;
+      }
       try {
         const args = normalize(record, reference);
+        // Модель снимка (например, специализация) может не встречаться в сигнатуре.
+        if (record.kind === "snapshot") {
+          edge(owner, "snapshot", visit(record.args[0]));
+          if (record.args[1]) edge(owner, "snapshotScope", visit(record.args[1]));
+        }
         for (const [i, arg] of record.args.entries()) {
           if (arg?.kind === "Operation") args[i] = visit(arg);
           if (arg?.kind === "ModelProperty") args[i] = resolveParameter(arg, record.node.arguments[i]);
@@ -414,12 +603,15 @@ function extract(program, root, ir) {
           }
         }
         const id = owner + "@" + record.kind + ":" + loc.file + ":" + loc.line + ":" + loc.column;
-        if (!rules.has(id)) rules.set(id, {id, owner, kind: record.kind, args, source: loc});
+        if (!rules.has(id)) rules.set(id, {id, owner, kind: record.kind, args, source: loc,
+          ...(subject && record.kind === "invariant" && {subject})});
       } catch (error) {
         ir.diagnostics.push({code: "contract-argument", severity: "error", message: error.message, source: loc});
       }
     }
   }
+  ir.types = [...descriptions.values()];
+  ir.formalizationExceptions = [...exceptions.values()];
   ir.rules = [...rules.values()].sort((a,b) => a.source.file.localeCompare(b.source.file) ||
     a.source.line - b.source.line || a.source.column - b.source.column);
 }
@@ -428,8 +620,12 @@ function extract(program, root, ir) {
 export async function compileSpec({root, entries}) {
   root = await realpath(root);
   if (!Array.isArray(entries) || !entries.length) throw new TypeError("Не заданы точки входа TypeSpec");
-  const lines = [];
-  for (const entry of [...new Set(entries)].sort()) {
+  const lines = [], unique = new Set();
+  for (const entry of entries) {
+    if (typeof entry !== "string") throw new TypeError("Ожидается путь к файлу TypeSpec");
+    unique.add(entry);
+  }
+  for (const entry of [...unique].sort()) {
     const path = await realpath(resolve(root, entry));
     const rel = relative(root, path);
     if (rel.split(sep)[0] === ".." || isAbsolute(rel) || !path.endsWith(".tsp") || !(await stat(path)).isFile()) {
@@ -447,7 +643,7 @@ export async function compileSpec({root, entries}) {
     realpath: p => p === virtual ? virtual : base.realpath(p),
     stat: p => p === virtual ? {isFile: () => true, isDirectory: () => false} : base.stat(p),
   };
-  const empty = diagnostics => ({operations: [], operationAliases: {}, types: [], rules: [],
+  const empty = diagnostics => ({operations: [], operationAliases: {}, types: [], rules: [], formalizationExceptions: [],
     diagnostics, structural: new MultiDirectedGraph()});
   try {
     const program = await tsp.compile(host, virtual, {noEmit: true});
@@ -457,6 +653,13 @@ export async function compileSpec({root, entries}) {
     if (!program.hasError()) extract(program, root, ir);
     return ir;
   } catch (error) {
+    if (error instanceof TypeLimit) return empty([{severity:"error", code:"TYPESPEC_LIMIT", message:error.message}]);
+    // При преобразовании valueof в аргумент JS TypeSpec 1.19 сам
+    // прерывает компиляцию ещё до вызова нашего декоратора.
+    if (/^Numeric value '.*' is not able to convert to a number without losing precision\.$/.test(error.message)) {
+      return empty([{severity:"error", code:"contract-argument",
+        message:"Число нельзя точно представить в JSON. В условии укажите большое целое строкой в integer."}]);
+    }
     if (!(error instanceof RangeError && /call stack/i.test(error.message))) throw error;
     return empty([{severity:"error", code:"TYPESPEC_DEPTH",
       message:"Глубина вложенных ссылок при компиляции или извлечении модели превысила стек Node.js. Проверьте цепочки типов и циклические зависимости."}]);

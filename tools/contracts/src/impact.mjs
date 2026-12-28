@@ -1,8 +1,11 @@
 import { analyzeSpec } from "./analysis.mjs";
 import { predicate } from "./coverage.mjs";
 import { MultiDirectedGraph } from "graphology";
-import { simulate } from "./trace.mjs";
+import { createSimulator } from "./trace.mjs";
 import { impactWalker } from "./impact-walk.mjs";
+import { sitePath } from "./iterations.mjs";
+import { parentFlow } from "./parent-flow.mjs";
+import { timingPolicy } from "./timing.mjs";
 
 function append(map, key, item) {
   if (!map.has(key)) map.set(key, []);
@@ -69,9 +72,9 @@ function dependencies(ir, graphs) {
   graphs.data.forEachEdge((_, attr, from, to) => {
     const {kind, rule, owner} = attr;
     link(from, to, "data", kind, rule);
-    if (kind === "flow" || kind === "derive") {
-      flows.set(rule, {fromSite:from, toSite:to, ...attr, producer:graphs.data.getNodeAttribute(from, "operation"),
-        consumer:graphs.data.getNodeAttribute(to, "operation")});
+    if (kind === "flow" || kind === "derive" || parentFlow(kind)) {
+      flows.set(rule, {fromSite:from, toSite:to, producer:graphs.data.getNodeAttribute(from, "operation"),
+        consumer:graphs.data.getNodeAttribute(to, "operation"), ...attr});
       link(from, rule, "data", kind, rule);
       link(rule, attr.target, "data", "supplies", rule);
     }
@@ -80,9 +83,9 @@ function dependencies(ir, graphs) {
       if (base.startsWith("parameters.")) {
         const param = owner+"::"+base.split(".").slice(0,2).join(".");
         link(param, from, "data", "field", rule);
-      } else if (base.startsWith("steps.")) {
-        const site = base.slice(6).split(/\.(?:arg|result|type)(?:\.|$)/)[0];
-        link(owner+"#"+site, from, "data", "stepValue", rule);
+      } else if (base.startsWith("steps.") || base.startsWith("history.")) {
+        const match = sitePath(base, name => graphs.data.hasNode(owner+"#"+name));
+        if (match) link(owner+"#"+match.site, from, "data", "stepValue", rule);
       } else link(owner, from, "data", "value", rule);
     }
   });
@@ -99,7 +102,7 @@ function observations(scenarios, trace) {
       const key = s.id+"/"+step.alias;
       const node = trace?.hasNode(key) && trace.getNodeAttributes(key);
       const operation = node?.operation ?? step.op;
-      const rejected = s.status === "negative" && step === s.steps.at(-2);
+      const rejected = s.status === "negative" && step.alias === s.rejection?.alias;
       append(invocations, operation, {scenario:s.id, alias:step.alias, source:step.source,
         status:s.status, ...(rejected ? { rejected:true } : {outcome:node?.outcome ?? step.expected?.type})});
     }
@@ -108,7 +111,8 @@ function observations(scenarios, trace) {
     if (attr.kind !== "dataFlow") return;
     for (const id of attr.rules ?? []) append(transfers, id, {
       scenario:from.slice(0,from.lastIndexOf("/")), from, to, parameter:attr.parameter, field:attr.field,
-      source:trace.getNodeAttribute(to, "source")});
+      ...(attr.argument && {argument:attr.argument}), ...(attr.result && {result:attr.result}),
+      source:attr.source ?? trace.getNodeAttribute(to, "source")});
   });
   return {invocations, evidence, transfers};
 }
@@ -119,7 +123,8 @@ export function analyzeImpact(ir, {graphs, targets, scenarios = []} = {}) {
   let trace = graphs.scenarios;
   if (!trace && scenarios.length) {
     trace = new MultiDirectedGraph();
-    for (const scenario of scenarios) simulate(ir, scenario, trace);
+    const simulator = createSimulator(ir);
+    for (const scenario of scenarios) simulator.run(scenario, trace);
   }
   const {edges, names, defaults, flows} = dependencies(ir, graphs);
   const {invocations, evidence, transfers} = observations(scenarios, trace);
@@ -131,7 +136,8 @@ export function analyzeImpact(ir, {graphs, targets, scenarios = []} = {}) {
     } else rows.push({target, ...(key !== target && {key})});
   }
   const rules = ir.rules.map(rule => ({
-    id:rule.id, owner:rule.owner, kind:rule.kind, source:rule.source, condition:predicate(rule),
+    id:rule.id, owner:rule.owner, kind:rule.kind, source:rule.source,
+    condition:timingPolicy(rule.kind) ? rule.args[0] : predicate(rule),
     ...(rule.kind === "transition" && {from:rule.args[0], to:rule.args[1], outcome:rule.args[2]}),
     evidence:evidence.get(rule.id) ?? [],
   }));
@@ -143,7 +149,7 @@ export function analyzeImpact(ir, {graphs, targets, scenarios = []} = {}) {
   let size = 0;
   for (const row of rows) {
     const summary = index.walk(row.key ?? row.target);
-    row.counts = summary.counts;
+    row.counts = {...summary.counts};
     size += summary.size;
   }
   // Меняется только представление. Для небольших запросов повторяем обход

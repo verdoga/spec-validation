@@ -104,7 +104,7 @@ export function analyzeComplexity(ir, { graphs } = {}) {
     if (reasons.length) central.push({ operation: node.id, reasons });
   }
   const sites = graph.mapEdges((key, attrs, from, to) => ({ from, to, ...attrs }));
-  const protocols = Object.fromEntries([...topology(ir)].map(([name, p]) => {
+  const protocols = Object.fromEntries([...topology(ir, { reports: false })].map(([name, p]) => {
     const metrics = graphMetrics(p.graph);
     let decisions = 0;
     for (const id of p.members) decisions += Math.max(0, p.graph.outDegree(id) - 1);

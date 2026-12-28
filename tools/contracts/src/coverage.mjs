@@ -1,3 +1,5 @@
+import { timingPolicy } from './timing.mjs';
+
 export const metrics = [
   'operations', 'outcomes', 'transitions', 'states', 'calls', 'flows', 'conditions', 'branches',
 ];
@@ -5,7 +7,7 @@ export const metrics = [
 export function predicate(rule) {
   const { kind, args } = rule;
   if (['requires', 'ensures', 'invariant'].includes(kind)) return args[0];
-  const i = { call: 2, transition: 3, flow: 4, derive: 5 }[kind];
+  const i = { call: 2, transition: 3, flow: 4, derive: 5, inputFlow: 3, returnFlow: 3 }[kind];
   if (i !== undefined) return args[i + 1] ?? args[i]?.when;
   if (['reads', 'writes', 'creates', 'invalidates', 'consumes', 'acquires', 'releases', 'exclusive',
     'atomic', 'emits', 'handles', 'trigger', 'authorizedBy', 'forbids', 'finally', 'waitsFor',
@@ -16,19 +18,32 @@ export const hasBranches = rule => !['ensures', 'invariant'].includes(rule.kind)
 export const outcomeId = (operation, type) => operation + ' -> ' + type;
 export const branchId = (rule, value) => rule.id + ' = ' + value;
 
-function obligations(ir) {
+function obligations(ir, scenarios) {
   const byMetric = Object.fromEntries(metrics.map(name => [name, new Set()]));
+  const timed = new Set();
+  for (const { steps = [] } of scenarios) {
+    const aliases = new Map();
+    for (const step of steps) {
+      if (step.action === 'call') aliases.set(step.alias, ir.operationAliases?.[step.op] ?? step.op);
+      if (step.action === 'timing') timed.add(aliases.get(step.alias));
+    }
+  }
   for (const op of ir.operations) {
     byMetric.operations.add(op.id);
     for (const type of op.returns) byMetric.outcomes.add(outcomeId(op.id, type));
   }
+  let protocols;
   for (const rule of ir.rules) {
     if (rule.kind === 'protocol') {
-      const protocol = ir.types.find(t => t.id === rule.owner);
+      protocols ??= new Map(ir.types.map(t => [t.id, t]));
+      const protocol = protocols.get(rule.owner);
       for (const state of protocol?.members ?? []) byMetric.states.add(state);
     }
-    const metric = { call: 'calls', transition: 'transitions', flow: 'flows', derive: 'flows' }[rule.kind];
+    const metric = { call: 'calls', transition: 'transitions', flow: 'flows', derive: 'flows', inputFlow: 'flows', returnFlow: 'flows' }[rule.kind];
     if (metric) byMetric[metric].add(rule.id);
+    if (timingPolicy(rule.kind) && (typeof rule.args[0] !== 'number' || timed.has(rule.owner))) {
+      byMetric.conditions.add(rule.id);
+    }
     if (predicate(rule) !== undefined) {
       byMetric.conditions.add(rule.id);
       if (hasBranches(rule)) {
@@ -52,7 +67,7 @@ export function measure(ir, scenarios, thresholds, diagnostics, requested = true
   }
 
   const coverage = { status: 'evaluated' };
-  const goals = obligations(ir);
+  const goals = obligations(ir, scenarios);
   for (const name of metrics) {
     const evidence = new Map(), missing = [];
     for (const s of scenarios) {

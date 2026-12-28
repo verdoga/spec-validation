@@ -21,6 +21,7 @@ def node(script, payload, timeout):
     module = Path(__file__).parent / "checks" / script
     env = dict(os.environ, NODE_PATH=str(TOOLKIT / "node_modules"))
     result = subprocess.run(
+        # Непарные суррогаты в отрицательных примерах передаются как JSON-экранирование.
         ["node", str(module)], input=json.dumps(payload), text=True, encoding="utf-8",
         capture_output=True, timeout=timeout, env=env,
     )
@@ -35,6 +36,8 @@ def load(path):
     def read(kind, file):
         try:
             data = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        except RecursionError as exc:
+            raise ValueError(f"{file} — слишком глубокая вложенность JSON") from exc
         except ValueError as exc:
             raise ValueError(f"{file} — {exc}") from exc
         records.append(dict(kind=kind, path=str(file), data=data))

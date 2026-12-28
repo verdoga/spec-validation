@@ -45,6 +45,9 @@ python3 tools/validators/validate.py --root tools/validators/examples/inventory 
 Виды и лимит повторов задаются необязательными `mutationKinds` и `mutationBudget`.
 Дополнительные параметры анализа `targets`, `depth`, `explorationBudget`,
 `specOnly`, `strong` описаны в [справке набора](contracts/cli/suite.md).
+Необязательный флаг `requireFormalization` задаёт [требование правил
+поведения](contracts/cli/formalization.md) у операций. В [примере набора
+Parcel](../tools/contracts/examples/dispatch/suite.json) он включён.
 
 Правила путей одинаковы для всех проектов.
 

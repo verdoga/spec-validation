@@ -6,14 +6,20 @@ namespace Spec;
 
 /** Связь между конечным множеством состояний и начальной позицией протокола. */
 extern dec protocol(target: Enum, initial: EnumMember, scope?: Scalar, rule?: Model);
+/** Наблюдаемые данные до и после операции, при необходимости на отдельный ключ. */
+extern dec snapshot(target: Operation, data: Model, scope?: Scalar);
 extern dec transition(target: Operation, from: EnumMember, to: EnumMember, outcome: unknown, rule?: Model, guard?: valueof unknown);
 extern dec call(target: Operation, site: EnumMember, callee: Operation, rule?: Model, guard?: valueof unknown);
+extern dec inputFlow(target: Operation, source: ModelProperty, to: EnumMember, parameter: ModelProperty, rule?: Model);
+extern dec returnFlow(target: Operation, from: EnumMember, result: unknown, outcome: unknown, rule?: Model);
 extern dec flow(target: Operation, from: EnumMember, result: unknown, to: EnumMember, parameter: ModelProperty, rule?: Model);
 extern dec derive(target: Operation, from: EnumMember, result: unknown, to: EnumMember, parameter: ModelProperty, via: Operation, rule?: Model);
 
 extern dec requires(target: Operation, condition: valueof unknown);
 extern dec ensures(target: Operation, condition: valueof unknown);
-extern dec invariant(target: Operation, condition: valueof unknown);
+extern dec invariant(target: Operation | Model | ModelProperty, condition: valueof unknown);
+/** Обоснованное исключение из расчёта полноты формализации. */
+extern dec formalizationException(target: Operation | Model, reason: valueof string);
 
 extern dec reads(target: Operation, resource: unknown, guard?: valueof unknown);
 extern dec writes(target: Operation, resource: unknown, guard?: valueof unknown);
@@ -39,9 +45,9 @@ extern dec waitsFor(target: Operation, callee: Operation, guard?: valueof unknow
 extern dec `async`(target: Operation);
 extern dec idempotent(target: Operation);
 extern dec cancellable(target: Operation);
-extern dec timeout(target: Operation, milliseconds: valueof int32);
-extern dec retry(target: Operation, attempts: valueof int32);
-extern dec scheduled(target: Operation, milliseconds: valueof int32);
+extern dec timeout(target: Operation, milliseconds: valueof (int32 | Record<unknown>));
+extern dec retry(target: Operation, attempts: valueof (int32 | Record<unknown>));
+extern dec scheduled(target: Operation, milliseconds: valueof (int32 | Record<unknown>));
 extern dec parallel(target: Operation, left: EnumMember, right: EnumMember);
 extern dec join(target: Operation, left: EnumMember, right: EnumMember);
 extern dec delivers(target: Operation, event: unknown, count: valueof int32);

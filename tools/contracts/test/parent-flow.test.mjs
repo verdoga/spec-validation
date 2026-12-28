@@ -1,0 +1,326 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { analyzeFormalization, analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+
+const program = `
+  model Request { id:string; }
+  model Response { token:string; number:int32; }
+  enum S { read, other }
+  op read(id:string):Response;
+  @inputFlow(run::parameters.request, S.read, read::parameters.id, {field:"id"})
+  @returnFlow(S.read, Response, string, {field:"token"})
+  @call(S.read, read)
+  @call(S.other, read)
+  op run(request:Request, second:Request):string;
+  @requires(#{eq: #[#{path:"arg.value"}, "same"]})
+  op check(value:string):void;`;
+
+const feature = `Feature: Transfer
+  Scenario: Parent
+    When I call App.run(request={"id":"same"},second={"id":"same"}) as p
+    And I call App.read(id=$p::arg.request.id) as x at p.App.S.read
+    Then x is App.Response = {"token":"same","number":0}
+    When I call App.read(id="same") as y at p.App.S.other
+    Then y is App.Response = {"token":"same","number":0}
+    And p is string = $x.token
+    When I call App.check(value=$p) as c
+    Then c is void`;
+
+async function fixture(t, spec = program) {
+  const root = await mkdtemp(join(tmpdir(), 'spec-parent-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'main.tsp'), 'import "@spec-validation/contracts"; using Spec; namespace App;\n' + spec);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  return { root, ir };
+}
+
+function run(ir, content, error) {
+  const { scenarios, diagnostics } = parseFeature(content);
+  assert.deepEqual(diagnostics, []);
+  const before = structuredClone(scenarios[0]);
+  const result = simulate(ir, scenarios[0]);
+  assert.deepEqual(result.diagnostics.map(d => d.code), error ? [error] : [], JSON.stringify(result.diagnostics));
+  assert.deepEqual(scenarios[0], before);
+  if (!error) assert.equal(result.scenario.status, 'passed');
+  return result;
+}
+
+test('сквозная проверка входа и возврата в графах, покрытии, влиянии и мутациях', async t => {
+  const { ir, root } = await fixture(t);
+  await writeFile(join(root, 'main.feature'), feature);
+  const report = await runValidation({ root, graphs: true, thresholds: { flows: 100 },
+    targets: ['App.run::parameters.request', 'App.read'], mutationKinds: ['replaceSource'] });
+  assert.deepEqual(report.diagnostics, []);
+  assert.equal(report.ok, true);
+  assert.equal(report.coverage.flows.covered, 2);
+  assert.equal(report.coverage.flows.total, 2);
+  assert.equal(report.mutations.detected, 2);
+  assert.deepEqual(report.mutations.results.map(r => r.scenarios[0].code), ['FLOW_ORIGIN', 'FLOW_ORIGIN']);
+  assert.ok(report.graphs.structural.nodes.some(n => n.key === 'App.run::parameters.request'));
+  for (const kind of ['inputFlow', 'returnFlow']) {
+    for (const graph of ['behavior', 'data']) assert.ok(report.graphs[graph].edges.some(e => e.attributes.kind === kind));
+    const flow = report.impact.flows.find(f => f.kind === kind);
+    assert.equal(flow.observations.length, 1);
+    const [seen] = flow.observations;
+    assert.equal(seen.source.line, kind === 'inputFlow' ? 4 : 8);
+    assert.equal(seen.field, kind === 'inputFlow' ? 'id' : 'token');
+    assert.ok(report.graphs.scenarios.edges.some(e => e.source === seen.from && e.target === seen.to &&
+      e.attributes.kind === 'dataFlow' && e.attributes.rule === flow.rule));
+  }
+  assert.ok(report.impact.results.every(row => ['App.run', 'App.read'].every(op => row.operations.includes(op))));
+  const formal = analyzeFormalization(ir);
+  assert.match(formal.operations.evidence.find(e => e.id === 'App.run').rule, /@inputFlow:/);
+});
+
+test('прямую ссылку нельзя заменить совпадающим значением, другим источником или поздним ответом', async t => {
+  const { ir } = await fixture(t);
+  run(ir, feature);
+  for (const [from, to, code] of [
+    ['$p::arg.request.id', '"same"', 'FLOW_ORIGIN'],
+    ['$p::arg.request.id', '$p::arg.second.id', 'FLOW_ORIGIN'],
+    ['$p::arg.request.id', '$p::arg.unknown', 'INVALID_REFERENCE'],
+    ['$p::arg.request.id', '$p::arg.request', 'TYPE_MISMATCH'],
+    ['$x.token', '"same"', 'FLOW_ORIGIN'],
+    ['$x.token', '$y.token', 'FLOW_ORIGIN'],
+    ['$x.token', '$x.number', 'TYPE_MISMATCH'],
+    ['$x.token', '$x.missing', 'INVALID_REFERENCE'],
+    ['$p::arg.request.id', '$p', 'INVALID_REFERENCE'],
+    ['When I call App.read(id="same")', 'When I call App.read(id=$p)', 'INVALID_REFERENCE'],
+  ]) run(ir, feature.replace(from, to), code);
+  const late = feature.replace('    Then x is App.Response = {"token":"same","number":0}\n', '')
+    .replace('And p is string = $x.token','Then p is string = $x.token\n    And x is App.Response = {"token":"same","number":0}');
+  run(ir, late, 'INVALID_REFERENCE');
+});
+
+test('словарь связывает непосредственного родителя, отклоняет будущие и перекрёстные ссылки', () => {
+  const prefix = 'Feature: A\n Scenario: Parent\n  When I call run() as p\n  And I call run() as q\n  ';
+  const call = 'And I call read(x=$p::arg.id) as x at p.S.read\n  ';
+  const end = 'Then p is string = $x';
+  for (const [body, code] of [
+    [call + end, undefined],
+    [call.replace('$p', '$q') + end, 'FLOW_ORIGIN'],
+    [call + end.replace('p is', 'q is'), 'FLOW_ORIGIN'],
+    [call + end.replace('$x', '$p'), 'FLOW_ORIGIN'],
+    [call + end.replace('$x', '$next'), 'UNKNOWN_ALIAS'],
+    [call.replace('$p', '$later') + end, 'UNKNOWN_ALIAS'],
+  ]) assert.equal(parseFeature(prefix + body).diagnostics[0]?.code, code);
+  const ru = parseFeature(`# language: ru
+Функция: Вычисление
+  Сценарий: Ответ
+    Когда вызываю run(id="один") как p
+    И вызываю read(id=$p::arg.id) как x на p.S.read
+    Тогда p имеет тип string = $x.token`);
+  assert.deepEqual(ru.diagnostics, []);
+  assert.equal(ru.scenarios[0].steps[0].expected.ref, 'x.token');
+});
+
+test('при повторе равные элементы и результаты различаются по индексу', async t => {
+  const { ir } = await fixture(t, `
+    enum S { read }
+    op read(id:string):string;
+    @call(S.read,read,{forEach:"arg.ids",parameter:read::parameters.id})
+    @inputFlow(run::parameters.ids,S.read,read::parameters.id)
+    @returnFlow(S.read,string,string,{index:1})
+    op run(ids:string[]):string;`);
+  const body = `Feature: Batch
+    Scenario: Index
+      When I call App.run(ids=["A","A"]) as p
+      And I call App.read(id=$p::arg.ids.0) as a at p.App.S.read
+      Then a is string = "A"
+      When I call App.read(id=$p::arg.ids.1) as b at p.App.S.read
+      Then b is string = "A"
+      And p is string = $b`;
+  run(ir, body);
+  run(ir, body.replace('ids.1', 'ids.0'), 'FLOW_ORIGIN');
+  run(ir, body.replace('$b', '$a'), 'FLOW_ORIGIN');
+  run(ir, body.replace('ids.1', 'ids.2'), 'INVALID_REFERENCE');
+  const outcome = ir.rules.find(r => r.kind === 'returnFlow');
+  for (const index of [undefined, -1, 0.1]) {
+    const rules = ir.rules.map(r => r !== outcome ? r : { ...r, args: [...r.args.slice(0, 3), { index }] });
+    assert.deepEqual(analyzeSpec({ ...ir, rules }).diagnostics.map(d => d.code), ['flow.index']);
+  }
+});
+
+test('статическая принадлежность параметров, альтернативы, поля и типы', async t => {
+  const { ir } = await fixture(t);
+  const input = ir.rules.find(r => r.kind === 'inputFlow');
+  const output = ir.rules.find(r => r.kind === 'returnFlow');
+  for (const [rule, i, replacement, kind] of [
+    [input, 0, 'App.read::parameters.id', 'parameter'],
+    [input, 1, 'App.S.missing', 'site'],
+    [input, 2, 'App.run::parameters.request', 'parameter'],
+    [input, 3, {}, 'type'],
+    [input, 3, { field: 'absent' }, 'field'],
+    [input, 3, { field: 'id', each: true }, 'index'],
+    [output, 0, 'App.S.missing', 'site'],
+    [output, 1, 'int32', 'result'],
+    [output, 2, 'int32', 'result'],
+    [output, 3, { field: 'number' }, 'type'],
+    [output, 3, { field: 'unknown' }, 'field'],
+    [output, 3, { field: 'token', index: 1 }, 'index'],
+  ]) {
+    const rules = ir.rules.map(r => r !== rule ? r : { ...r, args: r.args.with(i, replacement) });
+    assert.deepEqual(analyzeSpec({ ...ir, rules }).diagnostics.map(d => d.code), ['flow.' + kind]);
+  }
+});
+
+test('вложенный возврат обновляет историю до чтения массива потребителем', async t => {
+  const { ir } = await fixture(t, `
+    enum S { read, build, save }
+    op read():string[];
+    @call(S.read, read)
+    @returnFlow(S.read, string[], string[])
+    op build(): string[];
+    op save(text:string):void;
+    @call(S.build, build)
+    @call(S.save, save, { forEach:"steps.App.S.build.result", parameter:save::parameters.text })
+    @ensures(#{eq: #[#{path:"history.App.S.build.0.result.0"}, "A"]})
+    op run():void;`);
+  const body = `Feature: Batch
+    Scenario: Build
+      When I call App.run() as p
+      And I call App.build() as b at p.App.S.build
+      And I call App.read() as a at b.App.S.read
+      Then a is string[] = ["A"]
+      And b is string[] = $a
+      When I call App.save(text="A") as c at p.App.S.save
+      Then p is void`;
+  run(ir, body);
+  const early = body.split('\n');
+  early.splice(4, 0, early.splice(7, 1)[0]);
+  run(ir, early.join('\n'), 'CALL_ORDER');
+});
+
+test('прежний путь $alias.arg.id по-прежнему указывает на поле результата', async t => {
+  const { ir } = await fixture(t, `
+    model Response { arg: { id:string }; }
+    op read():Response;
+    @requires(#{eq: #[#{path:"arg.value"}, "A"]})
+    op check(value:string):void;`);
+  run(ir, `Feature: Field
+    Scenario: Result
+      When I call App.read() as p
+      Then p is App.Response = {"arg":{"id":"A"}}
+      When I call App.check(value=$p.arg.id) as c
+      Then c is void`);
+});
+
+test('потомок не читает ещё не подтверждённый ответ предка, ранняя ссылка в соседней ветви допустима', async t => {
+  const { ir } = await fixture(t, `
+    enum S { read, nested, sibling }
+    op read(x:string):void;
+    @call(S.read, read) op nested():string;
+    @call(S.sibling, read)
+    @call(S.nested, nested) op run(x:string):string;`);
+  const body = `Feature: Responses
+    Scenario: Nested
+      When I call App.run(x="abc") as p
+      And I call App.nested() as q at p.App.S.nested
+      And I call App.read(x=$q) as s at p.App.S.sibling
+      And I call App.read(x="abc") as c at q.App.S.read
+      Then p is string = "abc"
+      And q is string = "abc"`;
+  run(ir, body);
+  run(ir, body.replace('x=$q', 'x=$p::arg.x'));
+  run(ir, body.replace('x=$q', 'x=$p'), 'INVALID_REFERENCE');
+  run(ir, body.replace('x="abc") as c', 'x=$p) as c'), 'INVALID_REFERENCE');
+  run(ir, body.replace('      Then p is string = "abc"\n', '')
+    .replace('      And I call App.nested', '      Then p is string = "abc"\n      When I call App.nested')
+    .replace('x="abc") as c', 'x=$p) as c').replace('And q is', 'Then q is'));
+});
+
+test('снимок потомка проверяет подтверждение предка именно в месте наблюдения', async t => {
+  const { ir } = await fixture(t, `
+    model Base { n:int32; }
+    enum S { snap, nested, other }
+    @snapshot(Base) @ensures(#{unchanged:"data"}) op snap():void;
+    @call(S.snap, snap) op parent():Base;
+    @call(S.nested, parent) op outer():Base;
+    op other():Base;
+    @call(S.other, other) @call(S.snap, snap) op branches():void;`);
+  const start = 'Feature: Snapshots\nScenario: Snap\nWhen I call App.parent() as p\n';
+  const confirm = 'Then p is App.Base = {"n":1}\n';
+  const before = 'Given snapshot before c = $p\n';
+  const snap = 'When I call App.snap() as c at p.App.S.snap\n';
+  const after = 'Then snapshot after c = $p\n';
+  run(ir, start + before + snap + after + confirm, 'INVALID_REFERENCE');
+  run(ir, start + before + confirm + snap + after, 'INVALID_REFERENCE');
+  run(ir, start + before.replace('$p', '{"n":1}') + snap + after + confirm, 'INVALID_REFERENCE');
+  run(ir, start + confirm + before + snap + after);
+  const outer = start.replace('App.parent', 'App.outer');
+  const nested = 'When I call App.parent() as q at p.App.S.nested\n';
+  run(ir, outer + before + nested + snap.replace('at p.', 'at q.') + after + confirm, 'INVALID_REFERENCE');
+  const sibling = 'Feature: Snapshots\nScenario: Snap\nWhen I call App.branches() as a\n' +
+    'And I call App.other() as p at a.App.S.other\n';
+  run(ir, sibling + before + snap.replace('at p.', 'at a.') + after + confirm + 'Then a is void');
+});
+
+test('vars скрывает неподтверждённое значение и его метаданные от потомка', async t => {
+  const { ir } = await fixture(t, `
+    model Base { n:int32; }
+    enum S { read, nested, other }
+    @requires(#{eq: #[#{path:"vars.p.n"}, 1]}) op read():void;
+    @call(S.read, read) op parent():Base;
+    @call(S.nested, parent) op outer():Base;
+    op other():Base;
+    @call(S.read, read) @call(S.other, other) op branches():void;`);
+  const start = 'Feature: Vars\nScenario: Read\nWhen I call App.parent() as p\n';
+  const confirm = 'Then p is App.Base = {"n":1}\n';
+  const read = 'When I call App.read() as c at p.App.S.read\n';
+  const requirement = ir.rules.find(r => r.kind === 'requires');
+  const path = { path: 'vars.p' };
+  const sibling = start.replace('App.parent() as p', 'App.branches() as a') +
+    'When I call App.other() as p at a.App.S.other\n' + read.replace('at p.', 'at a.') + confirm +
+    'Then a is void';
+  for (const expr of [requirement.args[0], { is: [path, 'App.Base'] }, { sameOrigin: [path, path] },
+    { exists: { get: [{ path: 'vars' }, 'p'] } }]) {
+    requirement.args[0] = expr;
+    assert.equal(run(ir, start + read + confirm, 'CONDITION_UNKNOWN').scenario.status, 'unknown');
+    run(ir, start + confirm + read);
+    run(ir, sibling);
+    const outer = start.replace('App.parent', 'App.outer') + 'When I call App.parent() as q at p.App.S.nested\n';
+    run(ir, outer + read.replace('at p.', 'at q.') + confirm, 'CONDITION_UNKNOWN');
+  }
+  requirement.args[0] = { eq: [{ keys: { path: 'vars' } }, []] };
+  run(ir, start + read + confirm);
+  requirement.args[0] = { absent: path };
+  run(ir, start + read + confirm, 'CONDITION_UNKNOWN');
+});
+
+test('измерение времени родителя не подтверждает его результат для лимита потомка', async t => {
+  const { ir } = await fixture(t, `
+    enum S { read }
+    @timeout(#{path:"vars.p"}) op read():void;
+    @timeout(1) @call(S.read, read, {when:{path:"arg.go"}}) op parent(go:boolean):1;`);
+  const start = 'Feature: Limits\nScenario: Verify\nWhen I call App.parent(go=false) as p\n' +
+    'Then timing p = {"duration":1}\n';
+  const call = 'When I call App.read() as x at p.App.S.read\nThen timing x = {"duration":1}\n';
+  const rejection = 'And violation CALL_FORBIDDEN';
+  const blocked = run(ir, start + call + rejection, 'CONDITION_UNKNOWN');
+  assert.equal(blocked.scenario.status, 'unknown');
+  assert.equal(blocked.scenario.rejection, undefined);
+  const input = parseFeature(start + 'Then p is 1\n' + call + rejection);
+  assert.deepEqual(input.diagnostics, []);
+  const result = simulate(ir, input.scenarios[0]);
+  assert.equal(result.scenario.status, 'negative');
+  assert.equal(result.scenario.rejection.code, 'CALL_FORBIDDEN');
+});
+
+test('ключ состояния после дочернего шага не использует неподтверждённый ответ предка', async t => {
+  const { ir } = await fixture(t, `
+    scalar Id extends string;
+    @protocol(P.Off, Id, {instances:true,terminal:[P.On]}) enum P {Off, On}
+    enum S { start }
+    @transition(P.Off, P.On, void) op start(id:Id):void;
+    @call(S.start, start) op parent():Id;`);
+  const start = 'Feature: Key\nScenario: Check\nWhen I call App.parent() as p\n';
+  const confirm = 'Then p is App.Id = "id"\n';
+  const check = 'When I call App.start(id="id") as x at p.App.S.start\nThen state App.P.On for $p\n';
+  run(ir, start + check + confirm, 'INVALID_REFERENCE');
+  run(ir, start + confirm + check);
+});

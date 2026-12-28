@@ -7,9 +7,14 @@ const unknown = reason => ({ status: 'unknown', reason });
 // Ограничения поля и всех скалярных предков применяются одновременно.
 // Нехватка ресурсов или неподдержанная конструкция не доказывают пустоту.
 export function stringDomain(chain) {
-  const min = Math.max(0, ...chain.map(t => t.minLength ?? 0));
-  const max = Math.min(Infinity, ...chain.map(t => t.maxLength ?? Infinity));
-  const patterns = [...new Set(chain.map(t => t.pattern).filter(p => p !== undefined))];
+  let min = 0, max = Infinity;
+  const distinct = new Set();
+  for (const field of chain) {
+    min = Math.max(min, field.minLength ?? 0);
+    max = Math.min(max, field.maxLength ?? Infinity);
+    if (field.pattern !== undefined) distinct.add(field.pattern);
+  }
+  const patterns = [...distinct];
   const cache = new Map();
   let search;
   function probe(size) {

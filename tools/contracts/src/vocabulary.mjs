@@ -14,12 +14,15 @@ export const vocabulary = [
     relation: 'protocol — проверка текущего состояния без его изменения',
     exampleEn: 'Given state Parcel.Phase.Queued',
     exampleRu: 'Дано состояние Parcel.Phase.Queued',
+    alternatives: ['Given state P.S for V', 'Дано состояние P.S для V',
+      'Given snapshot before x = V', 'Дано снимок до x = V'],
   },
   {
     id: 'time', keyword: 'Given', action: 'time',
     en: 'Given time N', ru: 'Дано время N',
     relation: 'time — миллисекунды для следующего вызова',
     exampleEn: 'Given time 100', exampleRu: 'Дано время 100',
+    alternatives: ['Then timing x = JSON', 'Тогда время вызова x = JSON'],
   },
   {
     id: 'call', keyword: 'When', action: 'call',
@@ -31,7 +34,8 @@ export const vocabulary = [
   {
     id: 'nested-call', keyword: 'When', action: 'call',
     en: 'When I call O(k=V) as x at p.E.s', ru: 'Когда вызываю O(k=V) как x на p.E.s',
-    relation: 'step — место @call, dataFlow — передача $alias или $alias.field',
+    relation: 'step — место @call, dataFlow — $alias, $alias.field или аргумент родителя $p::arg.k',
+    alternatives: ['When I call O(k=$p::arg.k) as x at p.E.s', 'Когда вызываю O(k=$p::arg.k) как x на p.E.s'],
     exampleEn: 'When I call Parcel.send(id=$parcel, label=$ticket) as sent at delivery.Parcel.Step.send',
     exampleRu: 'Когда вызываю Parcel.send(id=$parcel, label=$ticket) как sent на delivery.Parcel.Step.send',
   },
@@ -44,7 +48,8 @@ export const vocabulary = [
   {
     id: 'outcome-data', keyword: 'Then', action: 'result',
     en: 'Then x is T = JSON', ru: 'Тогда x имеет тип T = JSON',
-    relation: 'returns — выбор исхода и данных для проверки условий',
+    relation: 'returns — выбор исхода и данных, в том числе по ссылке на дочерний вызов',
+    alternatives: ['Then p is T = $x', 'Тогда p имеет тип T = $x.field'],
     exampleEn: 'Then ticket is Parcel.Label = {"id":"p"}',
     exampleRu: 'Тогда ticket имеет тип Parcel.Label = {"id":"p"}',
   },
@@ -53,6 +58,8 @@ export const vocabulary = [
     en: 'Then state P.S', ru: 'Тогда состояние P.S',
     relation: 'afterState — проверка цели последнего перехода',
     exampleEn: 'Then state Parcel.Phase.Sent', exampleRu: 'Тогда состояние Parcel.Phase.Sent',
+    alternatives: ['Then state P.S for V', 'Тогда состояние P.S для V',
+      'Then snapshot after x = V', 'Тогда снимок после x = V'],
   },
   {
     id: 'violation', keyword: 'Then', action: 'violation',

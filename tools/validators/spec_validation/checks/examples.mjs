@@ -2,6 +2,7 @@
 export async function assertLines({ tsp, virtual, describe }, lines, expected = new Map(), labels = new Map()) {
   const { program, source } = await virtual(lines);
   const errors = [];
+  let total = 0;
   for (const diagnostic of program.diagnostics) {
     const location = tsp.getSourceLocation(diagnostic.target);
     if (location?.file.path === source.path) {
@@ -10,17 +11,20 @@ export async function assertLines({ tsp, virtual, describe }, lines, expected = 
         expected.delete(row);
         continue;
       }
+      if (++total > 10) continue;
       const label = labels.get(row) ?? lines[row].slice(0, 180);
       errors.push(label + " — " + diagnostic.code + " — " + diagnostic.message);
     } else {
-      errors.push(describe(diagnostic));
+      if (++total <= 10) errors.push(describe(diagnostic));
     }
   }
+  total += expected.size;
   for (const [row, code] of expected) {
+    if (errors.length >= 10) break;
     const label = labels.get(row) ?? "Строка " + (row + 1);
     errors.push(label + " — ожидалась " + code + " — " + lines[row].slice(0, 180));
   }
-  if (errors.length) throw new Error(errors.slice(0, 10).join("\n") + "\nОшибок " + errors.length);
+  if (total) throw new Error(errors.join("\n") + "\nОшибок " + total);
 }
 
 function enumMembers(program, name) {
