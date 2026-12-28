@@ -1,0 +1,226 @@
+#!/usr/bin/env node
+import { parseArgs } from "node:util";
+import { InputError, runValidation, mutationKinds, vocabulary } from "./index.mjs";
+
+import { analysisStages, graphStages } from "./stages.mjs";
+
+const inputs = { none: "только TypeSpec", required: "TypeSpec и Gherkin", optional: "TypeSpec, Gherkin по наличию" };
+const listing = analysisStages.map(row => row.id.padEnd(16) + row.description +
+  " (" + (row.typespec ? inputs[row.features] : "только Gherkin") + ")" +
+  "\n  " + row.example).join("\n");
+
+const help = `spec-contracts --root DIR [--stage STAGE | --strong] [--entry PATTERN] [--feature PATTERN | --spec-only]
+               [--target NAME] [--depth N] [--exploration-budget N]
+               [--mutation-kind KIND] [--mutation-budget N]
+               [--threshold METRIC=PERCENT] [--graphs] [--format text|json]
+spec-contracts --vocabulary [--format text|json]  словарь шагов Gherkin
+
+spec-contracts --list-stages [--format text|json]  список режимов с примерами
+По умолчанию запускается all. В режиме strong предупреждения и пробелы блокируют проверку.
+--target выбирает цель анализа влияния, можно повторять для разных имён.
+--spec-only отключает Gherkin на этапах с необязательными сценариями, кроме strong.
+--depth и --exploration-budget задают глубину и число попыток поиска.
+--entry, --feature и --threshold можно повторять. Маски задаются от корня проекта.
+--mutation-kind можно повторять, по умолчанию проверяются все виды
+${mutationKinds.join(", ")}.
+--mutation-budget ограничивает число повторов для mutations (по умолчанию 1000).
+--threshold mutations=90 требует обнаружения не менее 90% выбранных мутаций.
+--graphs добавляет графы к отчёту JSON. Машинный вывод — --format json.
+Коды выхода 0 — успех, 1 — нарушение, 2 — неверные аргументы или пути.\n\n${listing}`;
+
+function parse() {
+  const str = {type: "string"};
+  const many = {...str, multiple: true};
+  let values;
+  try {
+    ({values} = parseArgs({options: {
+      root: str, stage: str, format: str, entry: many, feature: many, threshold: many,
+      strong: {type:"boolean"}, "spec-only":{type:"boolean"}, target: many, depth: many, "exploration-budget": many,
+      list: {type:"boolean"}, "list-stages": {type:"boolean"},
+      "mutation-kind": many, "mutation-budget": many,
+      graphs: {type: "boolean"}, vocabulary: {type: "boolean"}, help: {type: "boolean", short: "h"},
+    }}));
+  } catch (e) { throw new InputError(e.message); }
+  if (values.help) return {help: true};
+  const {root, stage, entry: entries, feature: features, graphs} = values;
+  const format = values.format ?? (stage === "graphs" || graphStages.includes(stage) || graphs ? "json" : "text");
+  if (!["text","json"].includes(format)) throw new InputError("Допустимы --format text и json");
+  if (values.list || values["list-stages"]) {
+    if (Object.keys(values).some(key => !["format","list","list-stages"].includes(key))) {
+      throw new InputError("Со списком режимов можно указать только --format");
+    }
+    return {catalog:true, format};
+  }
+  if (values.vocabulary) {
+    if (Object.keys(values).some(key => !["format","vocabulary"].includes(key))) {
+      throw new InputError("Со словарём можно указать только --format");
+    }
+    return {dictionary: true, format};
+  }
+  const thresholds = Object.create(null);
+  for (const entry of values.threshold ?? []) {
+    const match = /^([a-zA-Z]+)=(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.exec(entry);
+    if (!match || Object.hasOwn(thresholds, match[1])) throw new InputError("Неверный или повторный порог " + entry);
+    thresholds[match[1]] = Number(match[2]);
+  }
+  function integer(name) {
+    const list = values[name];
+    if (!list) return;
+    if (list.length !== 1 || !/^\d+$/.test(list[0])) {
+      throw new InputError("Задайте --"+name+" один раз целым неотрицательным числом");
+    }
+    return Number(list[0]);
+  }
+  return {format, options: {root, stage, entries, features, graphs, thresholds,
+    strong:values.strong, specOnly:values["spec-only"], targets:values.target, depth:integer("depth"),
+    explorationBudget:integer("exploration-budget"),
+    mutationKinds:values["mutation-kind"], mutationBudget:integer("mutation-budget")}};
+}
+
+function mutationReport(report, details) {
+  const rate = value => value.percent === null ? "без оценки" : value.percent.toFixed(2) + "%";
+  const summary = value => value.detected + "/" + value.total + " (" + rate(value) + ")" +
+    ", пропущено " + value.survived + ", без проверки " + value.untested + ", исключено " + value.skipped;
+  console.log("Мутации (" + report.status + ") — обнаружено " + summary(report));
+  const budget = report.budget === Number.MAX_SAFE_INTEGER ? ", без стандартной отсечки" : "/" + report.budget;
+  console.log("  Повторов " + report.replays + budget + (report.truncated ? ", достигнут лимит" : ""));
+  for (const [kind, value] of Object.entries(report.byKind)) {
+    if (details || value.total || value.skipped) console.log("  " + kind + " — " + summary(value));
+  }
+  if (details) {
+    for (const item of report.results) {
+      if (item.status === "detected") continue;
+      console.log("  " + [item.status, item.kind, item.rule, item.reason].filter(Boolean).join(" "));
+    }
+  }
+}
+
+function textReport(report) {
+  const {ok, diagnostics, metrics, stage, coverage, scenarios, sensitivity} = report;
+  console.log((ok ? "OK " : "FAIL ") + stage);
+  if (metrics.operations !== undefined) {
+    console.log("Операций " + metrics.operations + ", типов " + metrics.types + ", правил " + metrics.rules);
+  }
+  const graphLine = (label, m) => console.log(label + " — узлов " + m.nodes + ", рёбер " + m.edges +
+    ", ветвлений " + m.branches + ", циклических компонент " + m.cyclic + ", ранг " + m.rank);
+  for (const kind of ["structural", "data", "behavior", "scenarios"]) {
+    if (metrics[kind]) graphLine(kind, metrics[kind]);
+  }
+  for (const [name, m] of Object.entries(metrics.protocols ?? {})) graphLine("Протокол " + name, m);
+  if (scenarios.length) console.log("Сценариев " + scenarios.length);
+  for (const d of diagnostics) {
+    const place = d.source ? [d.source.file, d.source.line, d.source.column].filter(Boolean).join(":") : "";
+    console.error([d.severity, d.code, place, d.message].filter(Boolean).join(" "));
+  }
+  if (coverage.status === "evaluated") {
+    for (const [metric, value] of Object.entries(coverage)) {
+      if (metric === "status") continue;
+      const percent = value.percent === null ? "нет требований" : value.percent.toFixed(2) + "%";
+      console.log(metric + " — " + value.covered + "/" + value.total + " (" + percent + ")");
+      if (value.missing.length) console.log("  Пропущено — " + value.missing.join(", "));
+    }
+  } else console.log("Покрытие не оценивалось");
+  if (sensitivity.status !== "not-evaluated") {
+    console.log("Подмены состояний (" + sensitivity.status + ") — обнаружено " + sensitivity.detected + " из " + sensitivity.total +
+      ", пропущено " + sensitivity.survived + ", без проверки " + sensitivity.untested);
+  }
+  if (report.mutations.results) mutationReport(report.mutations, stage === "mutations");
+  for (const [name, summary] of Object.entries(designSummary)) {
+    const data = report[name];
+    if (!data) continue;
+    const info = data.status === "not-evaluated" ? "" : " — " + summary(data);
+    console.log(name + " (" + [data.status, data.reason].filter(Boolean).join(", ")+")"+info);
+  }
+  const details = detailLines(report);
+  for (const line of details.slice(0,20)) console.log("  "+line);
+  if (details.length > 20) console.log("  Ещё строк "+(details.length-20)+", полный отчёт — --format json");
+  if (report.strong || report.gherkin?.reason === "spec-only") {
+    for (const key of ["gherkin","coverage","mutations","sensitivity"]) {
+      if (report[key]?.reason) console.log(key+" — "+report[key].reason);
+    }
+  }
+  if (report.graphs) console.log("Графы\n" + JSON.stringify(report.graphs));
+}
+
+function detailLines(report) {
+  const {stage, boundaries, termination, reachability, counterexamples, complexity, minimize} = report;
+  const show = key => report.strong || key === stage;
+  const lines = [];
+  if (stage === "impact") {
+    for (const row of report.impact?.results ?? []) {
+      lines.push(row.target+" → "+(row.operations.join(", ") || "нет операций"));
+      for (const c of row.chains) {
+        lines.push("  "+c.caller+" — "+c.origin+" → "+c.parameter+" ("+c.observations.length+" наблюдений)");
+      }
+    }
+  }
+  if (show("counterexamples")) for (const c of counterexamples?.results ?? []) {
+    const path = c.steps.map(s => s.operation+"("+JSON.stringify(s.arguments)+")");
+    lines.push(c.code+" — "+[c.initial,...path].join(" → "));
+  }
+  if (show("termination")) for (const p of Object.values(termination?.protocols ?? {})) {
+    if (p.withoutExit.length) lines.push("Нет выхода — "+p.withoutExit.join(", "));
+  }
+  if (show("reachability")) for (const p of Object.values(reachability?.protocols ?? {})) {
+    if (p.unknown.length) lines.push("Путь не подтверждён — "+p.unknown.join(", "));
+    if (p.unreachable.length) lines.push("Недостижимо — "+p.unreachable.join(", "));
+  }
+  if (show("complexity") && complexity?.articulations?.length) {
+    lines.push("Точки сочленения — "+complexity.articulations.join(", "));
+  }
+  if (show("complexity")) for (const group of complexity?.cycles ?? []) {
+    lines.push("Циклическая компонента — "+group.join(", "));
+  }
+  if (show("minimize") && minimize?.verified) {
+    lines.push("Сохранить — "+minimize.kept.join(", "));
+    if (minimize.removed.length) lines.push("Кандидаты на исключение — "+minimize.removed.join(", "));
+  }
+  if (show("boundaries")) for (const p of boundaries?.points ?? []) {
+    if (!p.available || p.evidence.length) continue;
+    const label = p.measure === "value" ? p.path : p.measure+"("+p.path+")";
+    const place = [p.source?.file, p.source?.line, p.source?.column].filter(Boolean).join(":");
+    const detail = [p.position, p.operator+" "+p.threshold, place].filter(Boolean).join(", ");
+    lines.push("Без наблюдения — "+p.operation+" "+label+" = "+p.value+" ("+detail+")");
+  }
+  return lines;
+}
+
+const designSummary = {
+  impact: v => "целей " + v.total + ", операций " + v.operations.length + ", сценариев " + v.scenarios.length,
+  complexity: v => "вызовов " + v.calls + ", циклов " + v.cyclic + ", точек сочленения " + v.articulations.length,
+  termination: v => "без выхода " + v.withoutExit + ", замкнутых циклов " + v.closedCycles,
+  reachability: v => "подтверждено " + v.confirmed + "/" + v.total + ", неизвестно " + v.unknown,
+  counterexamples: v => "примеров " + v.total,
+  boundaries: v => "граничных точек " + v.covered + "/" + v.total,
+  minimize: v => "оставить " + v.kept.length + "/" + v.total + ", проверено " + (v.verified ? "да" : "нет"),
+};
+
+const args = process.argv.slice(2);
+let json = args.includes("--format=json") || args.some((a,i) => a === "--format" && args[i+1] === "json");
+try {
+  const {help: requested, catalog, dictionary, options, format} = parse();
+  if (requested) console.log(help);
+  else if (catalog) console.log(format === "json" ? JSON.stringify(analysisStages) : listing);
+  else if (dictionary) {
+    if (format === "json") console.log(JSON.stringify(vocabulary));
+    else for (const step of vocabulary) {
+      console.log([step.ru, step.en, step.relation, ""].join("\n"));
+    }
+  }
+  else {
+    json = format === "json";
+    const report = await runValidation(options);
+    if (json) console.log(JSON.stringify(report));
+    else textReport(report);
+    process.exitCode = report.ok ? 0 : 1;
+  }
+} catch (error) {
+  const usage = error instanceof InputError;
+  const message = error.message || String(error);
+  if (json) console.log(JSON.stringify({
+    ok: false, error: message,
+    diagnostics: [{code: usage ? "INPUT" : "FAILURE", message, severity: "error"}],
+  }));
+  else console.error(message);
+  process.exitCode = usage ? 2 : 1;
+}

@@ -6,11 +6,12 @@ import sys
 from pathlib import Path
 
 from . import suite
-from .checks import links, structurizr, typespec
+from .checks import contracts, links, structurizr, typespec
 from .checks.files import files
 
 CHECKS = {
     "typespec": "Компиляция TypeSpec и проверка контрактов",
+    "contracts": "Графы контрактов TypeSpec, сценарии Gherkin, покрытие и мутации",
     "structurizr": "Проверка Structurizr DSL и графа связей",
     "links": "Локальные ссылки Markdown и якоря",
 }
@@ -19,10 +20,41 @@ CHECKS = {
 def plan(args, root):
     config = suite.load((root / args.suite).resolve()) if args.suite else {}
     selected = list(dict.fromkeys(args.check or ()))
+    contract_options = config.get("contracts", {})
+    strict = args.strong or contract_options.get("strong") or contract_options.get("stage") == "strong"
+    if strict:
+        if args.suite:
+            missing = [key for key in selected if key not in config and key != "contracts"]
+            if missing:
+                raise ValueError("В наборе отсутствуют проверки — " + ", ".join(missing))
+            selected = [key for key in CHECKS if key in config]
+        if "contracts" not in selected:
+            selected.append("contracts")
+        # Унаследовать явные точки входа, если у набора ещё нет раздела contracts.
+        if "contracts" not in config and "entries" in config.get("typespec", {}):
+            contract_options["entries"] = config["typespec"]["entries"]
+        config["contracts"] = contract_options
+        if args.strong:
+            changes = []
+            for name in ("mutationBudget", "mutationKinds", "targets", "depth", "explorationBudget", "specOnly"):
+                if name in contract_options:
+                    changes.append(name)
+                    del contract_options[name]
+            if contract_options.get("stage", "all") not in ("all", "strong"):
+                changes.append("stage")
+            for name, value in contract_options.get("thresholds", {}).items():
+                if value < 100:
+                    changes.append("thresholds." + name)
+                    contract_options["thresholds"][name] = 100
+            contract_options.update(stage="strong", strong=True, overrides=changes)
     for path in args.entry or []:
         kind = {".tsp": "typespec", ".dsl": "structurizr"}.get(Path(path).suffix)
         if not kind:
             raise ValueError(f"Точка входа должна иметь расширение .tsp или .dsl — {path}")
+        if kind == "typespec" and "contracts" in selected:
+            config.setdefault("contracts", {}).setdefault("entries", []).append(path)
+            if kind not in selected:
+                continue
         if kind not in selected:
             selected.append(kind)
         config.setdefault(kind, {}).setdefault("entries", []).append(path)
@@ -45,6 +77,9 @@ def plan(args, root):
 def run(root, checks):
     for name, options in checks:
         try:
+            if name == "contracts":
+                yield contracts.check(root, options)
+                continue
             if name == "typespec":
                 yield from typespec.check(root, options)
                 continue
@@ -64,9 +99,13 @@ def main(argv=None):
     source.add_argument("--suite", type=Path, help="JSON-набор относительно корня проекта или абсолютный путь")
     source.add_argument("--entry", action="append", help="файл .tsp или .dsl относительно корня, можно повторить")
     parser.add_argument("--check", action="append", choices=CHECKS, help="выбрать проверку, можно повторить")
+    parser.add_argument("--strong", action="store_true", help="все проверки набора и строгий анализ контрактов")
     parser.add_argument("--list", action="store_true", help="показать доступные проверки")
+    parser.add_argument("--list-stages", action="store_true", help="перечислить этапы проверки контрактов")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="формат отчёта")
     args = parser.parse_args(argv)
+    if args.list_stages:
+        return contracts.list_stages(args.format)
     if args.list:
         print(json.dumps(CHECKS, ensure_ascii=False) if args.format == "json" else
               "\n".join(f"{key:14} {value}" for key, value in CHECKS.items()))
@@ -89,7 +128,11 @@ def main(argv=None):
             status = "OK  " if item["ok"] else "FAIL"
             print(f"{status} {item['id']} — {item['message']}",
                   file=sys.stdout if item["ok"] else sys.stderr, flush=True)
+            if "graphs" in item.get("report", {}):
+                print(json.dumps(item["report"]["graphs"], ensure_ascii=False))
     ok = bool(results) and all(item["ok"] for item in results)
     if args.format == "json":
         print(json.dumps(dict(ok=ok, results=results), ensure_ascii=False, indent=2))
+    if any(item.get("inputError") for item in results):
+        return 2
     return 0 if ok else 1

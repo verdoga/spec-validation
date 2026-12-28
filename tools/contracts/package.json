@@ -1,0 +1,30 @@
+{
+  "name": "@spec-validation/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Проверка формальных контрактов TypeSpec и покрытия сценариями Gherkin",
+  "type": "module",
+  "tspMain": "./lib/main.tsp",
+  "exports": {
+    ".": {
+      "typespec": "./lib/main.tsp",
+      "default": "./src/index.mjs"
+    },
+    "./src/*": "./src/*"
+  },
+  "bin": {
+    "spec-contracts": "./src/cli.mjs"
+  },
+  "engines": { "node": "^22.18.0 || >=24.11.0" },
+  "files": ["lib", "src"],
+  "scripts": {
+    "test": "node --test",
+    "build": "node --check src/cli.mjs && node --input-type=module -e \"import '@spec-validation/contracts'\" && tsp compile lib/main.tsp --no-emit --warn-as-error"
+  },
+  "dependencies": {
+    "@cucumber/gherkin": "43.1.2",
+    "@cucumber/messages": "35.0.0",
+    "@typespec/compiler": "1.19.0",
+    "graphology": "0.26.0"
+  }
+}

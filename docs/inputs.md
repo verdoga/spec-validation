@@ -37,8 +37,14 @@ python3 tools/validators/validate.py --root tools/validators/examples/inventory 
 ```
 
 В корне обязателен `version` со значением `1` и хотя бы один раздел
-`typespec`, `structurizr` или `links`. Пропущенный раздел отключён.
+`typespec`, `contracts`, `structurizr` или `links`. Пропущенный раздел отключён.
 Пустой объект раздела TypeSpec или Structurizr включает стандартную проверку.
+
+Раздел [contracts](contracts/cli/suite.md) добавляет проверку связей TypeSpec,
+сценариев Gherkin, покрытия и [мутаций](contracts/mutations/README.md).
+Виды и лимит повторов задаются необязательными `mutationKinds` и `mutationBudget`.
+Дополнительные параметры анализа `targets`, `depth`, `explorationBudget`,
+`specOnly`, `strong` описаны в [справке набора](contracts/cli/suite.md).
 
 Правила путей одинаковы для всех проектов.
 

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "contracts": {
+    "stage": "mutations",
+    "mutationKinds": [
+      "transitionTarget", "invertCondition", "removeCall",
+      "replaceSource", "reverseOrder", "changeCount"
+    ],
+    "mutationBudget": 100,
+    "thresholds": {"mutations": 100}
+  }
+}

@@ -9,6 +9,7 @@ def check(root, options):
     points = entries(root, ".tsp", options.get("entries"))
     payload = {
         "compiler": str(runtime.compiler()),
+        "contractModule": str(runtime.TOOLKIT / "tools/contracts/src/compiler.mjs"),
         "root": str(root),
         "options": options,
         "entries": [str(path) for path in points],

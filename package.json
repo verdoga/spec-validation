@@ -3,6 +3,7 @@
   "private": true,
   "workspaces": ["tools/*"],
   "scripts": {
+    "contracts": "node tools/contracts/src/cli.mjs",
     "validate": "python3 tools/validators/validate.py",
     "test": "npm test --workspaces --if-present",
     "build": "npm run build --workspaces --if-present"

@@ -8,6 +8,113 @@
   "properties": {
     "version": { "const": 1 },
     "links": { "const": true },
+    "contracts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stage": {"enum": [
+          "compile", "check", "graphs", "structural", "data", "behavior", "gherkin", "scenarios",
+          "coverage", "mutations", "sensitivity", "all", "strong", "termination", "reachability",
+          "counterexamples", "boundaries", "minimize", "impact", "complexity"
+        ]},
+        "strong": {"type": "boolean"},
+        "specOnly": {"type": "boolean"},
+        "targets": {"$ref": "#/definitions/paths"},
+        "depth": {"$ref": "#/definitions/budget"},
+        "explorationBudget": {"$ref": "#/definitions/budget"},
+        "entries": {"$ref": "#/definitions/paths"},
+        "features": {"$ref": "#/definitions/paths"},
+        "graphs": {"type": "boolean"},
+        "mutationKinds": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"enum": [
+            "transitionTarget", "invertCondition", "removeCall",
+            "replaceSource", "reverseOrder", "changeCount"
+          ]}
+        },
+        "mutationBudget": {"$ref": "#/definitions/budget"},
+        "thresholds": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"enum": [
+            "operations", "outcomes", "states", "transitions",
+            "calls", "flows", "conditions", "branches", "sensitivity", "mutations", "boundaries"
+          ]},
+          "additionalProperties": {"type": "number", "minimum": 0, "maximum": 100}
+        }
+      },
+      "allOf": [
+        {
+          "if": {"required":["specOnly"]},
+          "then": {"properties":{"stage":{"enum":["all","strong","impact","boundaries","counterexamples","reachability"]}}}
+        },
+        {
+          "if": {"required":["specOnly"],"properties":{"specOnly":{"const":true}}},
+          "then": {"not":{"anyOf":[
+            {"required":["features"]},
+            {"required":["stage"],"properties":{"stage":{"const":"strong"}}},
+            {"required":["strong"],"properties":{"strong":{"const":true}}}
+          ]}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"const": "gherkin"}}},
+          "then": {"not": {"required": ["entries"]}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"enum": [
+            "compile", "check", "graphs", "structural", "data", "behavior", "termination", "complexity"
+          ]}}},
+          "then": {"not": {"required": ["features"]}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"not": {"enum": ["impact", "all"]}}}},
+          "then": {"not": {"required": ["targets"]}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"not": {"enum": ["reachability", "counterexamples", "all"]}}}},
+          "then": {"not": {"anyOf": [{"required": ["depth"]}, {"required": ["explorationBudget"]}]}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"not": {"enum": ["coverage", "mutations", "minimize", "all", "strong"]}}}},
+          "then": {"not": {"anyOf": [{"required": ["mutationKinds"]}, {"required": ["mutationBudget"]}]}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"not": {"enum": [
+            "coverage", "mutations", "sensitivity", "boundaries", "minimize", "all", "strong"
+          ]}}}},
+          "then": {"not": {"required": ["thresholds"]}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"enum": ["coverage","mutations"]}}},
+          "then": {"properties": {"thresholds": {"type": "object", "not": {"required": ["boundaries"]}}}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"const": "boundaries"}}},
+          "then": {"properties": {"thresholds": {"type": "object", "propertyNames": {"const": "boundaries"}}}}
+        },
+        {
+          "if": {"required": ["stage"], "properties": {"stage": {"const": "sensitivity"}}},
+          "then": {"properties": {"thresholds": {"type": "object", "propertyNames": {"const": "sensitivity"}}}}
+        },
+        {
+          "if": {"anyOf": [
+            {"required": ["stage"], "properties": {"stage": {"const": "strong"}}},
+            {"required": ["strong"], "properties": {"strong": {"const": true}}}
+          ]},
+          "then": {
+            "properties": {
+              "stage": {"enum": ["strong", "all"]}, "strong": {"const": true},
+              "thresholds": {"type": "object", "additionalProperties": {"const": 100}},
+              "mutationKinds": {"type":"array", "minItems": 6}
+            },
+            "not": {"anyOf": [
+              {"required": ["targets"]}, {"required": ["depth"]}, {"required": ["explorationBudget"]},
+              {"required": ["mutationBudget"]}
+            ]}
+          }
+        }
+      ]
+    },
     "typespec": {
       "type": "object",
       "additionalProperties": false,
@@ -56,6 +163,7 @@
     }
   },
   "definitions": {
+    "budget": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
     "text": { "type": "string", "minLength": 1 },
     "list": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/text" } },
     "paths": { "type": "array", "uniqueItems": true, "minItems": 1, "items": { "$ref": "#/definitions/text" } },

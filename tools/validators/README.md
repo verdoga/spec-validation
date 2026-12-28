@@ -1,5 +1,7 @@
 # Validators
 
+[Проверка контрактов и графов](../../docs/contracts/README.md) · [Словарь Gherkin RU / EN](../../docs/contracts/gherkin/vocabulary.md)
+
 Инструмент принимает путь к проекту. Проверки читают исходники, создают тесты TypeSpec
 в памяти и используют временный каталог для экспорта Structurizr. Запуск не устанавливает
 зависимости и не изменяет Git. Проверяйте доверенные проекты и наборы данных. Компиляторы
@@ -62,9 +64,11 @@ Docker не нужен при проверке. Для каждой точки �
 | `--root DIR` | Корень проверяемого проекта, обязателен при запуске проверок. Относительный путь отсчитывается от текущего каталога. |
 | `--suite PATH` | [JSON-набор](../../docs/inputs.md) относительно `--root` или по абсолютному пути. |
 | `--entry PATH` | Относительный путь к точке входа `.tsp` или `.dsl` без набора. Можно повторять. |
-| `--check NAME` | Выбор `typespec`, `structurizr`, `links`. Можно повторять. При использовании набора выбирает только его разделы. |
+| `--check NAME` | Выбор `typespec`, `contracts`, `structurizr`, `links`. Можно повторять. При использовании набора выбирает только его разделы. |
 | `--format json` | Структурированный отчёт в stdout. По умолчанию успехи идут в stdout, ошибки в stderr. |
 | `--list` | Список проверок без обращения к проекту. |
+| `--list-stages` | Доступные [этапы контрактов](../../docs/contracts/cli/stages.md) и примеры команд. |
+| `--strong` | [Строгий режим](../../docs/contracts/cli/strong.md) и все проверки переданного набора. |
 | `--help` | Справка. |
 
 Без `--suite` и `--entry` инструмент обнаруживает `main.tsp` в произвольных каталогах.
@@ -76,8 +80,16 @@ Docker не нужен при проверке. Для каждой точки �
 ```sh
 python3 tools/validators/validate.py --root tools/validators/examples/inventory --suite suite.json
 python3 tools/validators/validate.py --root tools/validators/examples/inventory --entry store.dsl
+python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --suite suite.json
 python3 tools/validators/validate.py --root . --check links --format json
 ```
+
+Проверка `contracts` запускается по `--check contracts` или через
+[раздел набора](../../docs/contracts/cli/suite.md). Для неё в JSON-результате
+есть поле `report` с графами при запросе, диагностикой, покрытием
+и [сводкой мутаций](../../docs/contracts/mutations/README.md).
+Вызов без набора и без явного выбора сохраняет стандартный порядок.
+Для отдельных стадий есть [CLI Node.js](../../docs/contracts/cli/README.md).
 
 ## Результат
 

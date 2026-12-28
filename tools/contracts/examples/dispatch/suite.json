@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "typespec": {
+    "entries": ["main.tsp"],
+    "allSources": true
+  },
+  "contracts": {
+    "stage": "all",
+    "entries": ["main.tsp"],
+    "features": ["*.feature"],
+    "thresholds": {
+      "operations": 100,
+      "outcomes": 100,
+      "transitions": 100,
+      "states": 100,
+      "calls": 100,
+      "flows": 100,
+      "conditions": 100,
+      "branches": 100
+    }
+  }
+}

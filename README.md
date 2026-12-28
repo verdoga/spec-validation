@@ -1,5 +1,7 @@
 # Spec Validation
 
+[Руководство по контрактам](docs/contracts/README.md) · [Словарь Gherkin RU / EN](docs/contracts/gherkin/vocabulary.md)
+
 Набор локальных инструментов для проверки спецификаций. Проект передаёт путь к исходникам
 и при необходимости JSON с ожиданиями. Одна команда подходит для разных деревьев каталогов,
 пространств имён и правил зависимостей.
@@ -11,8 +13,22 @@
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
+npm run --silent contracts -- --root tools/contracts/examples/dispatch
+npm run --silent contracts -- --list-stages
+npm run --silent contracts -- --root tools/contracts/examples/approval --strong
 npm run validate -- --root tools/validators/examples/inventory --suite suite.json --check typespec
 ```
+
+В [примере доставки](tools/contracts/examples/dispatch/main.tsp) модуль Node.js
+строит три графа и проверяет пять сценариев. Стадия `--stage check` работает
+без Gherkin. Добавьте `--graphs --format json` для экспорта в Graphology.
+В [разборе покрытия](docs/contracts/gherkin/quality.md) видно, как потерять
+проверку важного перехода при неизменных 100% покрытия.
+На [примере публикации статьи](docs/contracts/mutations/README.md) можно проверить,
+как сценарии реагируют на шесть видов изменений в контрактах.
+В [руководстве по проектированию](docs/contracts/design/README.md) собраны семь видов
+анализа модели. Каждый доступен [отдельно](docs/contracts/cli/stages.md) и в составе
+[строгой проверки](docs/contracts/cli/strong.md).
 
 В [примере магазина](tools/validators/examples/inventory/suite.json) количество ограничено
 диапазоном от 1 до 99. Если поднять верхнюю границу до 100, компиляция пройдёт.
@@ -45,9 +61,10 @@ python3 tools/validators/validate.py --root /path/to/project --suite testdata/su
 
 ## Структура
 
-В `tools/` каждый инструмент занимает собственный каталог. Первый проект —
-[validators](tools/validators/). У него есть Python CLI и модули Node.js для работы
-с API компилятора. Зависимости JavaScript зафиксированы общим `package-lock.json`.
+В `tools/` каждый инструмент занимает собственный каталог. Общий Python CLI
+[validators](tools/validators/) может запустить модуль Node.js
+[contracts](tools/contracts/) вместе с остальными проверками. Зависимости
+JavaScript зафиксированы общим `package-lock.json`.
 
 Для нового инструмента на JavaScript или TypeScript используйте `tools/<name>/`
 со своим `package.json`, `src/`, `tests/` и `README.md`. Настройки TypeScript и команда

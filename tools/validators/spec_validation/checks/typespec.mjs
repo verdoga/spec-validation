@@ -1,5 +1,5 @@
 // Компиляция и тесты используют один экземпляр API закреплённого компилятора.
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { join, relative, resolve, sep } from "node:path";
@@ -7,9 +7,12 @@ import { pathToFileURL } from "node:url";
 import { checkModels, checkPatterns } from "./contracts.mjs";
 import { checkExamples } from "./examples.mjs";
 
-const { compiler, root, entries, sources, options } = JSON.parse(readFileSync(0, "utf8"));
+const { compiler, contractModule, root, entries, sources, options } = JSON.parse(readFileSync(0, "utf8"));
 const require = createRequire(realpathSync(compiler));
 const tsp = await import(pathToFileURL(require.resolve("@typespec/compiler")));
+const compilerHost = contractModule && existsSync(contractModule)
+  ? (await import(pathToFileURL(contractModule))).contractHost(root, tsp.NodeHost)
+  : tsp.NodeHost;
 const metadata = pathToFileURL(require.resolve("@typespec/compiler/package.json"));
 const ast = await import(new URL(require("@typespec/compiler/package.json").exports["./ast"].import, metadata));
 const version = "1.19.0";
@@ -41,10 +44,10 @@ async function compileEntries() {
   const errors = [];
   for (const entry of entries) {
     const name = local(entry);
-    const [config, diagnostics] = await tsp.resolveCompilerOptions(tsp.NodeHost, {
+    const [config, diagnostics] = await tsp.resolveCompilerOptions(compilerHost, {
       entrypoint: entry, cwd: root, env: process.env,
     });
-    const program = await tsp.compile(tsp.NodeHost, entry, { ...config, ...flags });
+    const program = await tsp.compile(compilerHost, entry, { ...config, ...flags });
     for (const d of [...diagnostics, ...program.diagnostics]) errors.push(name + "\n" + describe(d));
     const loaded = new Set();
     for (const [file, script] of program.sourceFiles) {
@@ -78,11 +81,11 @@ async function virtual(lines) {
   const file = join(root, "spec-validation-" + randomUUID() + ".tsp");
   const source = tsp.createSourceFile(lines.join("\n") + "\n", file.split(sep).join("/"));
   const host = {
-    ...tsp.NodeHost,
-    readFile: async path => resolve(path) === file ? source : tsp.NodeHost.readFile(path),
+    ...compilerHost,
+    readFile: async path => resolve(path) === file ? source : compilerHost.readFile(path),
     stat: async path => resolve(path) === file
-      ? { isFile: () => true, isDirectory: () => false } : tsp.NodeHost.stat(path),
-    realpath: async path => resolve(path) === file ? source.path : tsp.NodeHost.realpath(path),
+      ? { isFile: () => true, isDirectory: () => false } : compilerHost.stat(path),
+    realpath: async path => resolve(path) === file ? source.path : compilerHost.realpath(path),
   };
   return { program: await tsp.compile(host, source.path, flags), source };
 }
