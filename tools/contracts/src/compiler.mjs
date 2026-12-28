@@ -122,6 +122,24 @@ function extract(program, root, ir) {
   const declarations = [];
   const source = type => location(root, type);
   const local = type => type?.node && tsp.getLocationContext(program, type).type === "project";
+  const invalidPatterns = new Set();
+  function checked(type, id) {
+    const schema = constraints(program, type);
+    if (schema.pattern !== undefined) {
+      try {
+        new RegExp(schema.pattern, "u");
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        const loc = source(type), key = JSON.stringify(loc ?? id);
+        if (!invalidPatterns.has(key)) ir.diagnostics.push({
+          code: "invalid-pattern", severity: "error", source: loc,
+          message: "Некорректный @pattern у " + id + " в режиме Unicode — " + error.message,
+        });
+        invalidPatterns.add(key);
+      }
+    }
+    return schema;
+  }
 
   // getTypeName не показывает необязательность и ограничения полей
   // анонимной модели. У двух разных форм не должно быть общего узла.
@@ -226,7 +244,7 @@ function extract(program, root, ir) {
 
   function parameter(p, owner, isArg) {
     const key = owner + (isArg ? "::parameters." : ".") + p.name;
-    const details = { name: p.name, optional: p.optional, type: visit(p.type), ...constraints(program, p) };
+    const details = { name: p.name, optional: p.optional, type: visit(p.type), ...checked(p, key) };
     node(key, isArg ? "Parameter" : "Property", {...details, source: source(p)});
     edge(owner, isArg ? "hasParameter" : "hasProperty", key);
     edge(key, "hasType", details.type);
@@ -248,14 +266,21 @@ function extract(program, root, ir) {
           item.base = visit(type.baseScalar);
           edge(id, "extends", item.base);
         }
-        Object.assign(item, constraints(program, type));
+        Object.assign(item, checked(type, id));
         break;
       }
       case "Model": {
-        Object.assign(item, constraints(program, type));
+        Object.assign(item, checked(type, id));
         if (type.baseModel) {
           item.base = visit(type.baseModel);
           edge(id, "extends", item.base);
+          // У наследника массива TypeSpec оставляет индексатор на предке.
+          const base = descriptions.get(item.base);
+          if (!type.indexer && type.properties.size === 0 && base?.kind === "Array") {
+            item.kind = "Array";
+            item.element = base.element;
+            edge(id, "element", item.element);
+          }
         }
         if (type.sourceModel) edge(id, "is", visit(type.sourceModel));
         if (type.indexer?.value) {

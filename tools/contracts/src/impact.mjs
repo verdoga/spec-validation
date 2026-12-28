@@ -2,6 +2,7 @@ import { analyzeSpec } from "./analysis.mjs";
 import { predicate } from "./coverage.mjs";
 import { MultiDirectedGraph } from "graphology";
 import { simulate } from "./trace.mjs";
+import { impactWalker } from "./impact-walk.mjs";
 
 function append(map, key, item) {
   if (!map.has(key)) map.set(key, []);
@@ -12,12 +13,12 @@ function append(map, key, item) {
 // Имена пространства имён, соседство в файле и общая база скаляра
 // сами по себе не переносят изменения от одного потребителя к другому.
 function dependencies(ir, graphs) {
-  const edges = new Map(), names = new Set(), defaults = new Set(), flows = new Map();
+  const edges = [], names = new Set(), defaults = new Set(), flows = new Map();
   const link = (source, target, graph, kind, rule, reverse = false) => {
     if (!source || !target || source === target) return;
     names.add(source);
     names.add(target);
-    append(edges, source, {source, target, graph, kind, ...(rule && {rule}), ...(reverse && {reverse})});
+    edges.push({source, target, graph, kind, ...(rule && {rule}), ...(reverse && {reverse})});
   };
   const structure = graphs.structural;
   structure.forEachNode((key, attr) => {
@@ -112,61 +113,6 @@ function observations(scenarios, trace) {
   return {invocations, evidence, transfers};
 }
 
-// Кратчайшее объяснение для каждого потребителя. visited предотвращает
-// зацикливание на рекурсивных моделях и циклических вызовах.
-function walk(from, index, state) {
-  const previous = new Map([[from, null]]), direct = new Set(), operations = [], touched = new Set();
-  for (const node of previous.keys()) {
-    if (--state.remaining < 0) break;
-    if (index.ops.has(node)) operations.push(node);
-    if (index.rules.has(node)) touched.add(node);
-    for (const edge of index.edges.get(node) ?? []) {
-      if (edge.rule) touched.add(edge.rule);
-      if (!previous.has(edge.target)) previous.set(edge.target, edge);
-    }
-  }
-  const structural = new Set([from]);
-  for (const node of structural) {
-    if (index.ops.has(node)) { direct.add(node); continue; }
-    for (const edge of index.edges.get(node) ?? []) {
-      if (edge.graph === "structural" || (node === from && edge.kind === "owner")) structural.add(edge.target);
-    }
-  }
-  const paths = [], scenarios = new Set(), directScenarios = new Set();
-  for (const operation of operations) {
-    // Собственные правила — контекст операции. Они не добавляют соседних
-    // потребителей в обход графов и не распространяют влияние на всё перечисление.
-    for (const rule of index.byOwner.get(operation) ?? []) touched.add(rule);
-    for (const item of index.invocations.get(operation) ?? []) {
-      scenarios.add(item.scenario);
-      if (direct.has(operation)) directScenarios.add(item.scenario);
-    }
-    const steps = [];
-    let node = operation;
-    while (previous.get(node)) {
-      if (--state.paths < 0) break;
-      const edge = previous.get(node);
-      steps.push(edge);
-      node = edge.source;
-    }
-    if (state.paths >= 0) paths.push({operation, steps:steps.reverse()});
-  }
-  const rules = [...touched], flows = rules.filter(id => index.flows.has(id));
-  // Между теми же операциями кратчайший путь часто проходит только через
-  // сигнатуры. Явно сохраняем и путь фактической передачи через места вызова.
-  const chains = flows.map(id => {
-    const flow = index.flows.get(id);
-    const sites = [flow.fromSite, flow.toSite];
-    return { rule:id, producer:flow.producer, origin:flow.origin, sites, via:flow.via,
-      parameter:flow.target, consumer:flow.consumer, caller:flow.owner,
-      observations:(index.transfers.get(id) ?? []).map(t => t.scenario) };
-  });
-  return {operations, direct:[...direct], indirect:operations.filter(op => !direct.has(op)), paths,
-    rules, conditions:rules.filter(id => index.conditions.has(id)), flows, chains,
-    transitions:rules.filter(id => index.rules.get(id)?.kind === "transition"),
-    scenarios:[...scenarios], directScenarios:[...directScenarios]};
-}
-
 export function analyzeImpact(ir, {graphs, targets, scenarios = []} = {}) {
   graphs ??= {structural:ir.structural, ...analyzeSpec(ir)};
   scenarios = scenarios.filter(s => s.status === "passed" || s.status === "negative");
@@ -175,37 +121,52 @@ export function analyzeImpact(ir, {graphs, targets, scenarios = []} = {}) {
     trace = new MultiDirectedGraph();
     for (const scenario of scenarios) simulate(ir, scenario, trace);
   }
-  const index = {...dependencies(ir, graphs), ...observations(scenarios, trace),
-    ops:new Set(ir.operations.map(op => op.id)), rules:new Map(ir.rules.map(r => [r.id, r])),
-    byOwner:new Map(), conditions:new Set(ir.rules.filter(r => predicate(r) !== undefined).map(r => r.id))};
-  for (const r of ir.rules) append(index.byOwner, r.owner, r.id);
-  const results = [], diagnostics = [], operationSet = new Set(), scenarioSet = new Set(), ruleSet = new Set();
-  const state = {remaining:1000000, paths:150000};
-  const selection = targets ?? [...index.defaults];
+  const {edges, names, defaults, flows} = dependencies(ir, graphs);
+  const {invocations, evidence, transfers} = observations(scenarios, trace);
+  const diagnostics = [], selection = targets ?? [...defaults], rows = [];
   for (const target of selection) {
     const key = Object.hasOwn(ir.operationAliases ?? {}, target) ? ir.operationAliases[target] : target;
-    if (!index.names.has(key)) {
+    if (!names.has(key)) {
       diagnostics.push({severity:"error", code:"impact.unknown", message:"Неизвестная цель анализа — "+target});
-      continue;
-    }
-    const row = walk(key, index, state);
-    results.push({target, ...row});
-    for (const op of row.operations) operationSet.add(op);
-    for (const s of row.scenarios) scenarioSet.add(s);
-    for (const id of row.rules) ruleSet.add(id);
-    if (state.remaining < 0) break;
+    } else rows.push({target, ...(key !== target && {key})});
   }
-  const rules = [...ruleSet].map(id => {
-    const rule = index.rules.get(id);
-    return {id, owner:rule.owner, kind:rule.kind, source:rule.source, condition:predicate(rule),
-      ...(rule.kind === "transition" && {from:rule.args[0], to:rule.args[1], outcome:rule.args[2]}),
-      evidence:index.evidence.get(id) ?? []};
-  });
-  const flows = [...ruleSet].filter(id => index.flows.has(id)).map(id => ({
-    ...index.flows.get(id), observations:index.transfers.get(id) ?? []}));
-  const operations = [...operationSet], truncated = state.remaining < 0 || state.paths < 0;
-  const reason = truncated ? "limit" : diagnostics.length ? "unknown-target" : !results.length ? "no-targets" : undefined;
-  return { status:!results.length ? "not-evaluated" : reason ? "partial" : "evaluated", ...(reason && {reason}),
-    total:selection.length, results, truncated, operations, scenarios:[...scenarioSet], flows, rules,
-    invocations:Object.fromEntries(operations.map(op => [op, index.invocations.get(op) ?? []])), diagnostics };
+  const rules = ir.rules.map(rule => ({
+    id:rule.id, owner:rule.owner, kind:rule.kind, source:rule.source, condition:predicate(rule),
+    ...(rule.kind === "transition" && {from:rule.args[0], to:rule.args[1], outcome:rule.args[2]}),
+    evidence:evidence.get(rule.id) ?? [],
+  }));
+  for (const [id, flow] of flows) flow.observations = transfers.get(id) ?? [];
+  const calls = ops => Object.fromEntries(ops.map(op => [op, invocations.get(op) ?? []]));
+  const operations = ir.operations.map(op => op.id);
+  const index = impactWalker({operations, rules, invocations:calls(operations),
+    flows:[...flows.values()], dependencies:edges});
+  let size = 0;
+  for (const row of rows) {
+    const summary = index.walk(row.key ?? row.target);
+    row.counts = summary.counts;
+    size += summary.size;
+  }
+  // Меняется только представление. Для небольших запросов повторяем обход
+  // с материализацией путей, для больших передаём общую таблицу зависимостей.
+  const compact = size > (targets ? 64 : 16) * 1024 * 1024;
+  const {used} = index;
+  const selected = new Set(used.rules);
+  const byId = new Map(rules.map(rule => [rule.id, rule]));
+  const reason = diagnostics.length ? "unknown-target" : !rows.length ? "no-targets" : undefined;
+  return { status:!rows.length ? "not-evaluated" : reason ? "partial" : "evaluated", ...(reason && {reason}),
+    total:selection.length, processed:rows.length, truncated:false, mode:compact ? "compact" : "detailed",
+    results:compact ? rows : rows.map(row => index.details(row.target, row.key)),
+    ...(compact && {dependencies:edges.filter(index.visited)}),
+    operations:used.operations, scenarios:used.scenarios, invocations:calls(used.operations),
+    // Для повторного обхода нужен исходный порядок правил каждого владельца.
+    rules:compact ? rules.filter(rule => selected.has(rule.id)) : used.rules.map(id => byId.get(id)),
+    flows:used.rules.filter(id => flows.has(id)).map(id => flows.get(id)), diagnostics };
+}
+
+/** Восстанавливает подробную строку в том числе из сохранённого компактного отчёта. */
+export function expandImpact(impact, target) {
+  const row = impact.results?.find(item => item.target === target);
+  if (!row) throw new RangeError("В отчёте нет цели анализа — "+target);
+  if (impact.mode !== "compact") return row;
+  return impactWalker(impact).details(target, row.key);
 }

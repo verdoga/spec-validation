@@ -1,0 +1,71 @@
+import { protocolOf } from './termination.mjs';
+import { stringDomain } from './string-domain.mjs';
+
+// Один ключ должен пройти ограничения каждой операции на пути. Передаём
+// генератору предложения, а не готовые аргументы. Каждый получатель заново
+// проверяет свой тип и свои ограничения. Проверка экземпляра остаётся в trace.
+export function scopeSamples(ir, hints, observations, cap) {
+  const operations = new Map(ir.operations.map(op => [op.id, op]));
+  const protocols = new Map(), membership = new Map();
+  for (const r of ir.rules) {
+    if (r.kind === 'protocol' && r.args[1]) protocols.set(r.owner, { type: r.args[1], keys: new Map() });
+  }
+  for (const r of ir.rules) {
+    if (r.kind !== 'transition') continue;
+    const protocol = protocols.get(protocolOf(r.args[0]));
+    if (!protocol || protocol.keys.has(r.owner)) continue;
+    const inputs = operations.get(r.owner).parameters.filter(p => p.type === protocol.type);
+    if (inputs.length !== 1) continue;
+    const field = inputs[0], key = r.owner + ':arg.' + field.name;
+    protocol.keys.set(r.owner, { field, key });
+    if (!membership.has(key)) membership.set(key, []);
+    membership.get(key).push(protocol);
+  }
+
+  function collect(protocol, name, base) {
+    const pool = new Set(), constraints = new Map();
+    let truncated = false;
+    function add(value) {
+      if (value === undefined || (value !== null && typeof value === 'object')) return;
+      if (pool.size === cap && !pool.has(value)) { truncated = true; return; }
+      pool.add(value);
+    }
+    for (const [owner, { field, key }] of protocol.keys) {
+      const signature = JSON.stringify([field.minLength, field.maxLength, field.pattern]);
+      if (!constraints.has(signature)) {
+        if (constraints.size === cap) truncated = true;
+        else constraints.set(signature, field);
+      }
+      for (const value of hints.get(key) ?? []) add(value);
+      // Не добавляем все разные идентификаторы из большого набора сценариев.
+      const observed = observations.get(owner)?.find(c => c.arg[field.name] !== undefined);
+      if (observed) add(observed.arg[field.name]);
+    }
+    if (name === 'string' && constraints.size > 1) {
+      const fields = [...constraints.values()];
+      const common = stringDomain([...base, ...fields]).probe();
+      if (common.status === 'witness') add(common.value);
+      else if (fields.length > 2) {
+        // Разные ветви протокола могут иметь несовместимые ключи. Ищем
+        // пересечения пар в пределах той же конечной выборки.
+        let left = cap;
+        pairs: for (let i = 0; i < fields.length; i++) {
+          for (let j = i + 1; j < fields.length; j++) {
+            if (!left--) { truncated = true; break pairs; }
+            add(stringDomain([...base, fields[i], fields[j]]).probe().value);
+          }
+        }
+      }
+    }
+    return { pool, truncated };
+  }
+
+  return (key, name, bounds, offer, fail) => {
+    for (const protocol of membership.get(key) ?? []) {
+      if (protocol.keys.size < 2 || bounds[0].type !== protocol.type) continue;
+      protocol.samples ??= collect(protocol, name, bounds.slice(1));
+      for (const value of protocol.samples.pool) offer(value);
+      if (protocol.samples.truncated) fail('values', { reason: 'scope' });
+    }
+  };
+}

@@ -4,6 +4,7 @@ import { topology, terminationReport, protocolOf } from './termination.mjs';
 import { inputs } from './exploration-values.mjs';
 import { witnesses } from './counterexamples.mjs';
 import { predicate } from './coverage.mjs';
+import { conditionPaths } from './conditions.mjs';
 
 const off = { status: 'not-evaluated', reason: 'stage' };
 const empty = name => ({ status: 'not-evaluated', reason: name, total: 0 });
@@ -12,11 +13,12 @@ const byName = (protocols, fn) => Object.fromEntries([...protocols].map(([name, 
 function operations(ir) {
   const groups = new Map(ir.operations.map(op => [op.id, { op, owned: [], protocols: [] }]));
   const prerequisites = new Set();
-  let history = false;
+  let history = false, temporal = false;
   function inspect(expr) {
     if (!expr || typeof expr !== 'object' || 'literal' in expr) return;
     for (const [k, v] of Object.entries(expr)) {
       if (['before', 'after', 'within'].includes(k)) {
+        temporal = true;
         for (const name of v.slice(0, 2)) if (typeof name === 'string') prerequisites.add(name);
       }
       if (['next', 'until', 'always', 'eventually'].includes(k) ||
@@ -36,7 +38,17 @@ function operations(ir) {
     if (!group.protocols.includes(name)) group.protocols.push(name);
   }
   const actions = [...groups.values()].filter(g => g.protocols.length || prerequisites.has(g.op.id));
-  return { actions, history, prerequisites };
+  // Допускаем проекцию лишь при доказанной локальности всех правил. Даже один
+  // общий вызов, зависимость по времени или чужое состояние требуют общего графа.
+  const local = !history && !temporal && ir.rules.every(r =>
+    ['protocol', 'transition', 'requires', 'ensures', 'invariant'].includes(r.kind)) &&
+    actions.every(g => g.protocols.length === 1 && g.owned.every(r => {
+      const expr = predicate(r);
+      return expr === undefined || conditionPaths(expr).every(path =>
+        /^(arg|result|item)(\.|$)/.test(path) ||
+        ['state', 'old', 'new'].some(root => path === root + '.' + g.protocols[0]));
+    }));
+  return { actions, history, prerequisites, local };
 }
 
 function executable(group, states) {
@@ -66,10 +78,13 @@ function probe(group, arg, outcome, prefix) {
 
 function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
   const rules = new Map(ir.rules.map(r => [r.id, r]));
-  const { actions, history, prerequisites } = protocols.size ? operations(ir)
+  const { actions, history, prerequisites, local } = protocols.size ? operations(ir)
     : { actions: [], history: false, prerequisites: new Set() };
   const ops = new Map(ir.operations.map(op => [op.id, op]));
-  const limited = new Set(), values = inputs(ir, boundaries, strong, limited);
+  const samples = new Map(), sampleLimits = [], limited = new Set();
+  const values = inputs(ir, boundaries, strong, limited, samples, sampleLimits);
+  const independent = protocols.size > 1 && local;
+  const choices = independent ? Map.groupBy(actions, g => g.protocols[0]) : null;
   const proof = witnesses(protocols, rules);
   const initial = byName(protocols, p => p.initial);
   const paths = new Map(), observed = new Map(), layers = [], seen = new Map();
@@ -79,7 +94,7 @@ function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
       paths.set(state, { state, steps, ...(scenario && { scenario }) });
     }
   }
-  function enqueue(states, scopes, path, steps, scenario) {
+  function enqueue(states, scopes, path, steps, scenario, changed) {
     // У before/after важен порядок первых появлений. Повтор той же операции
     // без смены состояния не добавляет нового контекста.
     const prior = prerequisites.size &&
@@ -87,7 +102,7 @@ function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
     const key = JSON.stringify([states, scopes, history ? steps : prior]);
     if (seen.get(key) <= path.length) return;
     seen.set(key, path.length);
-    (layers[path.length] ??= []).push({ key, states, scopes, path, steps, scenario });
+    (layers[path.length] ??= []).push({ key, states, scopes, path, steps, scenario, changed });
   }
   function advance(states, scopes, path, call, scenario) {
     for (const [name, id] of Object.entries(call.transitions)) {
@@ -107,6 +122,8 @@ function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
     if (scenario.status !== 'passed') continue;
     const path = [], states = { ...initial }, scopes = {};
     for (const call of traceCalls(ir, scenario)) {
+      if (!samples.has(call.operation)) samples.set(call.operation, []);
+      samples.get(call.operation).push({ arg: call.arg, result: call.result });
       path.push(description(call, rules, scenario));
       advance(states, scopes, path, call, scenario.id);
       for (const id of Object.values(call.transitions)) {
@@ -122,8 +139,17 @@ function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
   const rejected = new Map();
   outer: for (const layer of layers) for (const node of layer ?? []) {
     if (seen.get(node.key) < node.path.length) continue;
-    for (const group of actions) {
+    for (const group of (independent && node.changed ? choices.get(node.changed) : actions)) {
       if (!executable(group, node.states)) continue;
+      if (independent) {
+        // В порядке BFS первая проба локального состояния и ключа уже имеет
+        // кратчайший префикс. Очерёдность действий других автоматов несущественна.
+        const [name] = group.protocols;
+        const key = JSON.stringify([node.states[name], Object.hasOwn(node.scopes, name), node.scopes[name]]);
+        group.expanded ??= new Set();
+        if (group.expanded.has(key)) continue;
+        group.expanded.add(key);
+      }
       if (node.path.length >= depth) { limited.add('depth'); continue; }
       group.samples ??= values(group.op);
       for (const arg of group.samples.args) {
@@ -134,22 +160,38 @@ function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
           const sample = probe(group, arg, outcome, node.steps);
           const calls = [];
           const trial = simulate(ir, sample, undefined, calls);
+          const diagnostic = trial.diagnostics[0], origin = sample.steps.at(-1).source;
+          if (diagnostic?.code === 'CONDITION_UNKNOWN' && diagnostic.source === origin) {
+            group.unknown ??= diagnostic;
+          }
           if (trial.scenario.status !== 'passed') {
-            const diagnostic = trial.diagnostics[0];
-            failures.push({ outcome, diagnostic, origin: sample.steps.at(-1).source });
+            failures.push({ outcome, diagnostic, origin });
             if (diagnostic) rejected.set(diagnostic.code, (rejected.get(diagnostic.code) ?? 0) + 1);
             continue;
           }
-          const call = calls.at(-1), states = { ...node.states }, scopes = { ...node.scopes };
+          group.confirmed = true;
+          const call = calls.at(-1), [changed] = group.protocols;
+          const states = independent ? {} : { ...node.states };
+          const scopes = independent ? (Object.hasOwn(node.scopes, changed)
+            ? { [changed]: node.scopes[changed] } : {}) : { ...node.scopes };
           const path = [...node.path, description(call, rules)];
           advance(states, scopes, path, call, node.scenario);
-          enqueue(states, scopes, path, sample.steps, node.scenario);
+          enqueue(states, scopes, path, sample.steps, node.scenario, changed);
         }
         if (failures.length && failures.length === group.samples.outcomes.length) {
           proof.failure(node, group, arg, failures);
         }
       }
     }
+  }
+  // Отказ другой пробы и достижение того же состояния другим действием
+  // не подтверждают вызов, остановленный из-за нехватки данных.
+  for (const { op, unknown, confirmed } of actions) {
+    if (!unknown || confirmed || samples.has(op.id)) continue;
+    const rule = rules.get(unknown.rule);
+    limited.add('condition-unknown');
+    sampleLimits.push({ limit: 'condition-unknown', operation: op.id, source: rule?.source ?? op.source,
+      reason: unknown.code, ...(rule && { rule: rule.id, paths: conditionPaths(predicate(rule)) }) });
   }
   const details = byName(protocols, (p, name) => {
     const { initial, reachable, unreachable } = p.report;
@@ -164,7 +206,8 @@ function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
   const truncated = limited.size > 0;
   const status = !protocols.size ? 'not-evaluated' : truncated || unknown ? 'partial' : 'evaluated';
   const reason = !protocols.size ? 'no-protocol' : [...limited][0] ?? (unknown ? 'unknown' : undefined);
-  const limits = { status, ...(reason && { reason }), depth, budget, attempts, truncated, limits: [...limited] };
+  const limits = { status, ...(reason && { reason }), depth, budget, attempts, truncated,
+    limits: [...limited], sampleLimits, independent };
   const { results, diagnostics } = proof.finish();
   return {
     reachability: { ...limits, total: confirmed + unknown + unreachable, confirmed, unknown, unreachable,

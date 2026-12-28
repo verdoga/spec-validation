@@ -18,6 +18,7 @@ spec-contracts --vocabulary [--format text|json]  словарь шагов Gher
 spec-contracts --list-stages [--format text|json]  список режимов с примерами
 По умолчанию запускается all. В режиме strong предупреждения и пробелы блокируют проверку.
 --target выбирает цель анализа влияния, можно повторять для разных имён.
+Большой отчёт impact содержит общий граф зависимостей. Для подробностей укажите --target.
 --spec-only отключает Gherkin на этапах с необязательными сценариями, кроме strong.
 --depth и --exploration-budget задают глубину и число попыток поиска.
 --entry, --feature и --threshold можно повторять. Маски задаются от корня проекта.
@@ -128,8 +129,13 @@ function textReport(report) {
   for (const [name, summary] of Object.entries(designSummary)) {
     const data = report[name];
     if (!data) continue;
-    const info = data.status === "not-evaluated" ? "" : " — " + summary(data);
+    const info = data.status === "not-evaluated" && !data.mode ? "" : " — " + summary(data);
     console.log(name + " (" + [data.status, data.reason].filter(Boolean).join(", ")+")"+info);
+  }
+  if (stage === "impact" && report.impact?.results) printImpact(report.impact);
+  if (report.strong || ["boundaries","reachability","counterexamples"].includes(stage)) {
+    printLimits("Ограничения анализа границ", report.boundaries?.unsupported);
+    printLimits("Ограничения подбора значений", (report.reachability ?? report.counterexamples)?.sampleLimits);
   }
   const details = detailLines(report);
   for (const line of details.slice(0,20)) console.log("  "+line);
@@ -142,18 +148,49 @@ function textReport(report) {
   if (report.graphs) console.log("Графы\n" + JSON.stringify(report.graphs));
 }
 
+function printImpact({results, mode}) {
+  const limit = 20;
+  let total = 0;
+  for (const row of results) {
+    if (total++ < limit) {
+      if (row.counts) {
+        console.log("  "+row.target+" → прямых операций "+row.counts.direct+
+          ", косвенных "+row.counts.indirect+", сценариев "+row.counts.scenarios);
+      } else {
+        const ops = row.operations.slice(0, 10).join(", ") || "нет операций";
+        const tail = row.operations.length > 10 ? ", ещё "+(row.operations.length-10) : "";
+        console.log("  "+row.target+" → "+ops+tail);
+      }
+    }
+    if (!row.chains) continue;
+    for (let i=0; i<row.chains.length && total+i<limit; i++) {
+      const c = row.chains[i];
+      console.log("    "+c.caller+" — "+c.origin+" → "+c.parameter+" ("+c.observations.length+" наблюдений)");
+    }
+    total += row.chains.length;
+  }
+  if (total > limit) console.log("  Ещё строк "+(total-limit)+", полный отчёт — --format json");
+  if (mode === "compact") console.log("  Общий граф доступен в JSON. Для отдельной цели используйте --target.");
+}
+
+function printLimits(title, items) {
+  if (!items?.length) return;
+  const max = 5;
+  console.log("  "+title+" ("+items.length+")");
+  for (const {operation,path,paths,rule,limit,reason,size,value} of items.slice(0,max)) {
+    const details = [limit, reason];
+    if (size !== undefined) details.push("размер "+size);
+    if (value !== undefined) details.push("значение "+value);
+    const focus = path ?? (paths?.length ? paths.slice(0,3).join(", ") : rule);
+    console.log("    "+[operation,focus].filter(Boolean).join(" ")+" — "+details.filter(Boolean).join(", "));
+  }
+  if (items.length > max) console.log("    Ещё "+(items.length-max)+", полный отчёт — --format json");
+}
+
 function detailLines(report) {
   const {stage, boundaries, termination, reachability, counterexamples, complexity, minimize} = report;
   const show = key => report.strong || key === stage;
   const lines = [];
-  if (stage === "impact") {
-    for (const row of report.impact?.results ?? []) {
-      lines.push(row.target+" → "+(row.operations.join(", ") || "нет операций"));
-      for (const c of row.chains) {
-        lines.push("  "+c.caller+" — "+c.origin+" → "+c.parameter+" ("+c.observations.length+" наблюдений)");
-      }
-    }
-  }
   if (show("counterexamples")) for (const c of counterexamples?.results ?? []) {
     const path = c.steps.map(s => s.operation+"("+JSON.stringify(s.arguments)+")");
     lines.push(c.code+" — "+[c.initial,...path].join(" → "));
@@ -162,7 +199,7 @@ function detailLines(report) {
     if (p.withoutExit.length) lines.push("Нет выхода — "+p.withoutExit.join(", "));
   }
   if (show("reachability")) for (const p of Object.values(reachability?.protocols ?? {})) {
-    if (p.unknown.length) lines.push("Путь не подтверждён — "+p.unknown.join(", "));
+    if (p.unknown.length) lines.push("Путь не подтверждён (unknown) — "+p.unknown.join(", "));
     if (p.unreachable.length) lines.push("Недостижимо — "+p.unreachable.join(", "));
   }
   if (show("complexity") && complexity?.articulations?.length) {
@@ -186,7 +223,8 @@ function detailLines(report) {
 }
 
 const designSummary = {
-  impact: v => "целей " + v.total + ", операций " + v.operations.length + ", сценариев " + v.scenarios.length,
+  impact: v => "обработано целей " + v.processed + "/" + v.total + ", формат " + v.mode +
+    ", операций " + v.operations.length + ", сценариев " + v.scenarios.length,
   complexity: v => "вызовов " + v.calls + ", циклов " + v.cyclic + ", точек сочленения " + v.articulations.length,
   termination: v => "без выхода " + v.withoutExit + ", замкнутых циклов " + v.closedCycles,
   reachability: v => "подтверждено " + v.confirmed + "/" + v.total + ", неизвестно " + v.unknown,

@@ -62,8 +62,12 @@ def summary(report):
         labels = [section["status"]]
         if section.get("reason"):
             labels.append(section["reason"])
+        if name == "impact" and "mode" in section:
+            labels.extend((f"формат {section['mode']}", f"обработано {section['processed']}/{section['total']}"))
         for key in ("total", "withoutExit", "confirmed", "unknown", "covered", "calls", "cyclic", "verified"):
             if key in section:
+                if key == "total" and name == "impact" and "mode" in section:
+                    continue
                 labels.append(f"{key}={section[key]}")
         if "kept" in section:
             labels.append(f"kept={len(section['kept'])}")

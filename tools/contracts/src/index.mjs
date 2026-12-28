@@ -10,6 +10,7 @@ import { exploreBehavior } from "./exploration.mjs";
 import { analyzeBoundaries } from "./boundaries.mjs";
 import { minimizeScenarios } from "./minimize.mjs";
 import { analyzeImpact } from "./impact.mjs";
+export { expandImpact } from "./impact.mjs";
 import { analyzeComplexity } from "./complexity.mjs";
 
 export { compileSpec, analyzeSpec, graphMetrics, runScenarios, assessSensitivity, assessMutations, mutationKinds };

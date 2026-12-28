@@ -55,6 +55,7 @@ console.log(data.order, data.size);
 |---|---|
 | `analysisStages` | Список [этапов](stages.md), входов и примеров |
 | `analyzeImpact(ir, {graphs, targets, scenarios})` | Связь между типами, потоками, вызовами и наблюдениями |
+| `expandImpact(impact, target)` | Подробная строка для цели, включая восстановление из [компактного JSON](../design/impact-compact.md) |
 | `analyzeComplexity(ir, {graphs})` | Сложность графа вызовов и протоколов |
 | `analyzeBoundaries(ir, scenarios, {strong})` | Границы и их покрытие |
 | `exploreBehavior(ir, {boundaries, scenarios, depth, budget, strong})` | Поля `termination`, `reachability`, `counterexamples`, `diagnostics` |

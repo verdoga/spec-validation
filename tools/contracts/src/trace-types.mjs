@@ -6,6 +6,14 @@ const bounds = {
   int64: [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
   uint64: [0, Number.MAX_SAFE_INTEGER],
 };
+
+// Вне точности JSON остаются целые значения int64 и uint64.
+// Здесь нужны только доказанные границы самого типа.
+export function integerRange(name) {
+  if (name === 'safeint') return [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+  if (name === 'uint64') return [0, Infinity];
+  if (name !== 'int64') return bounds[name];
+}
 const numerics = new Set(['float', 'float32', 'float64', 'numeric', 'decimal', 'decimal128']);
 const integer = new Set([...Object.keys(bounds), 'integer', 'safeint']);
 const dates = new Set(['plainDate', 'plainTime', 'utcDateTime', 'offsetDateTime']);
@@ -35,11 +43,18 @@ function constraints(value, spec, path) {
     ? [['minValue', value < spec.minValue], ['maxValue', value > spec.maxValue],
        ['minValueExclusive', value <= spec.minValueExclusive], ['maxValueExclusive', value >= spec.maxValueExclusive]]
     : typeof value === 'string'
-      ? [['minLength', size < spec.minLength], ['maxLength', size > spec.maxLength],
-         ['pattern', spec.pattern !== undefined && !new RegExp(spec.pattern, 'u').test(value)]]
+      ? [['minLength', size < spec.minLength], ['maxLength', size > spec.maxLength]]
       : Array.isArray(value) ? [['minItems', size < spec.minItems], ['maxItems', size > spec.maxItems]] : [];
   for (const [key, failed] of checks) {
     if (failed) return path + ' нарушает ' + key + '=' + spec[key];
+  }
+  if (typeof value === 'string' && spec.pattern !== undefined) {
+    try {
+      if (!new RegExp(spec.pattern, 'u').test(value)) return path + ' нарушает pattern=' + spec.pattern;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return path + ' использует некорректный @pattern';
+    }
   }
 }
 
@@ -122,6 +137,13 @@ export function typeIndex(ir) {
     const item = def?.element ?? arrayType(name);
     if (item) {
       if (!Array.isArray(value)) return bad;
+      if (def?.base) {
+        for (const id of assignable[type]) {
+          const parent = types.get(id);
+          const violation = parent && constraints(value, parent, path);
+          if (violation) return violation;
+        }
+      }
       for (let i = 0; i < value.length; i++) {
         const error = recur(value[i], item, {}, path + '[' + i + ']');
         if (error) return error;
