@@ -318,9 +318,28 @@ test('При обмене рекурсивных параметров выбор
 test('Чрезмерная ширина кортежа по-прежнему исчерпывает бюджет анализа типов', () => {
   const types = [{ id: 'Wide', kind: 'Tuple', elements: Array(100001).fill('int32') }];
   const operations = [{ id: 'read', parameters: [], returns: ['Wide'] }];
-  const condition = { forAll: [{ path: 'result' }, { gt: [{ path: 'item' }, 0] }] };
+  const condition = { and: [true, { forAll: [{ path: 'result' }, { gt: [{ path: 'item' }, 0] }] }] };
   const rules = [{ id: 'limit', kind: 'ensures', owner: 'read', args: [condition] }];
   const report = analyzeBoundaries({ operations, types, rules }, [], { strong: true });
   assert.deepEqual(report.unsupported.map(x => [x.rule, x.reason]), [['limit', 'condition.limit']]);
   assert.deepEqual(report.diagnostics.map(x => x.code), ['condition.limit']);
+  const { kind, threshold, observed, path } = report.diagnostics[0].conditionLimit;
+  assert.equal(kind, 'boundary-work');
+  assert.equal(threshold, 100000);
+  assert.ok(observed > threshold);
+  assert.match(path, /^\$\.and\[1\]/);
+});
+
+test('Глубина поиска источников имеет собственный предел', () => {
+  const operation = { id: 'read', parameters: [{ name: 'flag', type: 'boolean' }], returns: ['void'] };
+  const branch = (value: unknown) => ({ if: [{ path: 'arg.flag' }, value, 0] });
+  const body = branch(branch(branch({ path: 'a' })));
+  let value: unknown = 1;
+  for (let i = 0; i < 45; i++) value = { call: ['copy', value] };
+  const condition = { define: [{ name: 'copy', params: ['a'], body }, { let: ['n', value, { gt: [{ path: 'n' }, 0] }] }] };
+  const rules = [{ id: 'deep-source', kind: 'ensures', owner: 'read', args: [condition] }];
+  const report = analyzeBoundaries({ operations: [operation], types: [], rules });
+  assert.deepEqual(report.diagnostics.map(d => d.conditionLimit), [
+    { kind: 'boundary-depth', threshold: 128, observed: 129, path: '$.define[1].let[2]' },
+  ]);
 });

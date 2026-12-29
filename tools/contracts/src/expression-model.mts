@@ -1,4 +1,5 @@
 import type { Diagnostic } from './model.mjs';
+import type { FixtureValue } from './fixture-values.mjs';
 
 /** Путь остаётся адресом в диагностике. Селектор может содержать *
  *  вместо конкретного индекса при проверке всех элементов коллекции. */
@@ -32,7 +33,10 @@ export interface EqualityTest {
 export interface ExpressionInfo {
   type: string;
   constant?: unknown;
+  // Значение вычислителя, если ответ определён. certain исключает неизвестность.
+  fixed?: { value: FixtureValue; certain: boolean };
   path?: string;
+  inactivePath?: boolean;
   selector?: string;
   event?: string;
   outcome?: string;
@@ -50,6 +54,8 @@ export interface ExpressionInfo {
   element?: ExpressionInfo;
   fields?: Map<string, ExpressionInfo>;
   sources?: Set<ExpressionInfo>;
+  // Общее описание известных ветвей массива для проверки совместимости forEach.
+  sourceShape?: ExpressionInfo;
   branches?: TypeBranches;
   test?: EqualityTest;
   choice?: { test: EqualityTest; yes: ExpressionInfo; no: ExpressionInfo };
@@ -94,6 +100,7 @@ export interface OperationVisit {
 
 /** Анализ границ получает только достижимые специализации выражений. */
 export interface Visitor {
+  atPath?(path: string): void;
   bind(info: ExpressionInfo, source: ExpressionInfo, parts: string[]): ExpressionInfo;
   repeated(seed: ExpressionInfo): ExpressionInfo;
   accumulator(seed: ExpressionInfo): ExpressionInfo;

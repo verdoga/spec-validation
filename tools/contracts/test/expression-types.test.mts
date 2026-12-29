@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { analyzeSpec } from '../src/analysis.mjs';
 import { compileSpec } from '../src/compiler.mjs';
-import { analyzeBoundaries, parseFeature, simulate } from '../src/index.mjs';
+import { analyzeBoundaries, analyzeFormalization, parseFeature, simulate } from '../src/index.mjs';
 import {
   conditionPaths, evaluateCondition, expressionType, validateCondition, validateExpression,
 } from '../src/conditions.mjs';
@@ -98,6 +98,177 @@ test('уточнение типа в if не скрывает ошибки пу�
   check('Batch', size, true, 'condition.type', false);
   check('Batch', size, true, 'condition.type', { is: [value, 'Batch'] });
   check('Batch', size, true, 'condition.type', { is: [path('arg.value.ids'), 'array'] });
+});
+
+test('известные let определяют доступность аргумента в общем условии', () => {
+  const mode = path('mode'), settings = path('arg.settings'), match = { eq: [settings, 'ready'] };
+  const needsSettings = { ne: [mode, 'inspect'] };
+  const guard = { not: { eq: [mode, 'inspect'] } };
+  const shared = { and: [path('arg.enabled'), { implies: [needsSettings, match] }, { if: [guard, match, true] }] };
+  const run = (name: string, value: unknown) => ({ let: ['mode', name, { let: ['options', [name], value] }] });
+  const rules = [
+    ['inspect', run('inspect', shared), false],
+    ['save', run('save', shared), true],
+    ['restore', run('restore', shared), true],
+    ['saveWithoutSettings', run('save', shared), false],
+    ['restoreWithoutSettings', run('restore', shared), false],
+    ['withoutGuard', run('inspect', match), false],
+    ['shadowed', { let: ['mode', 'inspect', run('save', shared)] }, false],
+  ] as const;
+  const ir: Spec = {
+    types: [],
+    operations: rules.map(([id, , settings]) => ({ id, returns: ['void'], parameters: [
+      { name: 'enabled', type: 'boolean' }, ...(settings ? [{ name: 'settings', type: 'string' }] : []),
+    ] })),
+    rules: rules.map(([owner, expr]) => ({ id: owner, owner, kind: 'ensures', args: [expr] })),
+  };
+  const { diagnostics } = analyzeSpec(ir);
+  assert.ok(diagnostics.every(d => d.code === 'condition.path' && d.message.includes('arg.settings')));
+  assert.deepEqual([...new Set(diagnostics.map(d => d.owner))],
+    ['saveWithoutSettings', 'restoreWithoutSettings', 'withoutGuard', 'shadowed']);
+  assert.deepEqual(conditionPaths(rules[0][1]), ['arg.enabled']);
+  assert.deepEqual(conditionPaths(rules[1][1]), ['arg.enabled', 'arg.settings']);
+  assert.equal(evaluateCondition(rules[0][1], { arg: { enabled: true } }), true);
+  assert.equal(evaluateCondition(rules[1][1], { arg: { enabled: true, settings: 'other' } }), false);
+});
+
+test('короткое замыкание оставляет предыдущие операнды, а неизвестность не скрывает путь', () => {
+  const mode = path('mode'), flag = path('arg.flag'), missing = path('arg.missing');
+  const eq = { eq: [mode, 'read'] }, ne = { ne: [mode, 'read'] };
+  const wrap = (body: unknown) => ({ let: ['mode', 'read', body] });
+  const options = { resolvePath: (p: string, mode?: string) => p === 'arg.flag' ? 'boolean' :
+    mode === 'kinds' ? [] : assert.fail('Путь должен быть недостижимым: ' + p) };
+  for (const expression of [
+    wrap({ or: [flag, eq, missing] }),
+    wrap({ not: { and: [flag, ne, missing] } }),
+    wrap({ implies: [{ xor: [eq, true] }, missing] }),
+    { let: ['cfg', { literal: { mode: 'read' } }, { implies: [{ ne: [path('cfg.mode'), 'read'] }, missing] }] },
+  ]) {
+    assert.deepEqual(validateCondition(expression, options), []);
+    assert.ok(!conditionPaths(expression).includes('arg.missing'));
+    assert.equal(evaluateCondition(expression), true);
+  }
+  const nested = { let: ['mode', { let: ['unused', flag, 'read'] }, { if: [ne, missing, flag] }] };
+  assert.deepEqual(validateCondition(nested, options), []);
+  assert.deepEqual(conditionPaths(nested), ['arg.flag']);
+  assert.equal(evaluateCondition(nested, { arg: { flag: true } }), true);
+  assert.equal(evaluateCondition(nested), null);
+  const inactiveCall = { define: [{ name: 'getFlag', params: [], body: missing }, wrap({ if: [ne, { call: ['getFlag'] }, flag] })] };
+  assert.deepEqual(conditionPaths(inactiveCall), ['arg.flag']);
+  const activeCall = { define: [inactiveCall.define[0], wrap({ if: [eq, { call: ['getFlag'] }, flag] })] };
+  assert.deepEqual(conditionPaths(activeCall), ['arg.missing']);
+  for (const expression of [
+    wrap({ or: [missing, eq] }),
+    wrap({ not: { and: [missing, ne] } }),
+    { let: ['mode', flag, { implies: [eq, missing] }] },
+    wrap({ implies: [{ let: ['unused', flag, ne] }, missing] }),
+    { let: ['values', ['read'], { implies: [{ eq: [path('values.1'), 'read'] }, missing] }] },
+    { define: [{ name: 'getFlag', params: [], body: missing },
+      { and: [{ or: [true, { call: ['getFlag'] }] }, { call: ['getFlag'] }] }] },
+  ]) {
+    assert.throws(() => validateCondition(expression, options), /arg\.missing/);
+  }
+  for (const [bad, code] of [
+    [{ unrecognized: missing }, 'condition.operator'],
+    [{ eq: [missing] }, 'condition.arity'],
+    [{ path: 'unbound.field' }, 'condition.path'],
+    [{ path: 'arg.__proto__.field' }, 'condition.path'],
+    [{ not: 'text' }, 'condition.type'],
+  ] as const) {
+    assert.equal(validateCondition(wrap({ implies: [ne, bad] }), options)[0]?.code, code);
+  }
+  let deep: unknown = true;
+  for (let i = 0; i < 65; i++) deep = { not: deep };
+  assert.equal(validateCondition(wrap({ implies: [ne, deep] }), options)[0]?.code, 'condition.limit');
+});
+
+test('проекция значения из if не требует поле недостижимого источника', () => {
+  const expr = { let: ['mode', true, { let: ['selected', { if: [path('mode'), path('arg.active'), path('arg.inactive')] },
+    { exists: path('selected.id') }] }] };
+  const spec = (activeId: boolean): Spec => ({
+    types: [
+      { id: 'Active', kind: 'Model', properties: activeId ? [{ name: 'id', type: 'string' }] : [] },
+      { id: 'Inactive', kind: 'Model', properties: [] },
+    ],
+    operations: [{ id: 'run', returns: ['void'], parameters: [
+      { name: 'active', type: 'Active' }, { name: 'inactive', type: 'Inactive' },
+    ] }],
+    rules: [{ id: 'rule', owner: 'run', kind: 'ensures', args: [expr] }],
+  });
+  assert.deepEqual(analyzeSpec(spec(true)).diagnostics, []);
+  assert.deepEqual(conditionPaths(expr), ['arg.active', 'arg.active.id']);
+  const { diagnostics } = analyzeSpec(spec(false));
+  assert.deepEqual(diagnostics.map(d => d.code), ['condition.path']);
+  assert.match(diagnostics[0].message, /arg\.active\.id/);
+});
+
+test('пропущенная проверка под известной охраной не засчитывается как формализация', () => {
+  const flag = path('arg.enabled');
+  const rule = (owner: string, mode: string, field: string) => ({ id: owner, owner, kind: 'ensures', args: [
+    { let: ['ignored', path('arg.enabled'), { let: ['mode', mode, {
+      implies: [{ ne: [path('mode'), 'inspect'] }, path(field)],
+    }] }] },
+  ] });
+  const tautology = (owner: string, branch: unknown) => ({ id: owner, owner, kind: 'ensures', args: [
+    { let: ['mode', 'inspect', { if: [{ eq: [path('mode'), 'inspect'] }, branch, path('arg.missing')] }] },
+  ] });
+  const ir: Spec = {
+    types: [],
+    operations: ['vacuous', 'identity', 'excludedMiddle', 'effective'].map(id => ({ id, returns: ['void'], parameters: [
+      { name: 'enabled', type: 'boolean' },
+    ] })),
+    rules: [rule('vacuous', 'inspect', 'arg.missing'), tautology('identity', { eq: [flag, flag] }),
+      tautology('excludedMiddle', { or: [flag, { not: flag }] }), rule('effective', 'save', 'arg.enabled')],
+  };
+  const { diagnostics } = analyzeSpec(ir);
+  assert.deepEqual(diagnostics, []);
+  const { operations } = analyzeFormalization(ir, diagnostics);
+  assert.deepEqual(operations.evidence.map(x => x.id), ['effective']);
+  assert.deepEqual(operations.missing.map(x => [x.id, x.reason]),
+    ['vacuous', 'identity', 'excludedMiddle'].map(id => [id, 'no-checkable-rule']));
+});
+
+test('отсутствующий источник не скрывает тип выбранной ветви', async t => {
+  const ir = await compileBranches(t, `
+    enum Sites { next }
+    const values = #{let: #["mode", "take", #{\`if\`: #[#{eq: #[#{path: "mode"}, "take"]},
+      #{path: "arg.values"}, #{path: "arg.context"}]}]};
+    const mapped = #{let: #["mode", "take", #{\`if\`: #[#{eq: #[#{path: "mode"}, "take"]},
+      #{map: #[#{path: "arg.values"}, #{path: "item"}]},
+      #{map: #[#{path: "arg.context"}, #{path: "item"}]}]}]};
+    op take(value: string): void;
+    @call(Sites.next, take, {forEach: typeof values, parameter: take::parameters.value})
+    op run(values: string[]): void;
+    @call(Sites.next, take, {forEach: typeof mapped, parameter: take::parameters.value})
+    op runMapped(values: string[]): void;
+  `);
+  const { data } = analyzeSpec(ir);
+  assert.ok(data.hasDirectedEdge('App.run::parameters.values', 'App.take::parameters.value'));
+  assert.ok(data.hasDirectedEdge('App.runMapped::parameters.values', 'App.take::parameters.value'));
+  const invalid: Spec = {
+    types: [
+      { id: 'Envelope', kind: 'Model', properties: [{ name: 'detail', type: 'Detail' }] },
+      { id: 'Detail', kind: 'Model', properties: [{ name: 'n', type: 'int32' }] },
+      { id: 'OtherEnvelope', kind: 'Model', properties: [{ name: 'detail', type: 'OtherDetail' }] },
+      { id: 'OtherDetail', kind: 'Model', properties: [] },
+    ],
+    operations: [{ id: 'run', returns: ['void'], parameters: [
+      { name: 'n', type: 'int32' }, { name: 'active', type: 'Envelope' }, { name: 'inactive', type: 'OtherEnvelope' },
+    ] }],
+    rules: [],
+  };
+  const choose = (yes: unknown, no: unknown) => ({ if: [path('mode'), yes, no] });
+  const projection = { let: ['row', choose(path('arg.active'), path('arg.inactive')),
+    { let: ['detail', path('row.detail'), path('detail.n')] }] };
+  for (const expression of [
+    choose(path('arg.n'), path('arg.context')),
+    choose(path('arg.n'), { exists: path('arg.context') }),
+    projection,
+    { not: projection },
+  ]) {
+    const rule = { id: 'rule', owner: 'run', kind: 'requires', args: [{ let: ['mode', true, expression] }] };
+    assert.deepEqual(analyzeSpec({ ...invalid, rules: [rule] }).diagnostics.map(d => d.code), ['condition.type']);
+  }
 });
 
 test('у недостижимого обхода записи нет пути элемента, а у варианта-массива он есть', async t => {

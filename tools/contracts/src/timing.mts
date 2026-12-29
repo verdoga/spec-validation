@@ -56,7 +56,10 @@ function needsTrace(expr: unknown) {
 export function checkTiming(rule: Rule, options: ExpressionOptions, report: ReportRule): string[] {
   const [expr] = rule.args;
   const { type, paths, diagnostics } = inspect(expr, options);
-  for (const d of diagnostics) report(rule, d.code, d.path + ' ' + d.message);
+  for (const { code, path, message, conditionLimit } of diagnostics) {
+    if (conditionLimit) report(rule, code, message, 'error', { path, conditionLimit });
+    else report(rule, code, path + ' ' + message);
+  }
   if (!diagnostics.length) {
     if (type !== 'number' && type !== 'dynamic') report(rule, 'condition.type', requirement(rule.kind));
     else {

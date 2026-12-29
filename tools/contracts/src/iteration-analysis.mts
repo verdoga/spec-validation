@@ -35,6 +35,7 @@ export function checkIteration(rule: Rule, context: Context) {
   if (!input) report(rule, 'call.parameter', 'В forEach нужен параметр вызываемой операции');
   const origins = new Map<string, Origin>(), cache = new Map<string, Schema | undefined>();
   const presenceCache = new Map<string, Schema | undefined>();
+  const optionalCache = new Map<string, Schema | undefined>();
   let bad: string | undefined, work = 100000;
 
   // Раскрываем объединения один раз на позицию пути, включая последнюю.
@@ -72,19 +73,19 @@ export function checkIteration(rule: Rule, context: Context) {
     return { ...item, outcome };
   }
 
-  function resolve(path: string, selector: string, outcome?: string, presence = false): Schema | undefined {
+  function resolve(path: string, selector: string, outcome?: string, presence = false, required = true): Schema | undefined {
     const [root, first, ...tail] = selector.split('.');
     let ids: string[] | undefined, parts: string[];
     if (root === 'arg') {
       const field = ops.get(rule.owner)?.parameters.find(p => p.name === first);
       if (!field || field.optional && !presence) return;
       const origin = rule.owner + '::parameters.' + first;
-      origins.set(origin, { origin });
+      if (required) origins.set(origin, { origin });
       ids = [field.type];
       parts = tail;
     } else if (root === 'old' && first === 'data' && snapshot) {
       const origin = rule.owner + '::' + path;
-      origins.set(origin, { origin, path });
+      if (required) origins.set(origin, { origin, path });
       ids = [snapshot.args[0]];
       parts = tail;
     } else {
@@ -96,8 +97,8 @@ export function checkIteration(rule: Rule, context: Context) {
       const history = root === 'history';
       if (!history && repeating(source.args[2])) return;
       const origin = '#' + name;
-      let output = origins.get(origin);
-      if (!output) {
+      let output = required ? origins.get(origin) : undefined;
+      if (required && !output) {
         output = { name, operation: op.id, results: new Set() };
         origins.set(origin, output);
       }
@@ -117,7 +118,7 @@ export function checkIteration(rule: Rule, context: Context) {
       else if (member === 'result') {
         const selected = history ? outcome : after === name ? on : undefined;
         ids = selected === undefined ? op.returns : [selected];
-        for (const id of ids) output.results!.add(id);
+        for (const id of ids) output?.results?.add(id);
       } else return;
     }
     ids = alternatives(ids);
@@ -143,12 +144,12 @@ export function checkIteration(rule: Rule, context: Context) {
     const kinds = new Set(ids.map(base));
     return { type: kinds.size === 1 ? base(ids[0]) : 'dynamic', ids };
   }
-  function schema(path: string, selector = path, outcome?: string, presence = false) {
+  function schema(path: string, selector = path, outcome?: string, presence = false, required = true) {
     const key = projectionKey(selector, outcome);
-    const entries = presence ? presenceCache : cache;
-    if (!entries.has(key)) entries.set(key, resolve(path, selector, outcome, presence));
+    const entries = required ? (presence ? presenceCache : cache) : optionalCache;
+    if (!entries.has(key)) entries.set(key, resolve(path, selector, outcome, presence, required));
     const result = entries.get(key);
-    if (!result) bad ??= path;
+    if (!result && required) bad ??= path;
     return result;
   }
 
@@ -156,16 +157,24 @@ export function checkIteration(rule: Rule, context: Context) {
     refineFilter,
     // Результат ещё не доступен в forEach. Проверяем его даже без родителя.
     skipPath: skipPath && ((path, selector) => selector.startsWith('arg.') && skipPath(path, selector)),
-    resolvePath: (path, mode, selector, outcome) => mode === 'record' ? false : schema(path, selector, outcome)?.type,
+    resolvePath(path, mode, selector, outcome) {
+      if (mode === 'record') return false;
+      const result = schema(path, selector, outcome, false, mode !== 'kinds');
+      return result?.type ?? (mode === 'kinds' ? [] : undefined);
+    },
     resolvePresence: (path, _, selector, outcome) => schema(path, selector, outcome, true)?.type,
     presentInBranch: iterationPresence(ops, rule, typeof after === 'string' ? lookup(after) : undefined),
     validState: () => false, validEvent: () => false,
   };
-  const { info, diagnostics }: {info: ExpressionInfo; diagnostics: {message: string}[]} =
-    inspect(collectionExpr(forEach), options);
+  const { info, diagnostics } = inspect(collectionExpr(forEach), options);
   const collection = (message: string) => report(rule, 'call.collection', 'В forEach ' + message);
+  const limits = diagnostics.filter(d => d.conditionLimit);
+  for (const { code, path, message, conditionLimit } of limits) {
+    report(rule, code, 'В forEach — ' + message, 'error', { path, conditionLimit });
+  }
   if (work < 0) return collection('превышен лимит проверки типов');
   if (bad) return collection('недоступен путь ' + bad);
+  if (limits.length) return;
   if (diagnostics.length) return collection(diagnostics[0].message);
   if (info.unchecked) return;
   if (info.type !== 'array') return collection('нужен обязательный массив');
@@ -175,10 +184,12 @@ export function checkIteration(rule: Rule, context: Context) {
   // проекции либо литералами. Общее подвыражение не разворачиваем без меры.
   function compatible(value: ExpressionInfo | undefined, expected: string, depth = 0): boolean {
     if (!value || depth > 64 || --work < 0) return false;
+    value = value.sourceShape ?? value;
     const matches = (item: ExpressionInfo | undefined, type = expected) => compatible(item, type, depth + 1);
     if (value.sources) return [...value.sources].every(x => matches(x));
     if (value.unchecked) return true;
-    if (value.path) return !!schema(value.path, value.selector, value.outcome, value.present)?.ids?.every(id => accepts(expected, id));
+    if (value.path) return !!schema(value.path, value.selector, value.outcome, value.present, !value.inactivePath)
+      ?.ids?.every(id => accepts(expected, id));
     if (expected === 'unknown') return true;
     if (value.constant !== undefined) return !mismatch(value.constant, expected);
     const def = types.get(expected);
@@ -200,12 +211,13 @@ export function checkIteration(rule: Rule, context: Context) {
     return value.type !== 'dynamic' && value.type === base(expected);
   }
 
-  const arrays = info.sources ? [...info.sources] : [info];
+  const source = info.sourceShape ?? info;
+  const arrays = source.sources ? [...source.sources] : [source];
   const elements = new Set<string>();
   let valid = true;
   for (const array of arrays) {
     if (array.path) {
-      const ids = schema(array.path, array.selector, array.outcome, array.present)?.ids;
+      const ids = schema(array.path, array.selector, array.outcome, array.present, !array.inactivePath)?.ids;
       if (!ids?.length) return collection('нужен путь к массиву');
       for (const id of ids) {
         const type = types.get(id);

@@ -11,6 +11,28 @@ const unknownUnderNegation = (expr: unknown, context?: Parameters<typeof check>[
   assert.equal(check({ not: expr }, context), null);
 };
 
+test('Статическая проверка указывает достигнутый предел и первый непроверенный фрагмент', () => {
+  const limit = (expr: unknown) => validateExpression(expr).find(d => d.code === 'condition.limit')?.conditionLimit;
+  const nested = (depth: number): unknown => depth ? { not: nested(depth - 1) } : true;
+  assert.deepEqual(validateExpression(nested(64)), []);
+  assert.deepEqual(limit(nested(65)), { kind: 'depth', threshold: 64, observed: 65, path: '$' + '.not'.repeat(65) });
+  assert.deepEqual(validateExpression(Array(2046).fill(true)), []);
+  assert.deepEqual(limit(Array(2047).fill(true)), { kind: 'nodes', threshold: 2048, observed: 2048, path: '$[2046]' });
+
+  const params = Array.from({ length: 65 }, (_, i) => 'p' + i);
+  const definition = (params: string[]) => ({ define: [{ name: 'f', params, body: true }, true] });
+  assert.deepEqual(validateExpression(definition(params.slice(1))), []);
+  const [parameters] = validateExpression(definition(params));
+  assert.equal(parameters.path, '$');
+  assert.deepEqual(parameters.conditionLimit, { kind: 'parameters', threshold: 64, observed: 65, path: '$.define[0].params' });
+
+  const body = { and: Array(1000).fill(true) };
+  const repeat = (n: number) => ({ define: [{ name: 'f', params: ['p'], body },
+    { and: Array.from({ length: n }, () => ({ call: ['f', true] })) }] });
+  assert.deepEqual(validateExpression(repeat(98)), []);
+  assert.deepEqual(limit(repeat(99)), { kind: 'work', threshold: 100000, observed: 100000, path: '$.define[0].body.and[699]' });
+});
+
 test('unique, contains и subset сопоставляют глубокие значения по общему ключу', () => {
   const item = { a: 2, b: ['x', null] }, same = { b: ['x', null], a: 2 }, other = { a: 2, b: [null, 'x'] };
   const ctx = { arg: { x: [item, same], y: [same, other] } };

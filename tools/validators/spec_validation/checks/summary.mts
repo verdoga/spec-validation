@@ -23,10 +23,12 @@ interface FormalizationGroup {
   covered: number;
   total: number;
   percent: number | null;
-  missing: { id: string; source?: Source }[];
+  missing: { id: string; source?: Source; reason?: string; dependsOn?: string[] }[];
   exempt: { id: string; reason: string }[];
+  unchecked?: { id: string; rule: string }[];
   missingCount?: number;
   exemptCount?: number;
+  uncheckedCount?: number;
 }
 
 interface Detection {
@@ -163,10 +165,17 @@ function* formalizationLines(report: NonNullable<ContractReport["formalization"]
     const rate = group.percent === null ? "нет требований" : percent(group.percent);
     const missing = group.missingCount ?? group.missing.length;
     const exempt = group.exemptCount ?? group.exempt.length;
-    yield `Формализация, ${name} — ${group.covered}/${group.total} (${rate}), пропущено ${missing}, исключено ${exempt}`;
+    const unchecked = group.uncheckedCount ?? group.unchecked?.length ?? 0;
+    const pending = unchecked ? `, не проверено ${unchecked}` : "";
+    yield `Формализация, ${name} — ${group.covered}/${group.total} (${rate}), пропущено ${missing}, исключено ${exempt}${pending}`;
     for (const item of group.exempt.slice(0, 5)) yield `  Исключение ${item.id} — ${item.reason}`;
-    for (const item of group.missing.slice(0, 5)) yield `  Нет правила ${item.id} ${location(item.source)}`;
-    if (missing > 5 || exempt > 5) yield "  Все записи — --format json";
+    for (const item of group.missing.slice(0, 5)) {
+      const label = item.dependsOn?.length ? "Правила отклонены у "
+        : item.reason === "no-checkable-rule" ? "Нет применимого правила у " : "Нет правила у ";
+      yield `  ${label}${item.id} ${location(item.source)}`;
+    }
+    for (const item of group.unchecked?.slice(0, 5) ?? []) yield `  Не проверено ${item.id} — предел анализа правила ${item.rule}`;
+    if (missing > 5 || exempt > 5 || unchecked > 5) yield "  Все записи — --format json";
   }
 }
 

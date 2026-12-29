@@ -20,13 +20,22 @@ export interface UncheckedPath {
   dependsOn: string[];
 }
 
+export interface ConditionLimit {
+  kind: "nodes" | "depth" | "work" | "parameters" | "boundary-work" | "boundary-depth";
+  threshold: number;
+  observed: number;
+  path: string;
+}
+
 export interface Diagnostic {
   code: string;
   severity: "error" | "warning";
   message: string;
   source?: DiagnosticLocation;
   id?: string;
+  dependsOn?: string[];
   path?: string;
+  conditionLimit?: ConditionLimit;
   owner?: string;
   rule?: string;
   otherRule?: string;

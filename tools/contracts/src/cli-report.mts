@@ -37,16 +37,19 @@ function mutationReport(console: Console, report: MutationReport, details: boole
 function formalizationReport(console: Console, report: Formalization) {
   if (report.status !== "evaluated") return console.log("Формализация — " + report.reason);
   for (const [key, name] of [["operations", "операции"], ["models", "модели"], ["properties", "свойства"]] as const) {
-    const { covered, total, percent, missing, exempt } = report[key];
+    const { covered, total, percent, missing, exempt, unchecked = [] } = report[key];
     const rate = percent === null ? "нет требований" : percent.toFixed(2) + "%";
     console.log("Формализация, " + name + " — " + covered + "/" + total + " (" + rate +
-      "), пропущено " + missing.length + ", исключено " + exempt.length);
+      "), пропущено " + missing.length + ", исключено " + exempt.length +
+      (unchecked.length ? ", не проверено " + unchecked.length : ""));
     for (const { id, reason } of exempt.slice(0, 5)) console.log("  Исключение " + id + " — " + reason);
-    for (const { id, source } of missing.slice(0, 5)) {
+    for (const { id, source, reason, dependsOn } of missing.slice(0, 5)) {
       const location = source ? [source.file, source.line, source.column].join(":") : "";
-      console.log("  Нет правила " + id + " " + location);
+      const label = dependsOn?.length ? "Правила отклонены у " : reason === "no-checkable-rule" ? "Нет применимого правила у " : "Нет правила у ";
+      console.log("  " + label + id + " " + location);
     }
-    if (missing.length > 5 || exempt.length > 5) console.log("  Все записи — --format json");
+    for (const { id, rule } of unchecked.slice(0, 5)) console.log("  Не проверено " + id + " — предел анализа правила " + rule);
+    if (missing.length > 5 || exempt.length > 5 || unchecked.length > 5) console.log("  Все записи — --format json");
   }
 }
 
@@ -332,9 +335,10 @@ function formalizationSummary(report: Formalization) {
   const brief = counts(report);
   if (report.status !== "evaluated") return brief;
   function group(section: FormalizationSection) {
-    const {missing, exempt} = section;
+    const {missing, exempt, unchecked} = section;
     return {...counts(section), missing: missing.slice(0,5), exempt: exempt.slice(0,5),
-      missingCount: missing.length, exemptCount: exempt.length};
+      missingCount: missing.length, exemptCount: exempt.length,
+      ...(unchecked && {unchecked: unchecked.slice(0,5), uncheckedCount: unchecked.length})};
   }
   return {...brief, operations:group(report.operations), models:group(report.models), properties:group(report.properties)};
 }
@@ -355,8 +359,10 @@ function bridgeSummary(report: ValidationReport) {
   return {
     ok, stage, strong, metrics:graphCounts, coverage:coverageCounts,
     skipped:report.skipped, skipReasons:report.skipReasons,
-    diagnostics: diagnostics.map(({severity, code, message, source, owner, uncheckedPaths, stage, phase, timeoutSeconds}) =>
-      ({severity, code, message, source, owner, uncheckedCount:uncheckedPaths?.length, stage, phase, timeoutSeconds})),
+    diagnostics: diagnostics.map(({severity, code, message, source, owner, id, dependsOn, conditionLimit,
+      uncheckedPaths, stage, phase, timeoutSeconds}) =>
+      ({severity, code, message, source, owner, id, dependsOn, conditionLimit, uncheckedCount:uncheckedPaths?.length,
+        stage, phase, timeoutSeconds})),
     cache: report.cache && counts(report.cache),
     gherkin: report.gherkin && counts(report.gherkin),
     sensitivity: counts(report.sensitivity),

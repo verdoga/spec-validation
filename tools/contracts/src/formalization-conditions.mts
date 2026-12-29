@@ -14,7 +14,7 @@ const strict = new Set(['add', 'sub', 'mul', 'div', 'mod', 'round', 'trunc', 'fi
 const zero = (x: unknown) => x === 0 || own(x, 'literal') && x.literal === 0;
 
 /** Вызывается для условия, уже проверенного validateCondition. */
-export function possibleAnswers(expr: unknown) {
+export function possibleAnswers(expr: unknown, fixedTruths: WeakMap<object, boolean | null>) {
   const meter = budget();
 
   // Соседние P и not(P) исключают один из ответов даже в длинном списке.
@@ -33,6 +33,8 @@ export function possibleAnswers(expr: unknown) {
   function answers(x: unknown, vars: Scope, functions: Scope): number {
     if (typeof x === 'boolean') return x ? yes : no;
     if (x === null || typeof x !== 'object') return both;
+    const fixed = fixedTruths.get(x);
+    if (typeof fixed === 'boolean') return fixed ? yes : no;
     const run = (child: unknown) => answers(child, vars, functions);
     if (Array.isArray(x)) return x.every(run) ? both : 0;
     const [op] = Object.keys(x), a = (x as Record<string, unknown>)[op];

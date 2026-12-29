@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -210,4 +210,100 @@ test('неуместная охрана одного перехода не от�
     rules: [rule, { id: 'check', kind: 'ensures', owner: 'run', args: [{ path: 'result' }] }] };
   const info = analyzeFormalization(ir, [{ severity: 'error', rule: rule.id, code: 'condition.contradiction' }]);
   assert.equal(info.operations.evidence[0].rule, 'check');
+});
+
+test('Ошибки связываются только с точными отклонёнными правилами операции', async t => {
+  const root = await fixture(t, `
+    @requires(#{path: "arg.missing"}) @reads("x", #{path: "arg.unrelated"}) op one():void;
+    @requires(#{path: "arg.first"}) @ensures(#{path: "arg.second"}) op multiple():void;
+    @requires(#{gt: #[1]}) op malformed():void;
+    @requires(#{path: "arg.missing"}) @ensures(#{path: "result"}) op covered():boolean;
+    @requires(true) @reads("x", #{path: "arg.unrelated"}) op inapplicable():void;
+    op absent():void;`);
+  const report = await runValidation({ root, stage: 'formalization', requireFormalization: true });
+  assert.equal(report.ok, false);
+  const { evidence, missing } = report.formalization.operations;
+  assert.deepEqual(ids(evidence), ['Demo.covered']);
+  const causeMessages = new Map(report.diagnostics.map(d => [d.id, d.message]));
+  const dependsOn = (id: string) => {
+    const row = missing.find(item => item.id === 'Demo.' + id);
+    const diagnostic = report.diagnostics.find(d => d.code === 'formalization.missing' && d.operation === row.id);
+    assert.deepEqual(diagnostic.dependsOn, row.dependsOn);
+    return row.dependsOn?.map(cause => causeMessages.get(cause)).sort();
+  };
+  assert.deepEqual(dependsOn('one'), ['Demo.one — Неизвестный путь arg.missing']);
+  assert.deepEqual(dependsOn('multiple'), ['Demo.multiple — Неизвестный путь arg.first', 'Demo.multiple — Неизвестный путь arg.second']);
+  assert.deepEqual(dependsOn('malformed'), ['Demo.malformed — $ Неверное количество операндов gt']);
+  assert.equal(dependsOn('inapplicable'), undefined);
+  assert.equal(dependsOn('absent'), undefined);
+  assert.equal(missing.find(item => item.id === 'Demo.absent').reason, 'no-rule');
+  assert.equal(missing.find(item => item.id === 'Demo.inapplicable').reason, 'no-checkable-rule');
+});
+
+test('Предел сохраняется в строгом отчёте, формализации, JSON и тексте', async t => {
+  const deep = '#{not: '.repeat(65) + 'true' + '}'.repeat(65);
+  const timing = '#{add: #[0, '.repeat(65) + '1' + ']}'.repeat(65);
+  const root = await fixture(t, `
+    const limited = ${deep};
+    @requires(limited) op unchecked():void;
+    @requires(limited) @ensures(#{path: "result"}) op covered():boolean;
+    @timeout(${timing}) op timed():void;
+    @invariant(limited) model Base { }
+    model Derived extends Base { @invariant(limited) field: boolean; }
+    @requires(#{path: "arg.flag"}) op use(flag:boolean):Derived;
+    op absent():void;`);
+  const report = await runValidation({ root, stage: 'strong' });
+  assert.equal(report.ok, false);
+  const { operations, models, properties } = report.formalization;
+  assert.equal(operations.total, 5);
+  assert.equal(operations.covered, 2);
+  assert.deepEqual(ids(operations.missing), ['Demo.absent']);
+  assert.deepEqual(ids(operations.unchecked), ['Demo.timed', 'Demo.unchecked']);
+  assert.deepEqual(ids(models.unchecked), ['Demo.Base', 'Demo.Derived']);
+  assert.deepEqual(ids(properties.unchecked), ['Demo.Derived.field']);
+  assert.deepEqual(report.diagnostics.filter(d => d.code === 'formalization.missing').map(d => d.operation), ['Demo.absent']);
+  for (const { id, rule, dependsOn } of operations.unchecked) {
+    const issues = report.diagnostics.filter(d => d.code === 'condition.limit' && d.owner === id);
+    const paths = id === 'Demo.timed' ? [0, 1].map(i => '$' + '.add[1]'.repeat(64) + '.add[' + i + ']')
+      : ['$' + '.not'.repeat(65)];
+    assert.ok(issues.every(issue => issue.rule === rule));
+    assert.deepEqual(dependsOn, issues.map(issue => issue.id));
+    assert.deepEqual(issues.map(issue => issue.conditionLimit), paths.map(path => ({ kind: 'depth', threshold: 64, observed: 65, path })));
+  }
+  const command = (...extra: string[]) => spawnSync(process.execPath, [cli, '--root', root,
+    '--stage', 'strong', ...extra], { encoding: 'utf8', timeout: 30000 });
+  const json = command('--format', 'json');
+  assert.equal(json.status, 1, json.stderr);
+  assert.deepEqual(JSON.parse(json.stdout).diagnostics, JSON.parse(JSON.stringify(report.diagnostics)));
+  const text = command();
+  assert.equal(text.status, 1, text.stderr);
+  assert.match(text.stdout, /Не проверено Demo\.unchecked — предел анализа правила/);
+  assert.match(text.stderr, /condition\.limit.*глубина, порог 64, обнаружено 65, фрагмент \$\.not/);
+
+  const prepare = await runValidation({ root, prepare: join(root, 'model.cache') });
+  assert.equal(prepare.ok, false);
+  assert.equal(prepare.cache, undefined);
+  assert.deepEqual(await readdir(root), ['main.tsp']);
+});
+
+test('Предел проверки forEach сохраняет причину без ошибки об отсутствующем правиле', async t => {
+  const array = '#{`if`: #[true, '.repeat(65) + '#[1]' + ', #[0]]}'.repeat(65);
+  const root = await fixture(t, `
+    enum Site { item }
+    @formalizationException("Сторонний обработчик") op save(n:int32):void;
+    const items = ${array};
+    @call(Site.item, save, {forEach:typeof items, parameter:save::parameters.n}) op run():void;`);
+  const report = await runValidation({ root, stage: 'formalization', requireFormalization: true });
+  assert.equal(report.ok, false);
+  const paths = [0, 1, 2].map(i => '$' + '.if[1]'.repeat(64) + '.if[' + i + ']');
+  paths.push('$' + '.if[1]'.repeat(63) + '.if[2][0]');
+  assert.deepEqual(report.diagnostics.map(d => d.code), paths.map(() => 'condition.limit'));
+  const [diagnostic] = report.diagnostics;
+  assert.equal(diagnostic.owner, 'Demo.run');
+  assert.match(diagnostic.message, /В forEach/);
+  assert.deepEqual(report.diagnostics.map(d => d.conditionLimit), paths.map(path => ({ kind: 'depth', threshold: 64,
+    observed: 65, path })));
+  assert.deepEqual(report.formalization.operations.missing, []);
+  assert.deepEqual(report.formalization.operations.unchecked.map(row => [row.id, row.rule, row.dependsOn]),
+    [['Demo.run', diagnostic.rule, report.diagnostics.map(d => d.id)]]);
 });

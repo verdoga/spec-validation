@@ -12,6 +12,7 @@ import { checkSequences } from './sequence-analysis.mjs';
 import { pathAnalysis } from './analysis-paths.mjs';
 import { checkParentFlow, parentFlow } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
+import { behavioralRule } from './formalization.mjs';
 
 import type { ExpressionOptions, SkipPath } from './expression-model.mjs';
 import type { Constraints, Diagnostic, Operation, ReportRule, Rule, Spec, SpecType,
@@ -221,6 +222,7 @@ export function analyzeSpec(ir: Spec): Analysis {
   const index = typeIndex(ir);
   const { types, accepts, known, mismatch, properties, flowTypes } = index;
   const report: ReportRule = (r, code, message, severity = 'error', details = {}) => diagnostics.push({
+    ...(severity === 'error' && behavioralRule(r) && { id: 'rule-error:' + (diagnostics.length + 1) }),
     ...details, severity, code, message: r.owner + ' — ' + message, owner: r.owner, rule: r.id, source: r.source,
   });
   const missingOwners = new Map<Rule, SkipPath>();
@@ -501,7 +503,7 @@ export function analyzeSpec(ir: Spec): Analysis {
         },
         validType: name => ['number', 'array', 'object'].includes(name) || !!known(name),
       };
-      const issues: Pick<Diagnostic, 'code' | 'message' | 'path'>[] = policy ? [] : analyzeCondition(expr, options);
+      const issues = policy ? [] : analyzeCondition(expr, options);
       const paths = policy ? checkTiming(r, options, report) : conditionPaths(expr);
       const clauses = contextByOwner.get(owner);
       if (!issues.length && valid && ['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow'].includes(kind) && clauses?.length) {
@@ -509,7 +511,10 @@ export function analyzeSpec(ir: Spec): Analysis {
         if (gap) issues.push(gap);
       }
       valid &&= !issues.length && diagnostics.length === before;
-      for (const diag of issues) report(r, diag.code, diag.path + ' ' + diag.message);
+      for (const { code, path, message, conditionLimit } of issues) {
+        if (conditionLimit) report(r, code, message, 'error', { path, conditionLimit });
+        else report(r, code, path + ' ' + message);
+      }
       const target = kind === 'call' ? key(owner, a) : owner;
       for (const g of [behavior, data]) {
         if (policy) {

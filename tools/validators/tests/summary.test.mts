@@ -174,6 +174,27 @@ test("Формализация ограничивает примеры пять�
   assert.match(compact.message, /Все записи — --format json/);
 });
 
+test("Общая сводка различает предел, отклонённое правило и отсутствие", async t => {
+  const root = directory(t);
+  const limited = '#{not: '.repeat(65) + 'true' + '}'.repeat(65);
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+using Spec;
+namespace Example;
+@requires(${limited}) op unchecked():void;
+@requires(#{path:"arg.unknown"}) op rejected():void;
+@requires(true) op inapplicable():void;
+op absent():void;`);
+  const { compact } = await compareFormats(t, root, { stage: "formalization", requireFormalization: true });
+  assert.equal(compact.ok, false);
+  assert.match(compact.message, /пропущено 3, исключено 0, не проверено 1/);
+  assert.match(compact.message, /Не проверено Example\.unchecked — предел анализа правила/);
+  assert.match(compact.message, /condition\.limit.*порог 64, обнаружено 65, фрагмент \$\.not/);
+  assert.match(compact.message, /Правила отклонены у Example\.rejected/);
+  assert.match(compact.message, /Нет применимого правила у Example\.inapplicable/);
+  assert.match(compact.message, /Нет правила у Example\.absent/);
+  assert.doesNotMatch(compact.message, /formalization\.missing.*Example\.unchecked/);
+});
+
 test("Большая сводка UTF-8 задаёт байтовое смещение перед глубоко вложенным JSON", async t => {
   const root = directory(t);
   const path = join(root, "report.json");

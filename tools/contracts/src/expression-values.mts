@@ -1,5 +1,6 @@
 import { compareNumbers, isNumeric, numberKey, numberSize } from './exact.mjs';
 import { fixtureType, isOpaque, type FixtureValue } from './fixture-values.mjs';
+import type { ConditionLimit } from './model.mjs';
 
 export const unknown = Symbol('нет наблюдения'), missing = Symbol('нет поля');
 export type Primitive = null | string | number | boolean;
@@ -14,6 +15,14 @@ export const own = <K extends string>(x: unknown, key: K): x is Record<K, unknow
 export const valueType = (x: unknown) => x === null ? 'null' : Array.isArray(x) ? 'array' :
   isNumeric(x) ? 'number' : isOpaque(x) ? 'opaque' : typeof x;
 export const issue = (code: string, path: string, message: string) => ({ code, path, message, severity: 'error' as const });
+
+export function limitIssue(kind: ConditionLimit['kind'], threshold: number, observed: number, path: string) {
+  const label = { nodes: 'число узлов', depth: 'глубина', work: 'число шагов проверки', parameters: 'число параметров функции',
+    'boundary-work': 'число шагов проверки типов граничных значений',
+    'boundary-depth': 'глубина поиска источников граничных значений' }[kind];
+  const message = 'Предел анализа — ' + label + ', порог ' + threshold + ', обнаружено ' + observed + ', фрагмент ' + path;
+  return { ...issue('condition.limit', path, message), conditionLimit: { kind, threshold, observed, path } };
+}
 
 export const roots = new Set(('arg result state old new vars steps event index time ' +
   'self parent history iteration').split(' '));

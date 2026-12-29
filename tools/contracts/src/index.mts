@@ -45,7 +45,7 @@ import type { SensitivityReport, MutationReport } from "./mutation-model.mjs";
 export { skipCatalog, skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
 export type { Analysis, GraphMetrics, ProtocolMetrics } from "./analysis.mjs";
 export type { CompileOptions } from "./compiler.mjs";
-export type { CompiledSpec, Diagnostic, Operation, Parameter, Rule, SourceLocation, Spec, SpecType } from "./model.mjs";
+export type { CompiledSpec, ConditionLimit, Diagnostic, Operation, Parameter, Rule, SourceLocation, Spec, SpecType } from "./model.mjs";
 export type { AnalysisStage, GraphStage, Stage } from "./stages.mjs";
 export type { CacheOptions, ProjectOptions, ValidationOptions, ValidationThresholds } from "./pipeline-options.mjs";
 export type { ExportedGraphs, GraphName, ReportFormat, Skipped, ValidationMetrics, ValidationReport } from "./validation-report.mjs";
@@ -213,9 +213,10 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
     const report = !ir || blocker === "compile-error" ? skipped("compile-error") : analyzeFormalization(ir, diagnostics);
     result.formalization = {required: opts.requireFormalization, ...report};
     if (opts.requireFormalization && report.status === "evaluated") {
-      for (const {id, source, reason} of report.operations.missing) {
+      for (const {id, source, reason, dependsOn} of report.operations.missing) {
         diagnostics.push({severity: "error", code: "formalization.missing", operation: id, source, reason,
-          message: id + " — нет проверяемого поведенческого правила или обоснованного исключения"});
+          ...(dependsOn && {dependsOn}), message: id + (dependsOn ? " — проверяемые правила исключены из зачёта из-за ошибок"
+            : " — нет проверяемого поведенческого правила или обоснованного исключения")});
       }
     }
   }

@@ -1,8 +1,13 @@
-import { issue, own, primitive, record, roots, validName, validPath, valueType } from './expression-values.mjs';
+import {
+  and, bool, budget, issue, limitIssue, negate, or, own, primitive, read, record, roots, unknown, validName,
+  validPath, valueType, type Budget, type Truth,
+} from './expression-values.mjs';
 import {
   allowed, bindingNames, checkSignature, historyOps, operands, operation, orderOps, stateOps, temporalOps,
 } from './expression-operators.mjs';
-import { array, branchResult, common, dynamic, equality, selectValue, typeBranches, typeResolver } from './expression-types.mjs';
+import {
+  array, branchResult, common, dynamic, equality, selectedType, selectValue, typeBranches, typeResolver,
+} from './expression-types.mjs';
 
 import type {
   ExpressionInfo, ExpressionOptions, Inspection, PathGuard, TypeBranches, Visitor,
@@ -34,39 +39,120 @@ interface Scope {
   guards?: Guard[];
   facts?: Fact[];
   unreachable?: Guard[];
+  inactive?: boolean;
 }
 
-export function inspect(expr: unknown, options: ExpressionOptions = {}, predicate = false, visitor?: Visitor): Inspection {
+type Fixed = NonNullable<ExpressionInfo['fixed']>;
+const known = (info?: ExpressionInfo) => info?.fixed?.certain ? info.fixed.value : undefined;
+const withFixed = (info: ExpressionInfo, fixed?: Fixed) => info.fixed === fixed ? info : { ...info, fixed };
+
+function fixedResult(op: string, inputs: ExpressionInfo[], logical: Truth, meter: Budget): Fixed | undefined {
+  const [left, right] = inputs;
+  const a = left?.fixed, b = right?.fixed;
+  switch (op) {
+    case 'eq': case 'ne': {
+      if (!a || !b) return;
+      const same = meter.equal(a.value, b.value);
+      if (same !== unknown) return { value: op === 'eq' ? same : !same, certain: a.certain && b.certain };
+      return;
+    }
+    case 'not': {
+      const value = negate(a?.value);
+      if (a && value !== unknown) return { value, certain: a.certain };
+      return;
+    }
+    case 'xor':
+      if (a && b && bool(a.value) !== unknown && bool(b.value) !== unknown) {
+        return { value: a.value !== b.value, certain: a.certain && b.certain };
+      }
+      return;
+    case 'implies': {
+      const definite = or(negate(known(left)), known(right));
+      if (definite !== unknown) return { value: definite, certain: true };
+      const value = or(negate(a?.value), b?.value);
+      if (value !== unknown) return { value, certain: false };
+      return;
+    }
+    case 'and': case 'or': {
+      if (logical !== unknown) return { value: logical, certain: true };
+      const all = op === 'and', combine = all ? and : or;
+      const value = inputs.reduce<Truth>((answer, input) => combine(answer, input.fixed?.value), all);
+      if (value !== unknown) return { value, certain: false };
+      return;
+    }
+    case 'if': {
+      if (!a || typeof a.value !== 'boolean') return;
+      const selected = inputs[a.value ? 1 : 2].fixed;
+      if (selected) return { ...selected, certain: a.certain && selected.certain };
+    }
+  }
+}
+
+export function inspect(expr: unknown, options: ExpressionOptions = {}, predicate = false, visitor?: Visitor,
+    fixedTruths?: WeakMap<object, boolean | null>): Inspection {
   const diagnostics: Inspection['diagnostics'] = [], paths = new Set<string>();
-  const { project, element, result } = typeResolver(options.resolvePath, paths, options.skipPath, options.variantPath);
+  let observedPaths = paths;
+  const collectPath = (path: string) => observedPaths.add(path);
+  const live = typeResolver(options.resolvePath, collectPath, options.skipPath, options.variantPath);
+  const inactive = typeResolver(options.resolvePath, undefined, undefined, options.variantPath, 'kinds');
+  const meter = budget();
   // Проверка наличия и чтение значения могут по-разному разрешать один
   // и тот же путь. У каждой проекции свой кеш, список путей общий.
   const presence = options.resolvePresence
-    ? typeResolver(options.resolvePresence, paths, options.skipPath, options.variantPath).project : project;
-  let nodes = 2048, work = 100000;
+    ? typeResolver(options.resolvePresence, collectPath, options.skipPath, options.variantPath).project : live.project;
+  const nodeThreshold = 2048, workThreshold = 100000, depthThreshold = 64;
+  let nodes = nodeThreshold, work = workThreshold;
   // При сборе границ интересны только достижимые специализации тела
   // функции. Синтаксис и типы проверяются и при первом общем обходе.
   let suppressed = 0;
+  let activePath = '$';
   function check(x: unknown, path: string, depth: number, scope: Scope, literal = false, expanded = false,
-      readPath = project): ExpressionInfo {
+      readPresence = false): ExpressionInfo {
+    if (!visitor?.atPath) {
+      const info = inspectNode(x, path, depth, scope, literal, expanded, readPresence);
+      if (fixedTruths && !literal && record(x)) {
+        const value = info.fixed?.value, previous = fixedTruths.get(x);
+        // Один объект дерева может встретиться в разных областях видимости.
+        fixedTruths.set(x, typeof value === 'boolean' && (previous === undefined || previous === value) ? value : null);
+      }
+      return info;
+    }
+    const parent = activePath;
+    visitor.atPath(activePath = path);
+    try {
+      return inspectNode(x, path, depth, scope, literal, expanded, readPresence);
+    } finally {
+      visitor.atPath(activePath = parent);
+    }
+  }
+  function inspectNode(x: unknown, path: string, depth: number, scope: Scope, literal: boolean, expanded: boolean,
+      readPresence: boolean): ExpressionInfo {
     const before = diagnostics.length;
+    const { project, element, result } = scope.inactive ? inactive : live;
+    const readPath = readPresence && !scope.inactive ? presence : project;
     const fail = (message: string, code = 'condition.shape') => {
       diagnostics.push(issue(code, path, message));
       return dynamic;
     };
-    if (!expanded && --nodes <= 0 || --work <= 0 || depth > 64) {
-      return fail('Превышен размер или глубина условия', 'condition.limit');
+    const limit = !expanded && --nodes <= 0 ? limitIssue('nodes', nodeThreshold, nodeThreshold - nodes, path)
+      : --work <= 0 ? limitIssue('work', workThreshold, workThreshold - work, path)
+      : depth > depthThreshold ? limitIssue('depth', depthThreshold, depth, path) : undefined;
+    if (limit) {
+      diagnostics.push(limit);
+      return dynamic;
     }
     if (primitive(x)) {
       if (typeof x === 'number' && !Number.isFinite(x)) fail('Ожидалось конечное число');
-      return { type: valueType(x), constant: x };
+      return { type: valueType(x), constant: x, fixed: meter.fits(x) ? { value: x, certain: true } : undefined };
     }
     const child = (v: unknown, suffix: string, binding = scope, raw = literal) =>
       check(v, path + suffix, depth + 1, binding, raw, expanded);
     if (Array.isArray(x)) {
       const items: ExpressionInfo[] = [];
       for (let i = 0; i < x.length && nodes > 0 && work > 0; i++) items.push(child(x[i], '[' + i + ']'));
-      return array(common(items), items);
+      const value = items.map(known);
+      const fixed = items.length === x.length && meter.fits(value) ? { value, certain: true } : undefined;
+      return withFixed(array(common(items), items), fixed);
     }
     if (!record(x)) return fail('Ожидалось выражение JSON');
     const keys = Object.keys(x);
@@ -76,7 +162,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
         if (nodes <= 0 || work <= 0) break;
         fields.set(key, child(x[key], '.' + key));
       }
-      return { type: 'object', fields };
+      return { type: 'object', fields, fixed: meter.fits(x) ? { value: x, certain: true } : undefined };
     }
     if (keys.length !== 1) return fail('Ожидался один оператор');
     const [op] = keys, value = x[op];
@@ -100,7 +186,15 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
         const test = scope.facts.findLast(f => f.variable === selected && f.equal);
         if (test) guards = [...guards ?? [], { joined: true, field: test.field, value: test.value }];
       }
-      const current = selected ? readPath(selected, parts, fail, guards) : readPath(source(value), [], fail, guards);
+      const projected = selected ? readPath(selected, parts, fail, guards) : readPath(source(value), [], fail, guards);
+      // Факты от предыдущего операнда and уточняют тип, но этот операнд
+      // мог вычислиться в unknown. Доказательство берём из самого let.
+      let fixed = variable?.fixed;
+      if (fixed && parts.length) {
+        const nested = read(fixed.value, parts.join('.'), false);
+        fixed = meter.fits(nested) ? { ...fixed, value: nested } : undefined;
+      }
+      const current = withFixed(projected, fixed);
       const info = visitor && selected && !suppressed ? visitor.bind(current, selected, parts) : current;
       // Даже в недостижимой ветви проверяем адрес по исходной схеме.
       // У независимой локальной константы тип не зависит от этой схемы.
@@ -117,7 +211,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     if (stateOps.has(op)) {
       if (!validPath(value) || !value.includes('.')) return invalid();
       if (options.validState && !options.validState(value)) return fail('Неизвестное состояние ' + value, 'condition.path');
-      paths.add('state.' + value.slice(0, value.lastIndexOf('.')));
+      if (!scope.inactive) collectPath('state.' + value.slice(0, value.lastIndexOf('.')));
       return { type: 'boolean' };
     }
     if (historyOps.has(op)) {
@@ -129,8 +223,12 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     if (op === 'let') {
       if (!Array.isArray(value) || value.length !== 3) return arity();
       if (!validName(value[0])) return invalid();
-      const vars = new Map(scope.vars).set(value[0], child(value[1], '.let[1]'));
-      return child(value[2], '.let[2]', { ...scope, vars });
+      const bound = child(value[1], '.let[1]');
+      // Тело выполняется только после того, как вычислитель получил значение привязки.
+      const local = bound.fixed && !bound.fixed.certain ? withFixed(bound, { ...bound.fixed, certain: true }) : bound;
+      const vars = new Map(scope.vars).set(value[0], local);
+      const body = child(value[2], '.let[2]', { ...scope, vars });
+      return body.fixed?.certain && !bound.fixed?.certain ? withFixed(body, { ...body.fixed, certain: false }) : body;
     }
     if (op === 'define') {
       if (!Array.isArray(value) || value.length !== 2) return arity();
@@ -138,7 +236,10 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       if (!record(def) || !['name', 'params', 'body'].every(key => Object.hasOwn(def, key)) || !Array.isArray(def.params) ||
           Object.keys(def).length !== 3) return fail('Ожидалось описание функции с name, params и body');
       const { name, body } = def;
-      if (def.params.length > 64) return fail('Слишком много параметров функции', 'condition.limit');
+      if (def.params.length > 64) {
+        diagnostics.push({ ...limitIssue('parameters', 64, def.params.length, path + '.define[0].params'), path });
+        return dynamic;
+      }
       if (!validName(name)) return invalid();
       const params = bindingNames(def.params);
       if (!params) return invalid();
@@ -148,11 +249,19 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       // Имена берём из места объявления. Схема arg и result зависит от
       // записи в месте вызова. Неиспользуемое тело проверяем в месте объявления.
       let initial: Scope | undefined;
+      const preparedPaths = new Set<string>();
       function prepare(caller: Scope) {
         initial = caller;
+        // Предварительный обход проверяет тело, даже если вызов не состоится.
+        const outerPaths = observedPaths;
+        observedPaths = preparedPaths;
         suppressed++;
-        fn.returns = fn.apply([], false, caller);
-        suppressed--;
+        try {
+          fn.returns = fn.apply([], false, caller);
+        } finally {
+          suppressed--;
+          observedPaths = outerPaths;
+        }
       }
       function apply(inputs: ExpressionInfo[], repeat: boolean, caller: Scope = nested): ExpressionInfo {
         if (fn.active) {
@@ -169,15 +278,20 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
           if (diagnostics.length !== before) return dynamic;
         }
         const { position, event, unreachable = nested.unreachable } = caller;
+        const inactive = caller.inactive || nested.inactive;
         const same = position === nested.position && event === nested.event;
         if (repeat && !fn.params.length && !visitor &&
-            (!options.resolvePath || position === initial?.position && event === initial?.event)) return fn.returns;
+            inactive === initial?.inactive &&
+            (!options.resolvePath || position === initial?.position && event === initial?.event)) {
+          for (const path of preparedPaths) collectPath(path);
+          return fn.returns;
+        }
         fn.active = true;
         const vars = new Map(scope.vars);
         if (visitor && fn.recursive && !suppressed) {
           fn.inputs = inputs.map(visitor.repeated);
         }
-        fn.params.forEach((key, i) => vars.set(key, fn.inputs?.[i] ?? inputs[i] ?? dynamic));
+        fn.params.forEach((key, i) => vars.set(key, withFixed(fn.inputs?.[i] ?? inputs[i] ?? dynamic)));
         // При смене типа параметра повторно проверяем достижимость ветвей
         // is в том же бюджете. Рекурсивное ребро не раскрываем.
         let type;
@@ -185,7 +299,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
           fn.changed = false;
           const guards = same ? nested.guards : nested.guards?.filter(g => g.variable);
           type = check(body, path + '.define[0].body', depth + 1,
-            { ...nested, vars, unreachable, guards, position, event }, false, expanded || repeat);
+            { ...nested, vars, unreachable, inactive, guards, position, event }, false, expanded || repeat);
         } while (fn.changed && diagnostics.length === before);
         fn.inputs = undefined;
         fn.active = false;
@@ -207,7 +321,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
         const arg: unknown = Object.hasOwn(value, i) ? value[i] : undefined;
         inputs.push(child(arg, '.call[' + i + ']'));
       }
-      return diagnostics.length !== before ? dynamic : fn.apply(inputs, true, scope);
+      return diagnostics.length !== before ? dynamic : withFixed(fn.apply(inputs, true, scope));
     }
 
     const parsed = operands(op, value, fail);
@@ -215,6 +329,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     const { args, unary, names } = parsed;
     const inputs: ExpressionInfo[] = [];
     let branches: TypeBranches | undefined, accumulator: ExpressionInfo | undefined;
+    let logical: Truth = op === 'and' ? true : op === 'or' ? false : unknown;
     for (let i = 0; i < args.length && nodes > 0 && work > 0; i++) {
       let binding = scope, index = i;
       const test = i && (op === 'if' || op === 'implies' ? inputs[0].test : op === 'and' && inputs[i - 1].test);
@@ -238,32 +353,41 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       if (names && i === args.length - 1 && Array.isArray(value)) {
         // Два обхода одного filter могут получить один объект описания
         // элемента. Их локальные переменные обозначают разные значения.
-        const item = { ...element(inputs[0]), binding: {} };
+        const item = { ...element(inputs[0]), fixed: undefined, binding: {} };
         const vars = new Map(scope.vars).set(names[0],
           visitor && !suppressed ? visitor.bind(item, inputs[0], ['*']) : item);
         if (names.length === 2) {
           accumulator = visitor && !suppressed ? visitor.accumulator(inputs[1]) : inputs[1];
-          vars.set(names[1], accumulator);
+          vars.set(names[1], withFixed(accumulator));
         }
         binding = { ...scope, vars };
         index = value.length - 1;
       }
-      if (binding.unreachable) suppressed++;
+      const condition = known(inputs[0]);
+      if ((i > 0 && (op === 'if' && condition === (i === 2) || op === 'implies' && condition === false)) ||
+          op === 'and' && logical === false || op === 'or' && logical === true) {
+        binding = { ...binding, inactive: true };
+      }
+      const skipVisit = binding.unreachable || binding.inactive;
+      if (skipVisit) suppressed++;
       if (temporalOps.has(op)) {
         binding = { ...binding, position: {}, event: undefined, guards: binding.guards?.filter(g => g.variable) };
       }
       const suffix = '.' + op + (unary ? '' : '[' + index + ']');
       // Условие может доказать наличие поля для прямого чтения в ветви if.
-      const present = op === 'if' && i > 0 && !scope.position && options.presentInBranch?.(args[0], i === 1, args[i]);
-      const read = op === 'exists' || op === 'absent' || present ? presence : project;
-      let input = check(args[i], path + suffix, depth + 1, binding, false, expanded, read);
+      const present = op === 'if' && i > 0 && !scope.position && !binding.inactive &&
+        options.presentInBranch?.(args[0], i === 1, args[i]);
+      const readPresence = op === 'exists' || op === 'absent' || !!present;
+      let input = check(args[i], path + suffix, depth + 1, binding, false, expanded, readPresence);
       if (present) input = { ...input, present };
       while (visitor && accumulator && !suppressed && diagnostics.length === before &&
              visitor.advance(accumulator, input)) {
         input = check(args[i], path + suffix, depth + 1, binding, false, true);
       }
-      inputs.push(input);
-      if (binding.unreachable) suppressed--;
+      inputs.push(op === 'if' && i > 0 && binding.inactive ? { ...input, inactivePath: true } : input);
+      if (op === 'and') logical = and(logical, known(input));
+      if (op === 'or') logical = or(logical, known(input));
+      if (skipVisit) suppressed--;
       if (op === 'if' && !i && own(args[0], 'is') && args[0].is) branches = inputs[0].branches;
     }
     if (inputs.length !== args.length || diagnostics.length !== before) return dynamic;
@@ -286,10 +410,14 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     if (op === 'is' && (inputs[0].type !== 'dynamic' || options.resolvePath && !scope.unreachable)) {
       return { type, branches: typeBranches(args, inputs, scope.facts, options.resolvePath) };
     }
-    if (op === 'filter' && names && options.refineFilter && diagnostics.length === before) {
+    if (op === 'filter' && names && options.refineFilter && !scope.inactive && diagnostics.length === before) {
       return array(options.refineFilter(element(inputs[0]), names[0], args[1], wrong));
     }
     let info = branches ? branchResult(branches, inputs) : result(op, type, inputs, args, wrong);
+    const condition = known(inputs[0]);
+    if (op === 'if' && typeof condition === 'boolean') {
+      info = selectedType(info, inputs[condition ? 1 : 2]);
+    }
     if (options.variantPath && (!scope.unreachable || scope.position)) {
       if (op === 'eq') {
         const test = equality(args, inputs, scope.vars);
@@ -304,9 +432,10 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       }
     }
     if (visitor && !suppressed && !diagnostics.length) {
-      return visitor.operation({ op, expr: x, path, args, inputs, info, branches, accumulator, shifted: !!scope.position });
+      info = visitor.operation({ op, expr: x, path, args, inputs, info, branches, accumulator, shifted: !!scope.position });
     }
-    return info;
+    const fixed = fixedResult(op, inputs, logical, meter);
+    return withFixed(info, fixed);
   }
   const info = check(expr, '$', 0, { vars: new Map(), functions: new Map() });
   const { type } = info;

@@ -370,8 +370,10 @@ async function restore(next: ReadRow): Promise<PreparedData> {
   const structural = await metric("structural"), data = await metric("data"), behavior = await metric("behavior");
   const operationAliases = await dictionary("operationAliases", string);
   const protocols = await dictionary("protocols", protocolMetrics);
+  const limit = (v: unknown) => object(v) && string(v.kind) && count(v.threshold) && count(v.observed) && string(v.path);
   const diagnostic = (v: unknown): v is Diagnostic => object(v) && string(v.code) && string(v.message) &&
-    (v.severity === "error" || v.severity === "warning");
+    (v.severity === "error" || v.severity === "warning") && (v.conditionLimit === undefined || limit(v.conditionLimit)) &&
+    (v.dependsOn === undefined || Array.isArray(v.dependsOn) && v.dependsOn.every(string));
   const ir: Spec = {
     operationAliases,
     operations: await list("operations", (v): v is Operation =>

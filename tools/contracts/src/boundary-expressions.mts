@@ -1,6 +1,6 @@
 import { inspect } from './expression-check.mjs';
 import { restrictVariants } from './expression-types.mjs';
-import { record } from './expression-values.mjs';
+import { limitIssue, record } from './expression-values.mjs';
 import { historyOps, operation } from './expression-operators.mjs';
 import { arrayType, type TypeIndex } from './trace-types.mjs';
 import { sitePath } from './iterations.mjs';
@@ -53,7 +53,7 @@ export interface Comparison {
   alternatives: Shape[];
 }
 
-type Pending = Omit<Comparison, 'alternatives'> & { inputs: Set<DomainInfo | undefined> };
+type Pending = Omit<Comparison, 'alternatives'> & { expressionPath: string; inputs: Set<DomainInfo | undefined> };
 export interface Analysis extends Inspection { comparisons: Comparison[] }
 
 function isComparison(op: string): op is keyof typeof reverse {
@@ -129,7 +129,16 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
     return { operation, snapshot, sites, parameters, cache: new Map<string, Shape[]>() };
   }
   const contexts = new Map<string, ReturnType<typeof context>>();
+  const workThreshold = 100000, depthThreshold = 128;
   let work: number;
+  let currentPath: string;
+  let limit: ReturnType<typeof limitIssue> | undefined;
+  function spend(cost = 1) {
+    work -= cost;
+    if (work >= 0) return true;
+    limit ??= limitIssue('boundary-work', workThreshold, workThreshold - work, currentPath);
+    return false;
+  }
 
   function family(info: Shape): string {
     if (info.measure === 'value') return 'number';
@@ -185,7 +194,7 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
         const ids = variants(original.type);
         const current = restricted?.length ? new Set(ids) : undefined;
         for (const id of current ?? ids) {
-          if (--work < 0) return [];
+          if (!spend()) return [];
           if (!last && seen.has(id)) continue;
           seen.add(id);
           const schema = types.get(id);
@@ -199,7 +208,7 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
           if (property) result.push({ ...property, owner: id });
           else if (schema?.kind === 'Tuple') {
             if (key === '*') {
-              if ((work -= schema.elements.length) < 0) return [];
+              if (!spend(schema.elements.length)) return [];
               for (const type of schema.elements) result.push({ type });
             } else if (position(key) && schema.elements[Number(key)]) result.push({ type: schema.elements[Number(key)] });
           } else if (element && (schema?.kind === 'Record' || key === '*' || position(key))) {
@@ -260,8 +269,12 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
   // пути рекурсии, не переиспользуем.
   function select(info: DomainInfo | undefined, parts: string[], depth = 0,
       walk: Walk = { cache: new Map(), active: new Set(), repeats: 0 }): Shape[] {
-    if (!info || --work < 0) return [];
-    if (depth > 128) { work = -1; return []; }
+    if (!info || !spend()) return [];
+    if (depth > depthThreshold) {
+      limit ??= limitIssue('boundary-depth', depthThreshold, depth, currentPath);
+      work = -1;
+      return [];
+    }
     const key = JSON.stringify(parts), cache = walk.cache.get(info);
     const known = cache?.get(key);
     // При более длинном префиксе проверяем предел глубины заново.
@@ -276,12 +289,13 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
     return known?.values ?? values;
   }
   function expand(info: DomainInfo, parts: string[], depth: number, walk: Walk): Shape[] {
+    if (info.inactivePath) return [];
     const next = (source: DomainInfo | undefined, tail = parts) => select(source, tail, depth + 1, walk);
     const union = (choices: Iterable<DomainInfo>, tail?: string[]) => {
       const result = new Set<Shape>();
       for (const choice of choices) {
         const values = next(choice, tail);
-        if ((work -= values.length) < 0) return [];
+        if (!spend(values.length)) return [];
         for (const value of values) result.add(value);
       }
       return [...result];
@@ -334,7 +348,7 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
   function widen(seed: DomainInfo, seen = new Map<DomainInfo, DomainInfo>()): DomainInfo {
     const cached = seen.get(seed);
     if (cached) return cached;
-    if (--work < 0) return seed;
+    if (!spend()) return seed;
     let item = seed;
     if (seed.type === 'number') item = { type: 'number', domains: [shape(discrete(seed) ? integer : numeric)] };
     if (seed.type === 'array') item = { type: 'array', accumulator: true, element: seed.element,
@@ -358,8 +372,9 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
   }
 
   return function analyze(expr: unknown): Analysis {
-    work = 100000;
-    const spend = (cost = 1) => (work -= cost) >= 0;
+    work = workThreshold;
+    currentPath = '$';
+    limit = undefined;
     const found = new Map<string, Pending>();
     function visit({ op, expr, path, args, inputs, info, branches, accumulator, shifted }: DomainVisit): DomainInfo {
       if (isComparison(op)) {
@@ -374,7 +389,7 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
           if (!comparison) {
             const threshold = thresholdOf(args[1 - i], spend);
             if (threshold === undefined) continue;
-            comparison = { expr, pointer, path: name, side: i, threshold: threshold ?? undefined, shifted,
+            comparison = { expr, pointer, expressionPath: path, path: name, side: i, threshold: threshold ?? undefined, shifted,
               measure: side.path ? 'value' : 'items', operator: i ? reverse[op] : op, inputs: new Set() };
             found.set(pointer, comparison);
           }
@@ -422,10 +437,11 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
       }
       return info;
     }
-    const visitor: Visitor = { bind, repeated, advance, accumulator, operation: visit };
+    const visitor: Visitor = { atPath: path => { currentPath = path; }, bind, repeated, advance, accumulator, operation: visit };
     const result: Inspection = inspect(expr, { resolvePath, variantPath: true }, true, visitor);
     const comparisons: Comparison[] = [];
-    for (const { inputs, ...comparison } of found.values()) {
+    for (const { inputs, expressionPath, ...comparison } of found.values()) {
+      currentPath = expressionPath;
       const choices = [...inputs].flatMap(domains);
       const alternatives = [...new Set(choices.filter(x => x.measure === comparison.measure))];
       const sources = new Map<string, BoundaryInput>();
@@ -447,8 +463,7 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
       }
       comparisons.push({ ...comparison, alternatives });
     }
-    if (work < 0) result.diagnostics.push({ code: 'condition.limit', path: '$',
-      severity: 'error', message: 'Превышен лимит проверки типов граничных значений' });
+    if (limit) result.diagnostics.push(limit);
     return { ...result, comparisons };
   };
 }

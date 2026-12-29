@@ -108,6 +108,27 @@ export function branchResult({ yes, no }: TypeBranches, [, left, right]: Express
   const kinds = [...new Set([left, right].flatMap(x => x.checked ?? [x.type]))];
   return { ...value, checked: kinds };
 }
+
+/** Известные источники нужны для проверки схемы, тип значения даёт выбранная ветвь. */
+export function selectedType(summary: ExpressionInfo, selected: ExpressionInfo): ExpressionInfo {
+  if (!summary.sources) {
+    return summary !== selected && summary.type === 'array' && selected.type === 'array'
+      ? { ...selected, sourceShape: summary } : selected;
+  }
+  const { type, kinds, checked, excluded, noArray } = selected;
+  return { ...summary, type, kinds, checked, excluded, noArray };
+}
+
+function projectedType(values: ExpressionInfo[]) {
+  const summary = common(values);
+  const active = values.filter(value => !value.inactivePath);
+  if (active.length === values.length) return summary;
+  return active.length ? selectedType(summary, common(active)) : { ...summary, inactivePath: true };
+}
+
+const keepInactive = (source: ExpressionInfo, value: ExpressionInfo) => source.inactivePath && !value.inactivePath
+  ? { ...value, inactivePath: true } : value;
+
 // Поля и позиции, которые задал сам оператор, известны полностью.
 // Литералы и словари остаются открытыми для проверки отсутствия ключа.
 export const object = (fields: Record<string, ExpressionInfo>): ExpressionInfo =>
@@ -117,11 +138,15 @@ const tuple = (element: ExpressionInfo | undefined, items?: ExpressionInfo[]): E
 
 export function common(types: ExpressionInfo[], limit = { left: 2048 }, depth = 0): ExpressionInfo {
   if ((limit.left -= types.length) < 0 || depth > 64) return dynamic;
+  if (types.some(x => x.inactivePath && x.kinds?.length === 0)) {
+    const known = types.filter(x => !x.inactivePath || x.kinds?.length !== 0);
+    if (known.length) types = known;
+  }
   const first = types[0];
   if (!first || types.some(x => x.type !== first.type)) return dynamic;
   if (types.every(x => x === first || first.path && first.path === x.path &&
     first.selector === x.selector && first.outcome === x.outcome && first.event === x.event &&
-    first.binding === x.binding)) return first;
+    first.binding === x.binding && first.inactivePath === x.inactivePath)) return first;
   if (types.some(x => x.path || x.sources)) {
     const sources = new Set<ExpressionInfo>();
     for (const x of types) for (const source of x.sources ?? [x]) {
@@ -161,10 +186,15 @@ export const projectionKey = (selector: string, outcome?: string) =>
 
 // Для списка путей и автономных обработчиков сохраняем индекс 0. Анализатору
 // схемы отдельно передаём шаблон, где * отличает любой элемент от первого.
-export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<string>,
-    skipPath?: SkipPath, variantPath?: boolean) {
+export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: ((path: string) => void) | undefined,
+    skipPath?: SkipPath, variantPath?: boolean, mode?: 'kinds') {
   // Одинаковый путь в разных операциях может иметь разные типы.
   const caches = new Map<string | undefined, Map<string, ExpressionInfo>>();
+  const inactiveCaches = new Map<string | undefined, Map<string, ExpressionInfo>>();
+  function read(path: string, optional: boolean, selector: string, outcome?: string, guards?: PathGuard[], event?: string) {
+    const value = resolvePath?.(path, optional ? 'kinds' : undefined, selector, outcome, guards, event);
+    return resolved(optional && Array.isArray(value) && value.length === 1 ? value[0] : value);
+  }
   // Уточнения is относятся к префиксам исходного пути даже после let,
   // вызова функции или добавления неявного индекса элемента.
   function pathGuards(source: ExpressionInfo, tail: number) {
@@ -175,7 +205,8 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
   const extend = (source: ExpressionInfo, tail: string, count: number, selector = tail): ExpressionInfo => ({
     type: 'dynamic',
     path: source.path + '.' + tail, selector: (source.selector ?? source.path) + '.' + selector,
-    event: source.event, outcome: source.outcome, guards: pathGuards(source, count), ...(source.unchecked && { unchecked: true }),
+    event: source.event, outcome: source.outcome, guards: pathGuards(source, count),
+    inactivePath: source.inactivePath, ...(source.unchecked && { unchecked: true }),
   });
   function project(source: ExpressionInfo, parts: string[] = [], fail?: ExpressionFailure,
       guards?: PathGuard[]): ExpressionInfo {
@@ -190,7 +221,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
           const test = guards?.find(g => g.joined);
           const applicable: ExpressionInfo[] = [];
           for (const item of sources) {
-            if (!item.path || item.unchecked) continue;
+            if (!item.path || item.unchecked || item.inactivePath) continue;
             const ids = resolvePath?.(item.path, 'probe', item.selector, item.outcome,
               test ? [...item.guards ?? [], { field: test.field, value: test.value, equal: true, tail: 0 }] : item.guards, item.event);
             if (test && Array.isArray(ids) && ids.length) applicable.push(item);
@@ -199,7 +230,13 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
           if (applicable.length) sources = applicable;
           if (models.size > 1) guards = [...guards ?? [], { tail: parts.length - i, models }];
         }
-        return common(sources.map(x => project(x, parts.slice(i), fail, guards)));
+        const tail = parts.slice(i);
+        const projected = sources.map(source => {
+          const input = keepInactive(current, source);
+          const failure = input.inactivePath && !mode ? () => dynamic : fail;
+          return keepInactive(input, project(input, tail, failure, guards));
+        });
+        return projectedType(projected);
       }
       if (current.path) {
         current = extend(current, parts.slice(i).join('.'), parts.length - i);
@@ -214,31 +251,32 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
       }
       current = current.fields?.get(name) ?? (index ? current.items?.[Number(name)] ?? current.element : undefined) ?? dynamic;
     }
-    if (!current.path) return current;
+    if (!current.path) return keepInactive(source, current);
     const { path, selector = path, outcome, event } = current;
+    const inactivePath = !!mode || !!current.inactivePath;
     const binding = current.binding ?? source.binding ?? (source.selector?.includes('.*') ? source : undefined);
     // Кеш схемы общий, но непроверенные вхождения показываем по отдельности.
-    if (event === undefined && skipPath?.(path, selector)) {
-      paths.add(path);
+    if (!inactivePath && event === undefined && skipPath?.(path, selector)) {
+      collectPath?.(path);
       return { path, selector, outcome, type: 'dynamic', unchecked: true };
     }
     // У ссылки на само значение, в том числе в let и параметре функции,
     // уже есть уточнённый тип. Общая схема пути шире него.
-    if (current.checked) return current;
+    if (current.checked) return inactivePath ? { ...current, inactivePath } : current;
+    if (!inactivePath) collectPath?.(path);
     // Ограничения конкретной ветви не должны попадать в общий кеш пути.
     if (current.guards?.length) guards = guards?.length ? [...guards, ...current.guards] : current.guards;
     if (guards?.length) {
-      paths.add(path);
-      return { path, selector, outcome, event, guards, binding,
-        ...resolved(resolvePath?.(path, undefined, selector, outcome, guards, event)) };
+      return { path, selector, outcome, event, guards, binding, inactivePath,
+        ...read(path, inactivePath, selector, outcome, guards, event) };
     }
-    let cache = caches.get(event);
-    if (!cache) caches.set(event, cache = new Map());
+    const byEvent = inactivePath ? inactiveCaches : caches;
+    let cache = byEvent.get(event);
+    if (!cache) byEvent.set(event, cache = new Map());
     const key = projectionKey(selector, outcome);
     let value = cache.get(key);
     if (!value) {
-      paths.add(path);
-      value = { path, selector, outcome, event, ...resolved(resolvePath?.(path, undefined, selector, outcome, undefined, event)) };
+      value = { path, selector, outcome, event, inactivePath, ...read(path, inactivePath, selector, outcome, undefined, event) };
       cache.set(key, value);
     }
     return binding ? { ...value, binding } : value;
@@ -260,19 +298,19 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
     // Явные индексы и поля по-прежнему проверяются через project.
     if (source.noArray) return dynamic;
     if (source.sources) {
-      const item = common(collectionSources(source).map(element));
-      return source.joined && item.sources ? { ...item, joined: true } : item;
+      const item = projectedType(collectionSources(source).map(element));
+      return keepInactive(source, source.joined && item.sources ? { ...item, joined: true } : item);
     }
-    return source.path ? wildcard(source) : source.element ?? dynamic;
+    return source.path ? wildcard(source) : keepInactive(source, source.element ?? dynamic);
   }
 
   function recordValue(source: ExpressionInfo): ExpressionInfo {
-    if (source.sources) return common(collectionSources(source).map(recordValue));
+    if (source.sources) return keepInactive(source, projectedType(collectionSources(source).map(recordValue)));
     if (source.path && !source.unchecked &&
         resolvePath?.(source.path, 'record', source.selector, source.outcome, pathGuards(source, 0), source.event) === true) {
       return project(wildcard(source));
     }
-    return dynamic;
+    return keepInactive(source, dynamic);
   }
 
   function result(op: string, type: string, inputs: ExpressionInfo[], args: unknown[],
