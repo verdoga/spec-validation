@@ -1,11 +1,21 @@
 {
   "name": "@spec-validation/validators",
+  "version": "0.1.0",
   "private": true,
+  "type": "module",
+  "bin": {
+    "spec-validate": "./validate.mjs"
+  },
   "engines": { "node": "^22.18.0 || >=24.11.0" },
+  "files": ["validate.mjs", "spec_validation"],
   "scripts": {
-    "test": "python3 -B -m unittest discover -s tests"
+    "prepare": "tsc && node -e \"require('node:fs').chmodSync('validate.mjs', 0o755 & ~process.umask())\"",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run prepare && node --check validate.mjs",
+    "test": "tsc && node --test \"tests/*.test.mts\""
   },
   "dependencies": {
+    "@spec-validation/contracts": "file:../contracts",
     "@typespec/compiler": "1.19.0",
     "ajv": "8.21.0"
   }

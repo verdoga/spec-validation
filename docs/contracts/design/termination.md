@@ -45,4 +45,4 @@ node tools/contracts/src/cli.mjs --root /path/to/project --stage termination --f
 При самостоятельном запуске `termination.no-exit` обозначает риск по графу.
 В [контрпримеры](counterexamples.md) попадают только подтверждённые состояния.
 
-[Все проверки](README.md) · [Реализация](../../../tools/contracts/src/termination.mjs)
+[Все проверки](README.md) · [Протоколы](../decorators/protocol.md)

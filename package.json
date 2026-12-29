@@ -4,8 +4,13 @@
   "workspaces": ["tools/*"],
   "scripts": {
     "contracts": "node tools/contracts/src/cli.mjs",
-    "validate": "python3 tools/validators/validate.py",
+    "validate": "node tools/validators/validate.mjs",
     "test": "npm test --workspaces --if-present",
-    "build": "npm run build --workspaces --if-present"
+    "build": "npm run build --workspaces --if-present && npm rebuild --ignore-scripts @spec-validation/contracts @spec-validation/validators",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "22.18.12",
+    "typescript": "5.9.3"
   }
 }

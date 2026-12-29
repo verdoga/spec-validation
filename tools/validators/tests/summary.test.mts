@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { fstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Writable } from "node:stream";
+import { test, type TestContext } from "node:test";
+import { check } from "../spec_validation/checks/contract-runner.mjs";
+import { summary } from "../spec_validation/checks/summary.mjs";
+import { writeResults, type Result } from "../spec_validation/cli.mjs";
+import type { ContractOptions, Timeouts } from "../spec_validation/plan.mjs";
+import { runNode, temporaryDirectory, TimedOut } from "../spec_validation/process.mjs";
+
+const cli = join(import.meta.dirname, "../validate.mjs");
+const examples = join(import.meta.dirname, "../../contracts/examples");
+const success = { code: 0, stdout: "", stderr: "" };
+
+function directory(t: TestContext): string {
+  const temp = temporaryDirectory();
+  t.after(temp.close);
+  return temp.path;
+}
+
+async function render(result: Result, path: string): Promise<string> {
+  const chunks: Buffer[] = [];
+  const output = new Writable({
+    write(chunk: Buffer, _encoding, done) { chunks.push(chunk); done(); },
+  });
+  await writeResults(result.ok, [result], path, output);
+  return Buffer.concat(chunks).toString();
+}
+
+async function compareFormats(t: TestContext, root: string, options: ContractOptions) {
+  const full = await check(root, options);
+  const compact = await check(root, options, true);
+  assert.equal(compact.ok, full.ok);
+  assert.equal(compact.message, full.message);
+  const path = join(directory(t), "contracts.json");
+  const streamed = await check(root, options, false, {}, path);
+  assert.ok(streamed.reportOffset, streamed.message);
+  assert.equal(streamed.report, undefined);
+  assert.deepEqual(JSON.parse(await render(streamed, path)), { ok: full.ok, results: [full] });
+  return { full, compact };
+}
+
+test("Диагностики специализаций объединяются только при совпадении причины и координат", () => {
+  function owner(name: string, line: number, count: number) {
+    return {
+      owner: name, severity: "error", code: "rule.owner",
+      source: { file: "service.tsp", line, column: 7 },
+      message: name + " — Неизвестная операция",
+      uncheckedPaths: Array(count).fill({ path: "arg.id", status: "unchecked" }),
+    };
+  }
+  const items = [owner("save<A>", 3, 2), owner("save<B>", 3, 1), owner("save<A>", 9, 0)];
+  const other = { severity: "error", code: "condition.type", message: "Нужен массив" };
+  const full = summary({ ok: false, diagnostics: [...items, other] });
+  assert.equal(full, [
+    "Покрытие не оценивалось",
+    "error rule.owner service.tsp:3:7 Неизвестная операция. Специализаций 2, пример — save<A>. Непроверенных путей 3",
+    "error rule.owner service.tsp:9:7 save<A> — Неизвестная операция",
+    "error condition.type Нужен массив",
+  ].join("\n"));
+  const compact = items.map(({ uncheckedPaths, ...item }) => ({ ...item, uncheckedCount: uncheckedPaths.length }));
+  assert.equal(summary({ ok: false, diagnostics: [...compact, other] }), full);
+});
+
+test("Проценты округляются до чётной сотой только на точной двоичной середине", () => {
+  const fraction = (covered: number) => ({
+    covered, total: 4000, percent: 100 * covered / 4000, missing: [], exempt: [],
+  });
+  const text = summary({
+    ok: true,
+    formalization: { status: "evaluated", operations: fraction(1), models: fraction(5), properties: fraction(25) },
+    mutations: {
+      status: "evaluated", detected: 15, total: 4000, percent: 100 * 15 / 4000,
+      survived: 3985, untested: 0, skipped: 0, replays: 4000, budget: 4000, truncated: false,
+      byKind: {}, results: [],
+    },
+  });
+  assert.deepEqual(text.match(/\d+\.\d+%/g), ["0.03%", "0.12%", "0.62%", "0.38%"]);
+});
+
+test("Группировка одинакова в трёх форматах и сохраняет обе ошибки в JSON", async t => {
+  const root = directory(t);
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+@Spec.invariant(#{exists:#{path:"self.noSuchField"}})
+model Row<T> { value:T; }
+alias Text = Row<string>;
+alias Flag = Row<boolean>;`);
+  const { full } = await compareFormats(t, root, { stage: "check" });
+  assert.equal(full.ok, false);
+  const diagnostics = full.report?.diagnostics;
+  assert.ok(Array.isArray(diagnostics));
+  assert.equal(diagnostics.length, 2);
+  assert.equal(full.message.match(/condition\.path/g)?.length, 1);
+  assert.match(full.message, /main\.tsp:2:1 .*Специализаций 2, пример — Row</);
+});
+
+test("В strong сводка опускает точки границ, полный отчёт сохраняет их и изменения набора", async t => {
+  const { full, compact } = await compareFormats(t, join(examples, "approval"), {
+    stage: "strong", strong: true, skip: ["require-formalization"], overrides: ["stage"],
+  });
+  assert.ok(full.ok, full.message);
+  const points = full.report?.boundaries;
+  const counts = compact.report?.boundaries;
+  assert.ok(points && typeof points === "object" && "points" in points && Array.isArray(points.points) && points.points.length);
+  assert.ok(counts && typeof counts === "object" && !("points" in counts));
+  assert.match(full.message, /Изменены настройки набора — stage/);
+  assert.match(full.message, /Мутации \(evaluated\) — обнаружено 12\/12 \(100\.00%\)/);
+  assert.match(full.message, /verified=True, kept=3/);
+});
+
+test("Формализация ограничивает примеры пятью, оставляя полные счётчики и диагностики", async t => {
+  const root = directory(t);
+  const source = ['import "@spec-validation/contracts";', "using Spec;", "namespace Example;"];
+  for (let i = 0; i < 7; i++) {
+    source.push(`op read${i}(): void;`, `@formalizationException("Причина ${i}") op external${i}(): void;`);
+  }
+  writeFileSync(join(root, "main.tsp"), source.join("\n"));
+  const { compact } = await compareFormats(t, root, { requireFormalization: true, specOnly: true });
+  assert.equal(compact.ok, false);
+  assert.match(compact.message, /пропущено 7, исключено 7/);
+  assert.equal(compact.message.match(/formalization\.missing/g)?.length, 7);
+  assert.equal(compact.message.match(/Исключение /g)?.length, 5);
+  assert.equal(compact.message.match(/Нет правила /g)?.length, 5);
+  assert.match(compact.message, /Все записи — --format json/);
+});
+
+test("Большая сводка UTF-8 задаёт байтовое смещение перед глубоко вложенным JSON", async t => {
+  const root = directory(t);
+  const path = join(root, "report.json");
+  const message = "Ошибка 🎯".repeat(12_000);
+  const diagnostics = [{ severity: "warning", code: "large", message }];
+  const header = JSON.stringify({ summary: { ok: true, diagnostics } }) + "\n";
+  const body = '{"ok":true,"nested":' + "[".repeat(10_000) + "0" + "]".repeat(10_000) + "}\n";
+  let fd = -1;
+  const result = await check(root, {}, false, {}, path, async (_args, options) => {
+    assert.ok(options.stdout !== undefined);
+    fd = options.stdout;
+    writeFileSync(fd, header + body);
+    return success;
+  });
+  assert.throws(() => fstatSync(fd), { code: "EBADF" });
+  assert.equal(result.reportOffset, Buffer.byteLength(header));
+  assert.ok(result.message.endsWith(message));
+  assert.ok((await render(result, path)).includes(body));
+});
+
+test("Оборванная сводка, обрыв тела и неверный код возврата исключают выдачу JSON", async t => {
+  const root = directory(t);
+  const header = '{"summary":{"ok":true}}\n';
+  const bodies: [string, number][] = [
+    [header.slice(0, 9), 0], [header, 0], [header + '{"ok":', 0], [header + '{"ok":true}\n', 1],
+  ];
+  for (const [index, [body, code]] of bodies.entries()) {
+    let fd = -1;
+    await assert.rejects(check(root, {}, false, {}, join(root, String(index)), async (_args, options) => {
+      assert.ok(options.stdout !== undefined);
+      fd = options.stdout;
+      writeFileSync(fd, body);
+      return { ...success, code };
+    }), /Не получен полный отчёт контрактов/);
+    assert.throws(() => fstatSync(fd), { code: "EBADF" });
+  }
+});
+
+test("Ошибки создания и записи отчёта не теряют причину, открытый файл закрывается", async t => {
+  const root = directory(t);
+  const missing = join(root, "нет каталога", "out.json");
+  await assert.rejects(check(root, {}, false, {}, missing), /Не удалось сформировать отчёт контрактов — ENOENT/);
+  let fd = -1;
+  await assert.rejects(check(root, {}, false, {}, join(root, "out.json"), async (_args, options) => {
+    assert.ok(options.stdout !== undefined);
+    fd = options.stdout;
+    writeFileSync(fd, '{"summary":{"ok":true}}\n{"ok":');
+    throw Object.assign(new Error("No space left on device"), { errno: -28, code: "ENOSPC" });
+  }), /Не удалось сформировать отчёт контрактов — No space left on device/);
+  assert.throws(() => fstatSync(fd), { code: "EBADF" });
+  await assert.rejects(check(root, {}, false, {}, join(root, "empty.json"), async () => ({
+    ...success, code: 1, stderr: "SPEC_VALIDATION_PHASE=report\nОшибка вывода\n",
+  })), { message: "Ошибка вывода" });
+});
+
+test("Ошибка параметров приходит без второй строки с кодом 2 и диагностикой INPUT", async () => {
+  const output = await runNode([cli, "--root", examples, "--stage", "missing", "--format", "json"], { phase: "cli" });
+  assert.equal(output.code, 2, output.stderr);
+  const { ok, results: [item] } = JSON.parse(output.stdout);
+  assert.equal(ok, false);
+  assert.equal(item.inputError, true);
+  assert.equal(item.report.diagnostics[0].code, "INPUT");
+  assert.equal(item.message, "error INPUT Неизвестный этап missing");
+});
+
+test("Любая настройка фазы снимает стандартный лимит, приоритет у явного общего времени", async () => {
+  const cases: [Timeouts, number | undefined, string[]][] = [
+    [{}, 300, []], [{ links: 1 }, 300, []], [{ compile: 0 }, undefined, ["compile=0"]],
+    [{ contracts: 0 }, 0, []], [{ coverage: 301 }, undefined, ["coverage=301"]],
+    [{ contracts: 25, coverage: 30, check: 0 }, 25, ["coverage=30", "check=0"]],
+  ];
+  for (const [limits, timeout, phases] of cases) {
+    const result = await check(examples, { stage: "compile" }, false, limits, undefined, async (args, options) => {
+      assert.equal(options.timeout, timeout);
+      assert.deepEqual(args.filter((_, i) => args[i - 1] === "--timeout"), phases);
+      assert.equal(options.env?.SPEC_VALIDATION_PHASE_PROGRESS, "1");
+      return { ...success, stdout: '{"ok":true}' };
+    });
+    assert.ok(result.ok);
+  }
+});
+
+test("Общий таймаут сохраняет только последнюю известную фазу, прерванный файл закрыт", async t => {
+  const root = directory(t);
+  for (const phase of [undefined, "cache", "report"]) {
+    let fd = -1;
+    const result = await check(root, {}, false, {}, join(root, String(phase)), async (_args, options) => {
+      assert.ok(options.stdout !== undefined);
+      fd = options.stdout;
+      writeFileSync(fd, '{"summary":{"ok":true}}\n{"ok":');
+      const progress = phase ? `SPEC_VALIDATION_PHASE=input\nSPEC_VALIDATION_PHASE=${phase}\n` : "";
+      throw new TimedOut("contracts", 300, progress + "SPEC_VALIDATION_PHASE=unknown\n�");
+    });
+    assert.throws(() => fstatSync(fd), { code: "EBADF" });
+    const failure = new TimedOut("contracts", 300).result();
+    assert.deepEqual(result, phase
+      ? { ...failure, activePhase: phase, message: failure.message + ", текущая фаза — " + phase }
+      : failure);
+  }
+});
+
+test("После остановки записи по времени общий CLI удаляет файл и проверяет ссылки", async t => {
+  const root = directory(t);
+  const temp = directory(t);
+  const src = join(root, "tools/contracts/src");
+  mkdirSync(src, { recursive: true });
+  writeFileSync(join(root, "page.md"), "[текст](page.md)");
+  writeFileSync(join(src, "cli.mjs"), `
+    process.stderr.write("SPEC_VALIDATION_PHASE=report\\n");
+    process.stdout.write('{"summary":{"ok":true}}\\n{"ok":');
+    setTimeout(() => {}, 10000);
+  `);
+  const args = [cli, "--root", root, "--check", "contracts", "--check", "links", "--format", "json",
+    "--timeout", "contracts=1", "--timeout", "check=10"];
+  const env = { SPEC_VALIDATION_HOME: root, TMPDIR: temp, TEMP: temp, TMP: temp };
+  const output = await runNode(args, { phase: "cli", env });
+  assert.equal(output.code, 1, output.stderr);
+  const { results: [failure, links] } = JSON.parse(output.stdout);
+  assert.equal(failure.activePhase, "report");
+  assert.equal(failure.code, "TIMEOUT");
+  assert.equal(failure.timeoutSeconds, 1);
+  assert.equal(failure.phase, "contracts");
+  assert.ok(!("report" in failure));
+  assert.deepEqual(links, { id: "links", ok: true, message: "1 ссылок" });
+  assert.deepEqual(readdirSync(temp), []);
+});
+
+test("Таймаут фазы strong виден в JSON и текстовом выводе, проверка ссылок продолжается", async t => {
+  const root = directory(t);
+  writeFileSync(join(root, "doc.md"), "# Пример\n[здесь](#пример)");
+  writeFileSync(join(root, "suite.json"), JSON.stringify({
+    version: 1, links: true, contracts: { stage: "check" }, timeouts: { compile: 10, contracts: 60 },
+  }));
+  writeFileSync(join(root, "main.tsp"), 'import "./delay.mjs"; op ping():void;');
+  writeFileSync(join(root, "delay.mjs"), "await new Promise(resolve => setTimeout(resolve, 3000));");
+  const args = [cli, "--root", root, "--strong", "--require-formalization", "--suite", "suite.json", "--timeout", "compile=1"];
+  const json = await runNode([...args, "--format", "json"], { phase: "cli" });
+  assert.equal(json.code, 1, json.stderr);
+  const { results: [failure, links] } = JSON.parse(json.stdout);
+  assert.equal(failure.id, "contracts");
+  assert.equal(failure.report.stage, "strong");
+  for (const item of [failure, failure.report.diagnostics[0]]) {
+    assert.equal(item.code, "TIMEOUT");
+    assert.equal(item.phase, "compile");
+    assert.equal(item.timeoutSeconds, 1);
+  }
+  assert.equal(failure.message, failure.report.diagnostics[0].message);
+  assert.ok(links.ok);
+  const text = await runNode(args, { phase: "cli" });
+  assert.equal(text.code, 1);
+  assert.ok(text.stderr.includes(failure.message));
+  assert.match(text.stdout, /OK   links/);
+});

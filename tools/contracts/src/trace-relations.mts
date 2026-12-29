@@ -1,0 +1,131 @@
+import { checkCall, pairedProducer } from './trace-iterations.mjs';
+import { predicate } from './coverage.mjs';
+import { checkAtomic } from './trace-snapshots.mjs';
+import { checkInput, checkReturn } from './trace-parent-flow.mjs';
+import { suppliedReference } from './trace-references.mjs';
+import { parameterName, projection } from './parent-flow.mjs';
+import type { Parameter, Rule } from './model.mjs';
+import type { MutationKind } from './mutation-operators.mjs';
+import type { Call, Hit, Stop, TestRule } from './scenario-model.mjs';
+import type { TypeIndex } from './trace-types.mjs';
+
+// Метка доступна только при повторе в памяти. Синтаксис @call и @flow
+// остаётся прежним, включая запрет count: 0 и контроль привязки шага.
+export const replayChange = Symbol('spec-validation.mutation');
+type ReplayRule = Rule & { [replayChange]?: MutationKind };
+
+interface Relations {
+  call: Call;
+  previous: ReadonlySet<string>;
+  consumed: Set<string>;
+  test: TestRule;
+  hit: Hit;
+  stop: Stop;
+  index: TypeIndex;
+  emptyIterations: Set<string>;
+}
+
+function consume(call: Call, rule: Rule, consumed: Set<string>, stop: Stop) {
+  const name: string = rule.args[0];
+  const { signature } = call;
+  if (!signature.resources) {
+    const fields = signature.resources = new Map<string, Parameter | null>();
+    for (const p of call.op.parameters) fields.set(call.op.id + '::parameters.' + p.name, p);
+    for (const p of signature.required) fields.set(p.type, fields.has(p.type) ? null : p);
+  }
+  let key = name;
+  if (!name.startsWith('"')) {
+    const field = signature.resources.get(name);
+    const record = field && call.context.metadata['arg.' + field.name];
+    const value = field && call.context.arg[field.name];
+    if (!field || !record || (value === undefined && !record.origin)) {
+      stop('CONDITION_UNKNOWN', 'Не определён идентификатор ресурса ' + name, call.step, rule);
+    }
+    key = JSON.stringify([field.type, value === undefined ? ['ref', record.origin] : ['value', value]]);
+  }
+  if (consumed.has(key)) stop('RESOURCE_REUSED', 'Повторное потребление ' + name, call.step, rule);
+  consumed.add(key);
+}
+
+function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: TypeIndex) {
+  const [source, type, target, param]: string[] = rule.args;
+  const name = parameterName(param);
+  const derive = rule.kind === 'derive';
+  const options: { field?: string } | undefined = rule.args[derive ? 5 : 4];
+  const suffix = projection(options);
+  const sites = call.sites!, site = sites.get(source)!, destination = sites.get(target)!;
+  const origins = site.outcomes.get(type) ?? [];
+  const replacement = rule[replayChange] === 'replaceSource';
+  const available = (c: Call | null) => c && c.type === type && (!options?.field ||
+    !index.project({ type, value: c.result, origin: c.step.alias }, options.field.split('.')).error);
+  const earliest = replacement && origins.find(available);
+  for (const consumer of destination.all) {
+    const actual = suppliedReference(consumer, name);
+    const receiver = derive ? (actual === undefined ? undefined : call.aliases?.get(actual)) : consumer;
+    const mapper = derive && receiver ? sites.get(receiver.step.site!) : undefined;
+    const expectedMapper = mapper && pairedProducer(mapper, consumer, sites);
+    // При отборе по исходу на шаге преобразования его номер уже
+    // относится к отфильтрованной последовательности источников.
+    const direct: { after?: string; on?: string } | undefined = destination.rule.args[2];
+    let expected = pairedProducer(site, consumer, sites);
+    if (mapper && receiver && !(direct?.after === source && direct.on !== undefined)) {
+      const viaSource = pairedProducer(site, receiver, sites);
+      if (viaSource !== undefined) expected = viaSource;
+    }
+    if (replacement) {
+      // Для мутации альтернативный источник должен быть доступен
+      // к моменту передачи. В @derive это сам преобразователь.
+      const alternative = expected === undefined ? earliest : available(expected) && expected;
+      if (!alternative || !receiver || alternative.context.index >= receiver.context.index) continue;
+    }
+    const input = receiver?.signature.required[0];
+    const ref = derive ? (receiver && input && suppliedReference(receiver, input.name)) : actual;
+    const producer = ref && call.aliases?.get(ref.split('.', 1)[0]);
+    const matches = producer && receiver && producer.step.site === source && producer.type === type &&
+      (expected === undefined || producer === expected) && ref === producer.step.alias + suffix &&
+      producer.context.index < receiver.context.index && (!derive ||
+        (receiver.op.id === rule.args[4] && receiver.step.site !== source && receiver.step.site !== target &&
+          receiver.context.index < consumer.context.index && (expectedMapper === undefined || receiver === expectedMapper)));
+    if (!matches) stop('FLOW_ORIGIN', 'Неверный источник аргумента ' + param + ' для ' + target, consumer.step, rule);
+    if (!consumer.flowRules.has(name)) consumer.flowRules.set(name, []);
+    consumer.flowRules.get(name)!.push(rule.id);
+    hit('flows', rule.id);
+  }
+}
+
+export function verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations }: Relations) {
+  const rules: ReplayRule[] = call.rules;
+  for (const rule of rules) {
+    if (['requires', 'ensures', 'invariant', 'transition'].includes(rule.kind)) continue;
+    if (rule.kind === 'returnFlow' && call.type !== rule.args[2]) continue;
+    const enabled = predicate(rule) === undefined || test(rule, call);
+    if (rule.kind === 'call') {
+      checkCall(rule, call, enabled, hit, stop, emptyIterations, rule[replayChange]);
+      continue;
+    }
+    if (!enabled) continue;
+    const target: string = rule.args[0];
+    switch (rule.kind) {
+      case 'inputFlow': checkInput(rule, call, hit, stop, index, rule[replayChange] === 'replaceSource'); break;
+      case 'returnFlow': checkReturn(rule, call, hit, stop, index, rule[replayChange] === 'replaceSource'); break;
+      case 'flow': case 'derive': checkFlow(rule, call, hit, stop, index); break;
+      case 'atomic': checkAtomic(call, rule, index, stop); break;
+      case 'consumes': consume(call, rule, consumed, stop); break;
+      case 'forbids': {
+        const denied = call.byOperation?.get(target);
+        if (denied) stop('CALL_FORBIDDEN', 'Запрещён вызов ' + target, denied.step, rule);
+        break;
+      }
+      case 'finally':
+        if (!call.byOperation?.has(target)) {
+          stop('FINALLY_MISSING', 'Пропущено обязательное завершение ' + target, call.step, rule);
+        }
+        break;
+      case 'waitsFor':
+        if (!previous.has(target)) {
+          stop('WAIT_REQUIRED', 'Нет предшествующего вызова ' + target, call.step, rule);
+        }
+        break;
+    }
+  }
+}

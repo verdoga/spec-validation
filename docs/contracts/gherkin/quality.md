@@ -1,46 +1,36 @@
-# Проверка силы ожиданий
+# Как проверить ожидание состояния
 
-Контрольная подмена цели перехода помогает найти сценарии, которые проходят
-нужной ветвью, но не замечают ошибки в результате. Для полного примера
-ожидается 100% всех восьми метрик покрытия и обнаружение трёх подмен из трёх.
+В [сценарии отказа](../../../tools/contracts/examples/dispatch/rejection.feature)
+есть два наблюдения для посылки весом 11 кг.
 
-Выполните из корня инструментов. Команда создаёт временную копию примера,
-удаляет только проверку `And state Parcel.Phase.Rejected` в копии, сравнивает
-отчёты и убирает эту копию по окончании.
-
-```sh
-python3 - <<'PY'
-import json, shutil, subprocess, tempfile
-from pathlib import Path
-
-def report(root):
-    data = subprocess.check_output(
-        ["node", "tools/contracts/src/cli.mjs", "--root", str(root), "--format", "json"]
-    )
-    result = json.loads(data)
-    print("Переходы", result["coverage"]["transitions"]["percent"])
-    print("Подмены", result["sensitivity"]["detected"], "/", result["sensitivity"]["total"])
-    print("Пропущенные", [r["rule"] for r in result["sensitivity"]["results"] if r["status"] == "survived"])
-
-src = Path("tools/contracts/examples/dispatch")
-report(src)
-with tempfile.TemporaryDirectory() as work:
-    copy = Path(work) / "dispatch"
-    shutil.copytree(src, copy)
-    file = copy / "rejection.feature"
-    text = file.read_text(encoding="utf-8")
-    file.write_text(text.replace("    And state Parcel.Phase.Rejected\n", ""), encoding="utf-8")
-    report(copy)
-PY
+```gherkin
+Then ticket is "heavy"
+And state Parcel.Phase.Rejected
 ```
 
-Доля покрытых переходов остаётся 100%. Число обнаруженных подмен падает с 3 до 2.
-Утверждение `Then ticket is "heavy"` проверяет тип исхода, но не подтверждает
-переход в `Rejected`. Одно дополнительное наблюдение состояния восстанавливает
-чувствительность. Подробности об ограничениях метода есть в
-[описании анализа графов](../graphs/sensitivity.md).
+Первый шаг выбирает результат `"heavy"`. Второй требует, чтобы посылка
+перешла из `Queued` в `Rejected`. Если оставить только первый шаг,
+переход будет покрыт даже в сценарии, который пропустит ошибку в целевом
+состоянии.
 
-Для контроля в общем запуске используйте `--threshold sensitivity=100`.
-Полное описание поля в [отчёте](../cli/report.md).
+## Как найти слабое ожидание
 
-[К началу раздела](README.md)
+```sh
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch \
+  --stage sensitivity --threshold sensitivity=100 --format json
+```
+
+В готовом примере `coverage.transitions.covered` и `sensitivity.detected`
+равны 3. Первое число показывает, сколько переходов пройдено, второе —
+для скольких обнаружена подмена цели.
+
+В своём отчёте найдите в `sensitivity.results` записи со статусом `survived`.
+По `rule` и `source` откройте переход в TypeSpec. По `scenarios[].id`
+найдите сценарии, где подмена осталась незамеченной. Добавьте проверку
+ожидаемого состояния сразу после вызова. Для [нескольких экземпляров](snapshots.md)
+укажите ключ. Затем повторите команду для своего проекта.
+
+Если статус `untested`, проверьте `reason`. Например, `uncovered` означает,
+что нужен сценарий, проходящий через этот переход.
+
+[Как считается чувствительность](../graphs/sensitivity.md) · [Покрытие](coverage.md) · [Сценарии](README.md)

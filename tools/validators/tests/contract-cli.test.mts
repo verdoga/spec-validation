@@ -1,0 +1,225 @@
+/** Внешний проект без node_modules и совместимость набора версии 1. */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { cpSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { temporaryDirectory } from "../spec_validation/process.mjs";
+import { PROJECT } from "../spec_validation/runtime.mjs";
+
+const suite = ["--suite", "suite.json"];
+interface Percent { percent: number | null }
+interface Report {
+  stage: string;
+  overrides?: string[];
+  sensitivity: Percent & { status: string };
+  coverage: { flows: Percent; operations: Percent; reason: string };
+  diagnostics: { code: string; operation?: string; source?: unknown }[];
+  mutations: Percent & { budget: number; detected: number; total: number; results: { kind: string }[] };
+  boundaries: Percent;
+  minimize: { verified: boolean };
+  impact: { total: number; results: { indirect: string[] }[] };
+  reachability: { attempts: number };
+  formalization: { operations: Percent; required: boolean };
+}
+interface Item { id: string; message: string; report?: Report; inputError?: boolean }
+
+function project(t: TestContext, example = "dispatch"): string {
+  const temp = temporaryDirectory();
+  t.after(temp.close);
+  const root = join(temp.path, "чужие спецификации");
+  cpSync(join(PROJECT, "..", "contracts", "examples", example), root, { recursive: true });
+  return root;
+}
+
+function snapshot(root: string) {
+  return new Map(readdirSync(root, { recursive: true, withFileTypes: true }).map(entry => {
+    const path = join(entry.parentPath, entry.name);
+    return [path, entry.isFile() ? readFileSync(path) : null];
+  }));
+}
+
+function writeSuite(root: string, contracts: object) {
+  writeFileSync(join(root, "suite.json"), JSON.stringify({ version: 1, contracts }));
+}
+
+function cli(root: string, status: number, ...args: string[]) {
+  const cmd = [join(PROJECT, "validate.mjs"), "--root", root, "--format", "json", ...args];
+  const proc = spawnSync(process.execPath, cmd, { cwd: root, encoding: "utf8", timeout: 90_000, maxBuffer: Infinity });
+  assert.equal(proc.status, status, proc.stdout + proc.stderr);
+  const data: { ok: boolean; results?: Item[]; error?: string } = JSON.parse(proc.stdout);
+  assert.equal(data.ok, status === 0);
+  return data;
+}
+
+function results(root: string, status: number, ...args: string[]) {
+  const data = cli(root, status, ...args);
+  assert.ok(data.results?.length);
+  return data.results;
+}
+
+function contract(items: Item[]) {
+  const result = items.find(item => item.id === "contracts");
+  assert.ok(result?.report);
+  return { report: result.report, message: result.message };
+}
+
+function invalid(root: string, section: object): string {
+  writeSuite(root, section);
+  const data = cli(root, 2, ...suite);
+  assert.ok(data.error);
+  assert.match(data.error, /suite\.json/);
+  return data.error;
+}
+
+test("проверки TypeSpec и контрактов используют один проект без записи в него", t => {
+  const root = project(t), before = snapshot(root);
+  const both = results(root, 0, ...suite);
+  assert.deepEqual(both.map(item => item.id), ["typespec", "contracts"]);
+  assert.equal(contract(both).report.sensitivity.percent, 100);
+  const one = results(root, 0, "--check", "contracts", "--entry", "main.tsp", "--skip", "strong");
+  assert.deepEqual(one.map(item => item.id), ["contracts"]);
+  assert.equal(contract(one).report.coverage.flows.percent, 100);
+  assert.deepEqual(snapshot(root), before);
+});
+
+test("виртуальная точка входа разрешает импорт библиотеки контрактов", t => {
+  const root = project(t);
+  cpSync(join(PROJECT, "examples", "inventory"), root, { recursive: true });
+  const path = join(root, "catalog.tsp"), file = join(root, "suite.json");
+  writeFileSync(path, 'import "@spec-validation/contracts";\n' + readFileSync(path, "utf8"));
+  const data: { typespec: { entries: string[] } } = JSON.parse(readFileSync(file, "utf8"));
+  data.typespec.entries.push("main.tsp");
+  writeFileSync(file, JSON.stringify(data));
+  const before = snapshot(root);
+  const checks = results(root, 0, ...suite, "--check", "typespec");
+  assert.deepEqual(checks.map(item => item.id), ["typespec", "models", "patterns", "examples/orders.json"]);
+  assert.deepEqual(snapshot(root), before);
+});
+
+test("некорректные пороги, этапы и пути отделяются от недостигнутого порога", t => {
+  const root = project(t);
+  for (const config of [
+    { thresholds: { unknown: 10 } }, { thresholds: { sensitivity: 110 } },
+    { stage: "compile", features: ["*.feature"] }, { unrecognized: true },
+  ]) invalid(root, config);
+  writeSuite(root, { stage: "coverage", features: ["dispatch.feature"], thresholds: { sensitivity: 100 } });
+  const { report } = contract(results(root, 1, ...suite));
+  assert.equal(report.diagnostics.at(-1)?.code, "SENSITIVITY_LOW");
+  assert.equal(report.sensitivity.status, "partial");
+  writeSuite(root, { stage: "graphs", entries: ["../outside.tsp"] });
+  assert.equal(results(root, 2, ...suite)[0].inputError, true);
+});
+
+test("выбор мутаций, совмещение порогов и нулевой бюджет", t => {
+  const root = project(t);
+  const config = { stage: "mutations", mutationBudget: 10, mutationKinds: ["transitionTarget"],
+    thresholds: { mutations: 100, sensitivity: 100 } };
+  writeSuite(root, config);
+  const before = snapshot(root);
+  const first = contract(results(root, 0, ...suite));
+  assert.deepEqual(snapshot(root), before);
+  assert.match(first.message, /transitionTarget/);
+  const score = first.report.mutations;
+  assert.deepEqual([score.budget, score.detected, score.total], [10, 3, 3]);
+  assert.deepEqual(new Set(score.results.map(item => item.kind)), new Set(["transitionTarget"]));
+  writeSuite(root, { ...config, features: ["dispatch.feature"] });
+  const partial = contract(results(root, 1, ...suite));
+  assert.deepEqual(partial.report.diagnostics.map(item => item.code), ["SENSITIVITY_LOW", "MUTATIONS_LOW"]);
+  assert.match(partial.message, /untested transitionTarget/);
+  writeSuite(root, { ...config, mutationBudget: 0, thresholds: { mutations: 0 } });
+  const empty = contract(results(root, 1, ...suite)).report;
+  assert.equal(empty.diagnostics.at(-1)?.code, "MUTATIONS_MISSING");
+  assert.equal(empty.mutations.percent, null);
+  assert.equal(empty.sensitivity.percent, 100);
+});
+
+test("схема отклоняет неверные настройки мутаций", t => {
+  const root = project(t);
+  const cases: [object, string][] = [
+    [{ mutationKinds: [] }, "mutationKinds"],
+    [{ mutationKinds: ["removeCall", "removeCall"] }, "mutationKinds"],
+    [{ mutationKinds: ["changeCounter"] }, "mutationKinds"],
+    [{ mutationBudget: -1 }, "mutationBudget"], [{ mutationBudget: 1.5 }, "mutationBudget"],
+    [{ stage: "gherkin", mutationBudget: 1 }, "contracts"],
+    [{ stage: "graphs", mutationKinds: ["reverseOrder"] }, "contracts"],
+    [{ thresholds: { mutations: 101 } }, "thresholds"],
+  ];
+  for (const [section, key] of cases) assert.ok(invalid(root, section).includes(key), key);
+});
+
+test("strong включает весь набор и раскрывает переопределённые параметры", t => {
+  const root = project(t, "approval");
+  const normal = contract(results(root, 0, ...suite, "--skip", "require-formalization")).report;
+  assert.equal(normal.stage, "strong");
+  assert.equal(normal.boundaries.percent, 100);
+  assert.equal(normal.minimize.verified, true);
+  assert.equal(normal.mutations.detected, 12);
+  writeFileSync(join(root, "suite.json"), JSON.stringify({
+    version: 1, typespec: { entries: ["main.tsp"] },
+    contracts: { stage: "coverage", thresholds: { branches: 1 }, mutationBudget: 0 },
+  }));
+  const before = snapshot(root);
+  const all = results(root, 0, "--strong", ...suite, "--skip", "require-formalization");
+  assert.deepEqual(all.map(item => item.id), ["typespec", "contracts"]);
+  const { overrides, ...strict } = contract(all).report;
+  assert.deepEqual(new Set(overrides), new Set(["thresholds.branches", "mutationBudget", "stage"]));
+  assert.deepEqual(strict, normal);
+  assert.deepEqual(snapshot(root), before);
+});
+
+test("параметры анализа влияния и достижимости и их совместимость с этапами", t => {
+  const root = project(t);
+  writeSuite(root, { stage: "impact", targets: ["Parcel.Label.id"] });
+  const { impact } = contract(results(root, 0, ...suite)).report;
+  assert.equal(impact.total, 1);
+  assert.deepEqual(impact.results[0].indirect, ["Parcel.dispatch"]);
+  writeSuite(root, { stage: "reachability", depth: 1, explorationBudget: 0, specOnly: true });
+  const { coverage, reachability } = contract(results(root, 0, ...suite)).report;
+  assert.equal(coverage.reason, "spec-only");
+  assert.equal(reachability.attempts, 0);
+  for (const section of [
+    { stage: "check", targets: ["Parcel.Label"] }, { stage: "impact", depth: 1 },
+    { stage: "minimize", specOnly: true }, { stage: "strong", mutationBudget: 2 },
+    { strong: true, thresholds: { states: 10 } }, { stage: "strong", strong: false },
+    { stage: "termination", features: ["*.feature"] },
+  ]) invalid(root, section);
+});
+
+test("формализация в наборе и отдельно, с источником ошибки и явным исключением", t => {
+  const root = project(t), path = join(root, "main.tsp");
+  const source = 'import "@spec-validation/contracts"; using Spec; namespace Wire;\n';
+  writeFileSync(path, source + "op feed():void;");
+  writeSuite(root, { stage: "formalization" });
+  const { formalization } = contract(results(root, 0, ...suite)).report;
+  assert.equal(formalization.operations.percent, 0);
+  assert.equal(formalization.required, false);
+  writeSuite(root, { requireFormalization: true, specOnly: true });
+  const before = snapshot(root);
+  const failure = contract(results(root, 1, ...suite));
+  assert.match(failure.message, /Формализация, операции/);
+  const error = failure.report.diagnostics[0];
+  assert.deepEqual([error.code, error.operation], ["formalization.missing", "Wire.feed"]);
+  assert.deepEqual(error.source, { file: "main.tsp", line: 2, column: 1 });
+  assert.deepEqual(snapshot(root), before);
+  writeFileSync(path, source + '@formalizationException("Внешний источник") op feed():void;');
+  const exception = contract(results(root, 0, "--require-formalization", "--spec-only"));
+  assert.match(exception.message, /Исключение Wire\.feed — Внешний источник/);
+  assert.equal(exception.report.formalization.operations.percent, null);
+  assert.equal(exception.report.coverage.reason, "spec-only");
+});
+
+test("формализация вместе со strong и несовместимые параметры", t => {
+  const root = project(t);
+  for (const section of [
+    { requireFormalization: 1 }, { stage: "gherkin", requireFormalization: true },
+    { stage: "formalization", features: ["*.feature"] },
+  ]) invalid(root, section);
+  assert.match(cli(root, 2, "--spec-only", "--strong").error ?? "", /strong/);
+  const approval = project(t, "approval");
+  const { report } = contract(results(approval, 1, "--strong", "--require-formalization"));
+  assert.equal(report.formalization.operations.percent, 40);
+  assert.equal(report.coverage.operations.percent, 100);
+  assert.ok(report.diagnostics.length);
+  assert.ok(report.diagnostics.every(item => item.code === "formalization.missing"));
+});

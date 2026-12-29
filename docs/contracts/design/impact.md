@@ -4,7 +4,7 @@
 Она помогает выбрать контракт, условия и сценарии для повторной проверки.
 
 ```sh
-npm run --silent contracts -- --root tools/contracts/examples/dispatch \
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch \
   --stage impact --target Parcel.Label.id --format json
 ```
 

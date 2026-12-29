@@ -47,7 +47,7 @@ Feature: Independent meters
 вызов со снимками, `continues` связывает последовательные наблюдения.
 
 ```sh
-node tools/contracts/src/cli.mjs --root tools/contracts/examples/counters --strong --require-formalization
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/counters
 ```
 
 [Словарь шагов](vocabulary.md) · [Границы симуляции](limits.md)

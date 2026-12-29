@@ -38,17 +38,25 @@
 
 Правило `Parcel.dispatch@flow:main.tsp:33:1` покрывают `dispatch.feature:18` и `dispatch.feature:19`.
 
-При переносе строк пересоберите отчёт. Запрос ниже не требует номеров строк.
+При переносе строк пересоберите отчёт. Чтобы найти правило по типу ребра,
+сохраните пример как `flows.mts` в корне инструментария и выполните `node flows.mts`.
 
-```sh
-node --input-type=module <<'JS'
+```ts
 import { runValidation } from "@spec-validation/contracts";
-const report = await runValidation({root: "tools/contracts/examples/dispatch", graphs: true});
-for (const edge of report.graphs.data.edges.filter(e => e.attributes.kind === "flow")) {
-  const id = edge.attributes.rule;
-  console.log(id, report.coverage.flows.evidence[id] ?? []);
+
+const report = await runValidation({
+  root: "tools/contracts/examples/dispatch",
+  stage: "scenarios",
+  graphs: true
+});
+if (!report.ok || !report.graphs?.data || report.coverage.status !== "evaluated") {
+  throw new Error(JSON.stringify(report.diagnostics));
 }
-JS
+for (const {attributes} of report.graphs.data.edges) {
+  if (attributes?.kind === "flow" && typeof attributes.rule === "string") {
+    console.log(attributes.rule, report.coverage.flows.evidence[attributes.rule] ?? []);
+  }
+}
 ```
 
 В успешной трассе `attributes.rule` у ребра `step` ведёт к `@call`, у

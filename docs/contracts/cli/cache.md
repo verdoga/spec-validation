@@ -1,9 +1,8 @@
 # Подготовка модели и графов
 
-При одном запуске `all` или `strong` модуль `contracts` компилирует входы
-TypeSpec один раз. Чтобы использовать эту работу в разных процессах,
-сначала запустите `--prepare FILE`, затем указывайте `--prepared FILE`.
-Команды доступны в Node.js и в [общем CLI Python](validator.md).
+Чтобы повторно проверять сценарии без компиляции TypeSpec, сначала
+запустите `--prepare FILE`, затем указывайте `--prepared FILE`.
+Команды поддерживают `spec-contracts` и [общий валидатор](validator.md).
 
 ## От проверки связей до строгого режима
 
@@ -20,19 +19,21 @@ node "$cli" --root "$root" --prepare "$file" --timeout cache=30
 node "$cli" --root "$root" --prepared "$file" --stage impact --target Meter.Reading.total
 node "$cli" --root "$root" --prepared "$file" --stage mutations \
   --feature meters.feature --mutation-budget 100
-node "$cli" --root "$root" --prepared "$file" --strong --require-formalization --format json
+node "$cli" --root "$root" --prepared "$file" --format json
 node "$cli" --root "$root" --clear-cache "$file"
 rmdir "$work"
 ```
 
 1. `--prepare` выполняет `check` без Gherkin. Только после успеха создаётся
-   файл с промежуточной моделью (IR), правилами, диагностикой, метриками
-   и тремя графами. Совместимы `--stage check` и `--require-formalization`.
-   Сочетание `--prepare` и `--strong` недопустимо.
+   файл с моделью и результатами проверки. Можно добавить `--stage check`
+   и `--require-formalization`.
+   При подготовке нельзя передавать `--strong` и `--skip`.
 2. `--prepared` проверяет [актуальность файла](cache-validity.md) и берёт
-   результаты компиляции и проверки связей из кеша. В памяти восстанавливаются
-   только [нужные этапу графы](stages.md). Сценарии читаются заново. Можно
-   менять `--feature`, цели и бюджеты анализа в пределах выбранного этапа.
+   результаты компиляции и проверки связей из кеша. Сценарии читаются
+   заново. Можно менять `--feature`, цели и бюджеты анализа в пределах
+   выбранного [этапа](stages.md).
+   Без выбора этапа действуют [полные проверки](strong.md) или настройки
+   набора. На этапах `all` и `strong` доступны [отключения](skips.md).
 3. `--clear-cache` удаляет один указанный файл. При необходимости повторите
    подготовку на том же пути. Автоматической перезаписи и очистки нет.
 

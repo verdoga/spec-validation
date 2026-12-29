@@ -1,0 +1,98 @@
+import type { Diagnostic } from './model.mjs';
+
+/** Путь остаётся адресом в диагностике. Селектор может содержать *
+ *  вместо конкретного индекса при проверке всех элементов коллекции. */
+export type PathMode = 'probe' | 'record' | 'kinds' | undefined;
+export interface PathGuard {
+  tail?: number;
+  kinds?: string[];
+  field?: string;
+  equal?: boolean;
+  value?: string;
+  models?: Set<string>;
+  joined?: boolean;
+}
+
+export interface TypeBranches {
+  path: string;
+  yes: string[];
+  no: string[];
+  excluded: string[];
+}
+
+export interface EqualityTest {
+  selector?: string;
+  binding?: object;
+  variable?: ExpressionInfo;
+  field?: string;
+  value: string;
+}
+
+/** Сведения, вычисленные статически для выражения или его подвыражения. */
+export interface ExpressionInfo {
+  type: string;
+  constant?: unknown;
+  path?: string;
+  selector?: string;
+  outcome?: string;
+  guards?: PathGuard[];
+  binding?: object;
+  kinds?: string[];
+  checked?: string[];
+  excluded?: string[];
+  unchecked?: boolean;
+  noArray?: boolean;
+  joined?: boolean;
+  closed?: boolean;
+  items?: ExpressionInfo[];
+  element?: ExpressionInfo;
+  fields?: Map<string, ExpressionInfo>;
+  sources?: Set<ExpressionInfo>;
+  branches?: TypeBranches;
+  test?: EqualityTest;
+  choice?: { test: EqualityTest; yes: ExpressionInfo; no: ExpressionInfo };
+}
+
+export type SkipPath = (path: string, selector: string) => boolean;
+export type ResolvePath = (path: string, mode?: PathMode, selector?: string, outcome?: string,
+  guards?: PathGuard[]) => string | string[] | boolean | undefined;
+export type ExpressionFailure = (message: string, code?: string) => ExpressionInfo;
+
+export interface ExpressionOptions {
+  valueOnly?: boolean;
+  variantPath?: boolean;
+  skipPath?: SkipPath;
+  resolvePath?: ResolvePath;
+  validState?(name: string): boolean | undefined;
+  validEvent?(name: string): boolean;
+  validType?(name: string): boolean;
+  refineFilter?(item: ExpressionInfo, variable: string, predicate: unknown, fail: ExpressionFailure): ExpressionInfo;
+}
+
+export interface Inspection {
+  type: string;
+  info: ExpressionInfo;
+  diagnostics: (Diagnostic & { path: string })[];
+  paths: string[];
+}
+
+export interface OperationVisit {
+  op: string;
+  expr: object;
+  path: string;
+  args: unknown[];
+  inputs: ExpressionInfo[];
+  info: ExpressionInfo;
+  branches?: TypeBranches;
+  accumulator?: ExpressionInfo;
+  shifted: boolean;
+}
+
+/** Анализ границ получает только достижимые специализации выражений. */
+export interface Visitor {
+  bind(info: ExpressionInfo, source: ExpressionInfo, parts: string[]): ExpressionInfo;
+  repeated(seed: ExpressionInfo): ExpressionInfo;
+  accumulator(seed: ExpressionInfo): ExpressionInfo;
+  advance(source: ExpressionInfo, next: ExpressionInfo): boolean;
+  operation(visit: OperationVisit): ExpressionInfo;
+}

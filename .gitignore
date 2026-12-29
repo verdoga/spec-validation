@@ -3,9 +3,11 @@
 node_modules/
 dist/
 build/
-*.egg-info/
-.venv/
-__pycache__/
-*.py[cod]
 *.tsbuildinfo
 coverage/
+
+# tsc сохраняет модули рядом с исходниками .mts
+/tools/contracts/src/**/*.mjs
+/tools/contracts/experiments/**/*.mjs
+/tools/validators/validate.mjs
+/tools/validators/spec_validation/**/*.mjs

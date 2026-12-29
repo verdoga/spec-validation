@@ -1,0 +1,448 @@
+import { analyzeBoundaries } from './boundaries.mjs';
+import { createSimulator } from './trace.mjs';
+import { topology, terminationReport, protocolOf, type ProtocolTopology, type TerminationReport } from './termination.mjs';
+import { inputs, visitOperators } from './exploration-values.mjs';
+import { extend, pathRecord, witnesses } from './counterexamples.mjs';
+import { predicate } from './coverage.mjs';
+import { conditionPaths } from './conditions.mjs';
+import { inspect } from './expression-check.mjs';
+import { orderOps } from './expression-operators.mjs';
+import { timingPolicy } from './timing.mjs';
+import { budget as meter, unknown as unavailable } from './expression-values.mjs';
+import type { Counterexample } from './counterexamples.mjs';
+import type { Diagnostic, Operation, Rule, SourceLocation, Spec } from './model.mjs';
+import type { CallStep, Scenario, Step, Trace } from './scenario-model.mjs';
+import type { Action, Arguments, Failure, Observations, Outcome, Path, SampleBoundaries, SampleLimit,
+  SearchLimit, States, Witness, WitnessStep } from './exploration-model.mjs';
+
+type Protocols = ReadonlyMap<string, ProtocolTopology>;
+type Scopes = Record<string, unknown>;
+interface SearchNode extends Witness {
+  key: string;
+  states: States;
+  scopes: Scopes;
+  steps: Step[];
+  changed?: string;
+  events: number | string[];
+}
+interface ObservedTransition {
+  scenario: string;
+  alias: string;
+  rule: string;
+  source?: SourceLocation;
+}
+interface ProtocolReachability {
+  initial: string;
+  reachable: string[];
+  confirmed: string[];
+  unknown: string[];
+  unreachable: string[];
+  observations: Record<string, ObservedTransition[]>;
+  paths: Record<string, { state: string; scenario?: string; steps: WitnessStep[] }>;
+}
+interface SearchReport {
+  status: 'not-evaluated' | 'partial' | 'evaluated';
+  reason?: SearchLimit | 'no-protocol' | 'unknown';
+  total: number;
+  depth: number;
+  budget: number;
+  attempts: number;
+  truncated: boolean;
+  limits: SearchLimit[];
+  sampleLimits: SampleLimit[];
+  independent: boolean;
+}
+export interface ReachabilityReport extends SearchReport {
+  protocols: Record<string, ProtocolReachability>;
+  rejected: Record<string, number>;
+  confirmed: number;
+  unknown: number;
+  unreachable: number;
+}
+export interface CounterexampleReport extends SearchReport {
+  results: Counterexample[];
+}
+interface Skipped { status: 'not-evaluated'; reason: string; total?: 0 }
+export interface ExplorationReport {
+  termination: TerminationReport | Skipped;
+  reachability: ReachabilityReport | Skipped;
+  counterexamples: CounterexampleReport | Skipped;
+  diagnostics: Diagnostic[];
+}
+interface SearchSelection {
+  termination: boolean;
+  reachability: boolean;
+  counterexamples: boolean;
+}
+
+export interface ExplorationOptions {
+  enabled?: SearchSelection;
+  boundaries?: SampleBoundaries;
+  scenarios?: readonly Scenario[];
+  strong?: boolean;
+  stage?: string;
+  depth?: number;
+  budget?: number;
+}
+
+const off: Skipped = { status: 'not-evaluated', reason: 'stage' };
+const empty = (name: string): Skipped => ({ status: 'not-evaluated', reason: name, total: 0 });
+const byName = <T,>(protocols: Protocols, fn: (p: ProtocolTopology, name: string) => T) =>
+  Object.fromEntries<T>(Array.from(protocols, ([name, p]) => [name, fn(p, name)]));
+
+function operations(ir: Spec) {
+  const groups = new Map<string, { op: Operation; owned: Rule[]; protocols: Set<string>; starts: Set<string> }>();
+  for (const op of ir.operations) groups.set(op.id, { op, owned: [], protocols: new Set(), starts: new Set() });
+  const prerequisites = new Set<string>();
+  let history = false, temporal = false;
+  function dependency(k: string, v: unknown) {
+    if (orderOps.has(k) && Array.isArray(v)) {
+      temporal = true;
+      if (k.endsWith('Each') || v.length > (k === 'within' ? 3 : 2)) history = true;
+      for (let i = 0; i < 2; i++) {
+        const event: unknown = v[i];
+        const name = event && typeof event === 'object' && 'literal' in event ? event.literal : event;
+        if (typeof name === 'string') prerequisites.add(name);
+      }
+    }
+    if (['next', 'until', 'always', 'eventually'].includes(k) ||
+        (k === 'path' && typeof v === 'string' && /^(?:vars|index)(?:\.|$)/.test(v))) history = true;
+  }
+  for (const r of ir.rules) {
+    const group = groups.get(r.owner);
+    if (!group) continue;
+    group.owned.push(r);
+    if (r.kind === 'waitsFor') prerequisites.add(r.args[0]);
+    if (r.kind === 'consumes') history = true;
+    visitOperators(timingPolicy(r.kind) ? r.args[0] : predicate(r), dependency);
+    if (r.kind !== 'transition') continue;
+    const name = protocolOf(r.args[0]);
+    group.starts.add(r.args[0]);
+    group.protocols.add(name);
+  }
+  const actions: Action[] = [];
+  for (const { op, owned, protocols, starts } of groups.values()) {
+    if (protocols.size || prerequisites.has(op.id)) actions.push({ op, owned, protocols: [...protocols], starts });
+  }
+  // Допускаем проекцию лишь при доказанной локальности всех правил. Даже один
+  // общий вызов, зависимость по времени или чужое состояние требуют общего графа.
+  const local = !history && !temporal && ir.rules.every(r =>
+    ['protocol', 'transition', 'requires', 'ensures', 'invariant'].includes(r.kind)) &&
+    actions.every(g => g.protocols.length === 1 && g.owned.every(r => {
+      const expr = predicate(r);
+      return expr === undefined || conditionPaths(expr).every(path =>
+        /^(arg|result|item)(\.|$)/.test(path) ||
+        ['state', 'old', 'new'].some(root => path === root + '.' + g.protocols[0]));
+    }));
+  return { actions, history, prerequisites, local };
+}
+
+function executable(group: Action, states: States, deferred?: Protocols) {
+  return group.protocols.every(name => deferred?.has(name) || group.starts.has(states[name]));
+}
+
+function description(call: Trace, rules: Map<string, Rule>, scenario?: Map<string, CallStep>): WitnessStep {
+  const transitions = Object.values(call.transitions).map(id => {
+    const { args, source } = rules.get(id)!;
+    return { rule: id, source, from: args[0], to: args[1] };
+  });
+  const step = scenario?.get(call.alias);
+  const links = step?.parameters.filter(p => p.ref).map(p => ({ parameter: p.name, reference: p.ref! }));
+  return { operation: call.operation, source: call.source, arguments: { ...call.arg }, outcome: call.type,
+    ...(call.result !== undefined && { result: call.result }), transitions,
+    ...(scenario && { alias: call.alias }), ...(call.parent && { parent: call.parent, site: call.site }),
+    ...(links?.length && { links }) };
+}
+
+function probe(group: Action, arg: Arguments, outcome: Outcome, prefix: Step[]): Scenario {
+  const alias = '@probe_' + prefix.length;
+  // Свежий объект отличает ошибку пробы от ошибки шага с теми же координатами.
+  const call: CallStep = { action: 'call', alias, op: group.op.id, source: { ...group.op.source! },
+    parameters: Object.entries(arg).map(([name, value]) => ({ name, value })), expected: outcome };
+  return { id: 'exploration', name: 'exploration', steps: [...prefix, call] };
+}
+
+function search(ir: Spec, protocols: Protocols, boundaries: SampleBoundaries, scenarios: readonly Scenario[],
+    strong: boolean, depth: number, budget: number, enabled: SearchSelection) {
+  const rules = new Map(ir.rules.map(r => [r.id, r]));
+  const { actions, history, prerequisites, local } = protocols.size ? operations(ir)
+    : { actions: [], history: false, prerequisites: new Set<string>(), local: false };
+  const ops = new Map(ir.operations.map(op => [op.id, op]));
+  const samples: Observations = new Map(), sampleLimits: SampleLimit[] = [], limited = new Set<SearchLimit>();
+  const simulator = createSimulator(ir), { index } = simulator;
+  const values = inputs(ir, boundaries, strong, limited, samples, sampleLimits, index);
+  const independent = protocols.size > 1 && local;
+  const choices = independent ? Map.groupBy(actions, g => g.protocols[0]) : null;
+  const proof = enabled.counterexamples ? witnesses(protocols, rules) : undefined;
+  const initial = byName(protocols, p => p.initial);
+  const keyed = new Map([...protocols].filter(([, p]) => p.rule.args[2]?.instances));
+  // Состояние экземпляра выбирается только после подстановки аргументов.
+  // В памяти поиска храним отличия от начального состояния по каждому ключу.
+  // Для протокола с instances в scopes хранится словарь по ключам, для остальных сам аргумент.
+  type Instances = Record<PropertyKey, string>;
+  function project(node: SearchNode, group: Action, arg: Arguments, complete = false): States {
+    if (!keyed.size) return complete ? { ...initial, ...node.states } : node.states;
+    // Для отсева пробы достаточно автоматов с переходами. Остальные
+    // состояния понадобятся лишь при проверке контрпримера.
+    const states: States = complete ? { ...initial, ...node.states } : Object.create(null);
+    const names = complete ? keyed.keys() : group.protocols;
+    const keys = new Map<string | undefined, string | typeof unavailable>();
+    for (const name of names) {
+      const protocol = keyed.get(name);
+      if (!protocol) { states[name] = node.states[name]; continue; }
+      const { scope, initial } = protocol;
+      if (!keys.has(scope)) {
+        const fields = group.op.parameters.filter(p => p.type === scope);
+        const field = fields.length === 1 && fields[0];
+        const value = field ? index.normalize(arg[field.name], field.type, field).value : undefined;
+        keys.set(scope, meter().key(value));
+      }
+      const key = keys.get(scope)!;
+      if (key === unavailable) delete states[name];
+      else states[name] = (node.scopes[name] as Instances | undefined)?.[key] ?? initial;
+    }
+    return states;
+  }
+  const paths = new Map<string, Witness>(), observed = new Map<string, ObservedTransition[]>();
+  const layers: (SearchNode[] | undefined)[] = [], seen = new Map<string, number>();
+
+  function mark(state: string, path: Path, scenario?: string) {
+    const previous = paths.get(state);
+    if (!previous || previous.path.length > path.length) paths.set(state, { path, scenario });
+  }
+
+  // Полный порядок нужен для временных операторов. Номер префикса и
+  // очередной шаг однозначно задают историю, не копируя её в каждый ключ.
+  const prefixes = new Map<string, number>();
+  function historyId(previous: number, step: Step) {
+    const key = JSON.stringify([previous, step]);
+    if (!prefixes.has(key)) prefixes.set(key, prefixes.size + 1);
+    return prefixes.get(key)!;
+  }
+  function enqueue(states: States, scopes: Scopes, path: Path, steps: Step[], scenario?: string, changed?: string,
+      previous?: SearchNode['events']) {
+    let events: SearchNode['events'] = 0;
+    if (history) {
+      if (typeof previous === 'number') events = historyId(previous, steps.at(-1)!);
+      else for (const step of steps) events = historyId(events, step);
+    } else if (prerequisites.size) {
+      const prior: string[] = [];
+      for (let p = path; 'previous' in p; p = p.previous) {
+        if (prerequisites.has(p.step.operation)) prior.push(p.step.operation);
+      }
+      events = [...new Set(prior.reverse())];
+    }
+    for (const name of Object.keys(scopes)) if (keyed.has(name)) {
+      const entries = scopes[name] as Instances, keys = Object.keys(entries).sort();
+      if (keys.length) scopes[name] = Object.fromEntries(keys.map(k => [k, entries[k]]));
+      else delete scopes[name];
+    }
+    // В состоянии хранятся только отличия от начальных значений.
+    const delta = Object.keys(states).sort().map(name => [name, states[name]]);
+    const key = JSON.stringify([delta, scopes, events]);
+    const known = seen.get(key);
+    if (known !== undefined && known <= path.length) return;
+    seen.set(key, path.length);
+    (layers[path.length] ??= []).push({ key, states, scopes, path, steps, scenario, changed, events });
+  }
+  function advance(states: States, scopes: Scopes, path: Path, call: Trace, scenario?: string) {
+    for (const [name, id] of Object.entries(call.transitions)) {
+      const state: string = rules.get(id)!.args[1];
+      const scope = protocols.get(name)!.scope;
+      const param = scope ? ops.get(call.operation)!.parameters.find(p =>
+        p.type === scope && Object.hasOwn(call.arg, p.name)) : undefined;
+      if (keyed.has(name)) {
+        const key = meter().key(call.arg[param!.name]);
+        // Наблюдаемую трассу читаем целиком до постановки в очередь.
+        // Ветвление требует отдельной копии только на синтетическом пути.
+        const entries = (scopes[name] ??= Object.create(null)) as Instances;
+        if (state === initial[name]) delete entries[key];
+        else entries[key] = state;
+      } else {
+        if (state === initial[name]) delete states[name];
+        else states[name] = state;
+        if (param) scopes[name] = call.arg[param.name];
+      }
+      mark(state, path, scenario);
+    }
+  }
+
+  const start: Path = { length: 0 };
+  for (const state of Object.values(initial)) mark(state, start);
+  enqueue(Object.create(initial), Object.create(null), start, []);
+  for (const scenario of scenarios) {
+    if (scenario.status !== 'passed') continue;
+    let path: Path = start;
+    const states: States = Object.create(initial), scopes: Scopes = Object.create(null);
+    const byAlias = new Map(scenario.steps.filter(s => s.action === 'call').map(s => [s.alias, s]));
+    const calls: Trace[] = simulator.calls(scenario);
+    for (const call of calls) {
+      if (!samples.has(call.operation)) samples.set(call.operation, []);
+      samples.get(call.operation)!.push({ arg: call.arg, result: call.result });
+      path = extend(path, description(call, rules, byAlias));
+      advance(states, scopes, path, call, scenario.id);
+      if (enabled.reachability) for (const id of Object.values(call.transitions)) {
+        const state: string = rules.get(id)!.args[1];
+        if (!observed.has(state)) observed.set(state, []);
+        observed.get(state)!.push({ scenario: scenario.id, alias: call.alias, rule: id, source: call.source });
+      }
+    }
+    if (path.length && path.length <= depth) enqueue(states, scopes, path, scenario.steps, scenario.id);
+  }
+
+  let attempts = 0;
+  const rejected = new Map<string, number>();
+  function* frontier() {
+    for (let i = 0; i < layers.length; i++) {
+      const layer = layers[i];
+      layers[i] = undefined;
+      if (layer) yield* layer;
+    }
+  }
+  outer: for (const node of frontier()) {
+    if (seen.get(node.key)! < node.path.length) continue;
+    for (const group of (choices && node.changed ? choices.get(node.changed)! : actions)) {
+      if (!executable(group, node.states, keyed)) continue;
+      if (independent) {
+        // В порядке BFS первая проба локального состояния и ключа уже имеет
+        // кратчайший префикс. Очерёдность действий других автоматов несущественна.
+        const [name] = group.protocols;
+        const key = JSON.stringify([node.states[name], Object.hasOwn(node.scopes, name), node.scopes[name]]);
+        group.expanded ??= new Set();
+        if (group.expanded.has(key)) continue;
+        group.expanded.add(key);
+      }
+      if (node.path.length >= depth) { limited.add('depth'); continue; }
+      group.samples ??= values(group.op);
+      for (const arg of group.samples.args) {
+        const selected = project(node, group, arg);
+        if (keyed.size && !executable(group, selected)) continue;
+        const failures: Failure[] = [];
+        for (const outcome of group.samples.outcomes) {
+          if (attempts === budget) { limited.add('budget'); break outer; }
+          attempts++;
+          const sample = probe(group, arg, outcome, node.steps);
+          const calls: Trace[] = [];
+          const trial = simulator.run(sample, undefined, calls);
+          const diagnostic: Diagnostic | undefined = trial.diagnostics[0], origin = sample.steps.at(-1)!.source;
+          if (diagnostic?.code === 'CONDITION_UNKNOWN' && diagnostic.source === origin) {
+            group.unknown ??= diagnostic;
+          }
+          if (trial.scenario.status !== 'passed') {
+            if (proof) failures.push({ outcome, diagnostic, origin });
+            if (enabled.reachability && diagnostic) rejected.set(diagnostic.code, (rejected.get(diagnostic.code) ?? 0) + 1);
+            continue;
+          }
+          group.confirmed = true;
+          const call = calls.at(-1)!, [changed] = group.protocols;
+          const states: States = Object.create(initial);
+          if (!independent) Object.assign(states, node.states);
+          const scopes: Scopes = Object.create(null);
+          if (!independent) Object.assign(scopes, node.scopes);
+          else if (Object.hasOwn(node.scopes, changed)) scopes[changed] = node.scopes[changed];
+          for (const name of group.protocols) if (keyed.has(name) && Object.hasOwn(scopes, name)) {
+            scopes[name] = { ...scopes[name] as Instances };
+          }
+          const path = extend(node.path, description(call, rules));
+          advance(states, scopes, path, call, node.scenario);
+          enqueue(states, scopes, path, sample.steps, node.scenario, changed, node.events);
+        }
+        if (proof && failures.length && failures.length === group.samples.outcomes.length) {
+          const [name] = group.protocols;
+          const states = independent ? { [name]: selected[name] } : project(node, group, arg, true);
+          proof.failure({ ...node, states }, group, arg, failures);
+        }
+      }
+    }
+  }
+  // Отказ другой пробы и достижение того же состояния другим действием
+  // не подтверждают вызов, остановленный из-за нехватки данных.
+  for (const { op, unknown, confirmed } of actions) {
+    if (!unknown || confirmed || samples.has(op.id)) continue;
+    const rule = unknown.rule === undefined ? undefined : rules.get(unknown.rule);
+    limited.add('condition-unknown');
+    sampleLimits.push({ limit: 'condition-unknown', operation: op.id, source: rule?.source ?? op.source,
+      reason: unknown.code, ...(rule && { rule: rule.id,
+        paths: rule.kind === 'snapshot' ? ['old.data', 'new.data'] :
+          conditionPaths(timingPolicy(rule.kind) ? rule.args[0] : predicate(rule)) }) });
+  }
+  // Для контрпримеров нужен тот же обход, но не таблицы наблюдений и маршрутов.
+  const details = new Map<string, ProtocolReachability>();
+  let confirmed = 0, unknown = 0, unreachable = 0;
+  for (const [name, { report }] of protocols) {
+    const observedStates: string[] = [], unconfirmed: string[] = [];
+    for (const state of report.reachable) {
+      const entry = paths.get(state);
+      if (entry) {
+        proof?.trap(name, state, entry);
+        if (enabled.reachability) observedStates.push(state);
+      } else {
+        unknown++;
+        if (enabled.reachability) unconfirmed.push(state);
+      }
+    }
+    if (!enabled.reachability) continue;
+    confirmed += observedStates.length;
+    unreachable += report.unreachable.length;
+    const routes = observedStates.map(state => {
+      const {path, scenario} = paths.get(state)!;
+      return [state, pathRecord({state}, path, scenario ? {scenario} : {})] as const;
+    });
+    details.set(name, { initial:report.initial, reachable:report.reachable, confirmed:observedStates, unknown:unconfirmed,
+      unreachable:report.unreachable,
+      observations:Object.fromEntries(observedStates.filter(x => observed.has(x)).map(x => [x, observed.get(x)!] as const)),
+      paths:Object.fromEntries(routes) });
+  }
+  const truncated = limited.size > 0;
+  const status = !protocols.size ? 'not-evaluated' : truncated || unknown ? 'partial' : 'evaluated';
+  const reason = !protocols.size ? 'no-protocol' : limited.values().next().value ?? (unknown ? 'unknown' : undefined);
+  const limits: Omit<SearchReport, 'total'> = { status, ...(reason && { reason }), depth, budget, attempts, truncated,
+    limits: [...limited], sampleLimits, independent };
+  const { results, diagnostics } = proof?.finish() ?? {results:[], diagnostics:[]};
+  return {
+    reachability: enabled.reachability ? { ...limits, total: confirmed + unknown + unreachable, confirmed, unknown, unreachable,
+      protocols: Object.fromEntries(details), rejected: Object.fromEntries(rejected) } : off,
+    counterexamples: proof ? { ...limits, total: results.length, results } : off, diagnostics,
+  };
+}
+
+/** Проверяет топологию и ищет кратчайшие наблюдения в ограниченной области. */
+export function exploreBehavior(ir: Spec | null | undefined, { boundaries, scenarios = [], strong = false, stage,
+    depth = strong ? 12 : 6, budget = strong ? 5000 : 500, enabled = {
+      termination: stage !== 'reachability' && stage !== 'counterexamples',
+      reachability: stage !== 'termination' && stage !== 'counterexamples',
+      counterexamples: stage !== 'termination' && stage !== 'reachability',
+    } }: ExplorationOptions = {},
+    onSearch?: () => void): ExplorationReport {
+  for (const n of [depth, budget]) {
+    if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('Некорректная глубина или бюджет поиска');
+  }
+  if (!ir) return { termination: empty('no-spec'), reachability: empty('no-spec'),
+    counterexamples: empty('no-spec'), diagnostics: [] };
+  const protocols = topology(ir);
+  const termination = enabled.termination ? terminationReport(protocols) : off;
+  if (!enabled.reachability && !enabled.counterexamples) {
+    if (stage !== 'termination') return { termination, reachability: off, counterexamples: off, diagnostics: [] };
+    const diagnostics = [...protocols.values()].filter(p => p.report.withoutExit.length).map<Diagnostic>(p => ({
+      severity: 'warning', code: 'termination.no-exit', source: p.rule.source, rule: p.rule.id,
+      message: 'В графе нет пути к окончанию из ' + p.report.withoutExit.join(', '),
+    }));
+    return { termination, reachability: off, counterexamples: off, diagnostics };
+  }
+  onSearch?.();
+  // При прямом вызове вход мог не пройти analyzeSpec. Каждая ошибка
+  // оставляет возможные непроверенные поддеревья. Не используем их
+  // при обходе зависимостей времени, сборе подсказок и исполнении проб.
+  for (const rule of ir.rules) {
+    const policy = timingPolicy(rule.kind);
+    const expr = policy ? rule.args[0] : predicate(rule);
+    if (expr === undefined) continue;
+    const [issue] = inspect(expr, undefined, !policy).diagnostics;
+    if (!issue) continue;
+    return { termination, reachability: empty(issue.code), counterexamples: empty(issue.code),
+      diagnostics: [{ ...issue, rule: rule.id, source: rule.source }] };
+  }
+  boundaries ??= analyzeBoundaries(ir, scenarios, { strong });
+  const result = search(ir, protocols, boundaries, scenarios, strong, depth, budget, enabled);
+  return { ...result, termination };
+}

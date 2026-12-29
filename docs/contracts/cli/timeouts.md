@@ -1,13 +1,13 @@
 # Время на фазы контрактов
 
-В одном запуске фазы используют общую модель в памяти. Чтобы пропустить
+Чтобы пропустить
 повторную компиляцию и проверку связей между запусками, используйте
 [`--prepared FILE`](cache.md). В этом случае таймер `cache` ограничивает
 проверку актуальности и загрузку модели. Фазы `compile` и `check` пропускаются.
 
 ```sh
 npm run --silent contracts -- --root tools/contracts/examples/counters \
-  --strong --require-formalization --timeout compile=45 --timeout exploration=180
+  --timeout compile=45 --timeout exploration=180
 npm run --silent contracts -- --root tools/contracts/examples/counters \
   --stage mutations --timeout scenarios=30 --timeout mutations=120 --format json
 ```
@@ -15,7 +15,7 @@ npm run --silent contracts -- --root tools/contracts/examples/counters \
 Во второй команде на сценарии отведено 30 с, на мутации — 120 с.
 По умолчанию у фаз нет ограничения времени. Для `--timeout` и объекта
 `timeouts` в [API](api.md) действуют [общие правила](../../timeouts.md).
-Python принимает те же имена и позволяет ограничить весь процесс через `contracts`.
+Общий валидатор принимает те же имена и дополнительно поддерживает общий лимит `contracts`.
 
 ## Имена для `--timeout` и `timeouts`
 
@@ -47,14 +47,24 @@ Python принимает те же имена и позволяет огран�
 на весь поиск есть 30 с. При отдельном `--stage counterexamples` из этих
 двух лимитов действует только `exploration=90`. Для отдельного графа
 и `--stage gherkin` также учитываются основное имя и имя выбранного этапа.
-Лимит пропущенной фазы не запускает её.
+
+У `--stage compile --graphs` те же лимиты, что и у `--stage structural` —
+`graphs` и `structural`. Если к `compile --graphs` добавить
+`--require-formalization`, экспортируются все три графа и учитываются также
+`data` и `behavior`. Этапы `structural`, `data` и `behavior` всегда
+экспортируют только выбранный граф.
+
+При [отключении](skips.md) части анализа её таймер не ограничивает
+оставшуюся работу. Например, `--skip reachability` исключает лимит
+`reachability` из общего поиска. При `--skip scenarios` остаётся только
+разбор Gherkin, для которого действует отдельный лимит `gherkin`.
 
 ## Как читать результат
 
 При превышении времени проверка контрактов прерывается с кодом выхода `1`.
 В `diagnostics` ищите `code: "TIMEOUT"`. Поле `stage` показывает выбранный
 этап, `phase` — основное имя фазы из таблицы, `timeoutSeconds` — лимит.
-Запуск рабочего потока и вывод отчёта в отсчёт фаз не входят.
+На вывод отчёта лимиты фаз не распространяются.
 
 Таймеры совместимы с [`strong`](strong.md). Увеличение времени не меняет
 глубину поиска, число попыток или повторов. Для них в обычном режиме служат

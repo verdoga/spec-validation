@@ -1,0 +1,4 @@
+{
+  "extends": "../../tsconfig.json",
+  "include": ["validate.mts", "spec_validation/**/*.mts"]
+}

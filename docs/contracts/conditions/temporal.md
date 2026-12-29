@@ -1,12 +1,16 @@
 # Конечные трассы
 
-```js
-import { evaluateCondition } from "@spec-validation/contracts/src/conditions.mjs";
+```ts
+import { evaluateCondition } from "@spec-validation/contracts";
 
-const trace = [{event: "start", time: 20}, {event: "finish", time: 60}];
-evaluateCondition({within: ["start", "finish", 40]}, {trace}); // true
-evaluateCondition({next: {eq: [{path: "event"}, "finish"]}}, {trace, index: 0}); // true
-evaluateCondition({next: true}, {trace, index: 1, complete: false}); // null
+const trace: { event: string; time: number }[] = [
+  { event: "start", time: 20 },
+  { event: "finish", time: 60 }
+];
+const nextFinish = { next: { eq: [{ path: "event" }, "finish"] } };
+evaluateCondition({ within: ["start", "finish", 40] }, { trace }); // true
+evaluateCondition(nextFinish, { trace, index: 0 }); // true
+evaluateCondition({ next: true }, { trace, index: 1, complete: false }); // null
 ```
 
 `trace` — массив контекстов. `index` по умолчанию равен 0. Для `always`, `eventually`,
@@ -25,6 +29,12 @@ evaluateCondition({next: true}, {trace, index: 1, complete: false}); // null
 Допустимы числовые выражения.
 
 ```typespec
+import "@spec-validation/contracts";
+using Spec;
+namespace App;
+op start(): void;
+op stop(): void;
+
 @ensures(#{before: #["App.start", "App.stop", 2]})
 @ensures(#{after: #["App.start", "App.stop", 2, 1]})
 @ensures(#{within: #["App.start", "App.stop", 40, 2]})
@@ -37,6 +47,40 @@ op check(limit: int32): void;
 Последнее условие дополнительно проверяет предел `limit` по всем парам.
 Для `within` и `withinEach` допустим нулевой интервал. Отрицательный
 литерал, включая запись `#{literal: -1}`, даёт `condition.type`.
+
+В этом сценарии от первого запуска до остановки проходит 30 мс, от второго —
+40 мс. Вызов `App.check` проверяет обе пары.
+
+```gherkin
+# language: ru
+Функция: Длительность работы
+  Сценарий: Два запуска
+    Дано время 0
+    Когда вызываю App.start() как a
+    Тогда a имеет тип void
+    Дано время 30
+    Когда вызываю App.stop() как b
+    Тогда b имеет тип void
+    Дано время 50
+    Когда вызываю App.start() как c
+    Тогда c имеет тип void
+    Дано время 90
+    Когда вызываю App.stop() как d
+    Тогда d имеет тип void
+    Когда вызываю App.check(limit=40) как report
+    Тогда report имеет тип void
+```
+
+Сохраните эти два фрагмента как `main.tsp` и `clock.feature` в одном каталоге.
+Из корня инструментария запустите команду, подставив путь к каталогу.
+
+```sh
+node tools/contracts/src/cli.mjs --root /path/to/project --stage scenarios
+```
+
+В этом примере условия заданы только у `App.check`. При полном запуске
+[строгий режим](../cli/strong.md) сообщит `formalization.missing` для
+`App.start` и `App.stop`, у которых нет собственных правил.
 
 `beforeEach`, `afterEach` и `withinEach` сопоставляют первое событие одного
 вида с первым другого, второе со вторым и так далее. Оба списка должны быть

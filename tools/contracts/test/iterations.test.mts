@@ -1,0 +1,408 @@
+import type { Rule, Spec } from '../src/index.mjs';
+import test, { type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { analyzeImpact, analyzeSpec, assessMutations, compileSpec, parseFeature, simulate } from '../src/index.mjs';
+
+async function fixture(t: TestContext, spec: string, expected?: Record<string, string>) {
+  const root = await mkdtemp(join(tmpdir(), 'spec-iterations-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'test.tsp'), 'import "@spec-validation/contracts"; using Spec; namespace App;\n' + spec);
+  const ir = await compileSpec({ root, entries: ['test.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  const { diagnostics } = analyzeSpec(ir);
+  if (!expected) assert.deepEqual(diagnostics, []);
+  else {
+    const owners = new Map(ir.rules.map(rule => [rule.id, rule.owner]));
+    assert.deepEqual(diagnostics.map(d => [owners.get(d.rule), d.code]).sort(), Object.entries(expected).sort());
+  }
+  return ir;
+}
+
+function run(ir: Spec, body: string, code?: string) {
+  const feature = parseFeature('Feature: Calls\nScenario: Series\n' + body + '\nThen p is void');
+  assert.deepEqual(feature.diagnostics, []);
+  const result = simulate(ir, feature.scenarios[0]);
+  assert.deepEqual(result.diagnostics.map(d => d.code), code ? [code] : [], JSON.stringify(result.diagnostics));
+  if (!code) assert.equal(result.scenario.status, 'passed');
+  return result;
+}
+
+test('повтор после чтения требует свой результат, хотя оба значения совпадают', async t => {
+  const ir = await fixture(t, `
+    enum S { read, save }
+    model Row { key: string; }
+    op read(): Row;
+    op save(key:string):void;
+    @call(S.read, read, {count:2})
+    @call(S.save, save, {count:2, after:S.read})
+    @flow(S.read, Row, S.save, save::parameters.key, {field:"key"})
+    op run():void;`);
+  const start = 'When I call App.run() as p';
+  const read = (n: number) => 'When I call App.read() as r' + n + ' at p.App.S.read\nThen r' + n + ' is App.Row = {"key":"A"}';
+  const save = (n: number) => 'When I call App.save(key=$r' + n + '.key) as s' + n + ' at p.App.S.save';
+  const body = [start, read(1), read(2), save(1), save(2)].join('\n');
+  const { graph, scenario } = run(ir, body);
+  const edges = graph.filterEdges((_, a) => a.site === 'App.S.save');
+  assert.deepEqual(edges.map(e => graph.getEdgeAttribute(e, 'iteration')), [0, 1]);
+  assert.equal(scenario.hits.flows.length, 2);
+  run(ir, body.replace('$r2.key', '$r1.key'), 'FLOW_ORIGIN');
+  run(ir, body.replace('$r1.key', '$r2.key'), 'FLOW_ORIGIN');
+  run(ir, [start, read(1), save(1), save(2).replace('$r2', '$r1'), read(2)].join('\n'), 'CALL_ORDER');
+});
+
+test('преобразование связывает обе пары псевдонимов', async t => {
+  const ir = await fixture(t, `
+    enum S { read, parse, save }
+    op read():string;
+    op parse(text:string):int32;
+    op save(n:int32):void;
+    @call(S.read,read,{count:2})
+    @call(S.parse,parse,{count:2,after:S.read})
+    @call(S.save,save,{count:2,after:S.parse})
+    @derive(S.read,string,S.save,save::parameters.n,parse)
+    op run():void;`);
+  const body = `When I call App.run() as p
+    When I call App.read() as a at p.App.S.read
+    Then a is string = "1"
+    When I call App.read() as b at p.App.S.read
+    Then b is string = "1"
+    When I call App.parse(text=$a) as x at p.App.S.parse
+    Then x is int32 = 1
+    When I call App.parse(text=$b) as y at p.App.S.parse
+    Then y is int32 = 1
+    When I call App.save(n=$x) as c at p.App.S.save
+    When I call App.save(n=$y) as d at p.App.S.save`;
+  run(ir, body);
+  run(ir, body.replace('text=$b', 'text=$a'), 'FLOW_ORIGIN');
+  run(ir, body.replace('n=$y', 'n=$x'), 'FLOW_ORIGIN');
+});
+
+test('on оставляет нужные позиции исходного массива даже при чередовании исходов', async t => {
+  const ir = await fixture(t, `
+    enum S { read, save }
+    @requires(#{eq: #[#{path:"iteration.index"}, #{path:"arg.i"}]})
+    op read(i:int32):string | false;
+    op save(i:int32, key:string):void;
+    @call(S.read, read, {forEach:"arg.ids", parameter:read::parameters.i})
+    @call(S.save, save, {forEach:"arg.ids", parameter:save::parameters.i, after:S.read, on:string})
+    @flow(S.read,string,S.save,save::parameters.key)
+    @ensures(#{and: #[
+      #{eq: #[#{path:"history.App.S.read.0.type"}, "false"]},
+      #{eq: #[#{path:"history.App.S.read.1.arg.i"}, 1]},
+      #{eq: #[#{path:"history.App.S.read.1.result"}, "A"]},
+      #{eq: #[#{path:"steps.App.S.read.arg.i"}, 3]},
+      #{sameOrigin: #[#{path:"history.App.S.read.1.result"}, #{path:"history.App.S.save.0.arg.key"}]}
+    ]})
+    op run(ids:int32[]):void;`);
+  const body = `When I call App.run(ids=[0,1,2,3]) as p
+    When I call App.read(i=0) as a at p.App.S.read
+    Then a is false
+    When I call App.read(i=1) as b at p.App.S.read
+    Then b is string = "A"
+    When I call App.read(i=2) as c at p.App.S.read
+    Then c is false
+    When I call App.read(i=3) as d at p.App.S.read
+    Then d is string = "A"
+    When I call App.save(i=1,key=$b) as x at p.App.S.save
+    When I call App.save(i=3,key=$d) as y at p.App.S.save`;
+  run(ir, body);
+  run(ir, body.replace('key=$d', 'key=$b'), 'FLOW_ORIGIN');
+  run(ir, body.replace('i=3,key', 'i=2,key'), 'CALL_ELEMENT');
+  run(ir, body.replace('read(i=2)', 'read(i=3)'), 'PRECONDITION_FAILED');
+  const early = body.split('\n');
+  const [first, second] = early.splice(9);
+  early.splice(7, 0, first, second.replace('key=$d', 'key=$b'));
+  run(ir, early.join('\n'), 'CALL_ORDER');
+});
+
+test('для forEach берём отфильтрованные вложенные массивы результата по выбранному исходу', async t => {
+  const ir = await fixture(t, `
+    enum S { load, save }
+    model Group { active:boolean; items:string[]; }
+    model Batch { groups:Group[]; }
+    op load():Batch | false;
+    op save(key:string):void;
+    @call(S.load,load)
+    @call(S.save,save, {after:S.load, on:Batch,
+      forEach:{flatMap:[{filter:[{path:"steps.App.S.load.result.groups"},{path:"item.active"}]},
+                        {path:"item.items"}]}, parameter:save::parameters.key})
+    op run():void;`);
+  const start = 'When I call App.run() as p';
+  const load = 'When I call App.load() as x at p.App.S.load';
+  const groups = 'Then x is App.Batch = {"groups":[{"active":false,"items":["Z"]},{"active":true,"items":["A"]}]}';
+  const save = 'When I call App.save(key="A") as a at p.App.S.save';
+  const body = [start, load, groups, save].join('\n');
+  const { scenario } = run(ir, body);
+  run(ir, body.replace('key="A"', 'key="Z"'), 'CALL_ELEMENT');
+  run(ir, [start, save, load, groups].join('\n'), 'CALL_ORDER');
+  run(ir, [start, load, 'Then x is App.Batch'].join('\n'), 'CONDITION_UNKNOWN');
+  run(ir, [start, load, 'Then x is false'].join('\n'));
+  const impact = analyzeImpact(ir, { targets: ['App.load'] });
+  assert.ok(impact.operations.includes('App.save'));
+  const score = assessMutations(ir, [scenario], { kinds: ['reverseOrder'] });
+  assert.equal(score.results[0].reason, 'order-conflict');
+});
+
+test('история повторов и декартово произведение дают типизированные кортежи', async t => {
+  const ir = await fixture(t, `
+    enum S { read, save }
+    op read():string;
+    op save(pair:[string, int32]):void;
+    @call(S.read,read,{count:2})
+    @call(S.save,save,{forEach:{cartesian:[
+      {map:[{path:"history.App.S.read"},{path:"item.result"}]},{path:"arg.ids"}]},
+      parameter:save::parameters.pair})
+    op run(ids:int32[]):void;`);
+  const body = `When I call App.run(ids=[2,3]) as p
+    When I call App.read() as a at p.App.S.read
+    Then a is string = "A"
+    When I call App.read() as b at p.App.S.read
+    Then b is string = "B"
+    When I call App.save(pair=["A",2]) as x at p.App.S.save
+    When I call App.save(pair=["A",3]) as y at p.App.S.save
+    When I call App.save(pair=["B",2]) as z at p.App.S.save
+    When I call App.save(pair=["B",3]) as w at p.App.S.save`;
+  run(ir, body);
+  run(ir, body.replace('["B",3]', '["A",3]'), 'CALL_ELEMENT');
+  const lines = body.split('\n');
+  lines.splice(3, 0, lines.splice(5, 1)[0]);
+  run(ir, lines.join('\n'), 'CALL_ORDER');
+});
+
+test('статическая проверка пути, исхода, порядка, типа элементов и опечаток', async t => {
+  const ir = await fixture(t, `
+    enum S { read, save }
+    model Batch { items:string[]; optional?:string[]; ids:int32[]; }
+    op read():Batch;
+    op save(text:string):void;
+    @call(S.read,read)
+    @call(S.save,save,{forEach:"steps.App.S.read.result.items",parameter:save::parameters.text})
+    op run(rows:Batch[]):void;`);
+  const read = ir.rules.find(r => r.args[0] === 'App.S.read');
+  const save = ir.rules.find(r => r.args[0] === 'App.S.save');
+  const check = (rules: Rule[], code: string) => assert.deepEqual(analyzeSpec({ ...ir, rules }).diagnostics.map(d => d.code), [code]);
+  const change = (r: Rule, options: Record<string, unknown>) => ({ ...r, args: [...r.args.slice(0, 2), { ...r.args[2], ...options }] });
+  const result = 'steps.App.S.read.result.';
+  const group = { path: 'arg.rows' };
+  const path = (name: string) => ({ path: name });
+  for (const forEach of [result + 'missing', result + 'optional', 'steps.App.S.read.arg.items',
+    'steps.App.S.other.result.items', 'arg.bad', 'arg.rows.0.ids.0', 'result', 'new.state',
+    { flatMap: [group, path('item.optional')] }, { filter: [group, path('item.unknown')] },
+    { filter: [group, path('item.items')] }, { map: [group, path('vars.future')] }]) {
+    check([read, change(save, { forEach })], 'call.collection');
+  }
+  for (const forEach of [result + 'ids', { flatMap: [group, path('item.ids')] },
+    { filter: [path(result + 'ids'), true] }, { cartesian: [path(result + 'ids')] }]) {
+    check([read, change(save, { forEach })], 'call.element');
+  }
+  check([change(read, { count: 2 }), save], 'call.collection');
+  check([change(read, { after: 'App.S.save' }), save], 'call.cycle');
+  for (const name of ['history.App.S.unknown.0.type', 'history.App.S.read.key', 'history.App.S.read.-1.result',
+    'history.App.S.read.0.result.missing', 'iteration.number', 'iteration.index.missing', 'self.name']) {
+    check([read, save, { id: 'check', owner: 'App.run', kind: 'ensures', args: [{ exists: path(name) }] }],
+      'condition.path');
+  }
+  const body = `When I call App.run(rows=[]) as p
+    When I call App.read() as a at p.App.S.read
+    Then a is App.Batch = {"items":["A"],"ids":[]}
+    When I call App.save(text="A") as b at p.App.S.save`;
+  run(ir, body);
+  run(ir, body.replace('text="A"', 'text="B"'), 'CALL_ELEMENT');
+});
+
+test('снимок vars не видит текущих и будущих вызовов, но сохраняет происхождение доступных', async t => {
+  const ir = await fixture(t, `
+    op read():string;
+    @requires(#{and: #[
+      #{absent: #{path:"vars.later"}}, #{absent: #{path:"vars.p"}},
+      #{sameOrigin: #[#{path:"vars.a"}, #{path:"arg.value"}]},
+      #{eq: #[#{keys: #{path:"vars"}}, #["a"]]}
+    ]})
+    op run(value:string):void;`);
+  const body = `When I call App.read() as a
+    Then a is string = "A"
+    When I call App.run(value=$a) as p
+    When I call App.read() as later
+    Then later is string = "A"`;
+  run(ir, body);
+  run(ir, body.replace('value=$a', 'value="A"'), 'CONDITION_UNKNOWN');
+});
+
+test('forEach различает подтипы с одинаковыми полями и на вложенном уровне', async t => {
+  const ir = await fixture(t, `
+    model Base { id:int32; }
+    model A extends Base {}
+    model B extends Base {}
+    model Group { values:Base[]; }
+    enum S { read, save }
+    op read(item:Base):void;
+    op save(item:Group):void;
+    @call(S.read,read,{forEach:"arg.rows",parameter:read::parameters.item})
+    @call(S.save,save,{forEach:"arg.groups",parameter:save::parameters.item})
+    op run(rows:Base[], groups:Group[]):void;`);
+  const row = '{"$type":"App.A","id":1}', group = '{"values":[' + row + ']}';
+  const body = 'When I call App.run(rows=[' + row + '],groups=[' + group + ']) as p\n' +
+    'And I call App.read(item=' + row + ') as a at p.App.S.read\n' +
+    'And I call App.save(item=' + group + ') as b at p.App.S.save';
+  run(ir, body);
+  for (const value of [row, group]) {
+    run(ir, body.replace('item=' + value, 'item=' + value.replace('App.A', 'App.B')), 'CALL_ELEMENT');
+  }
+});
+
+test('forEach проверяет обязательный путь и тип элемента во всех вариантах объединения', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    op save(id:string):void;
+    model Batch { ids:string[]; }
+    model Tagged { ids:("x" | "y")[]; tag:int32; }
+    union Group { Batch, Tagged }
+    model Packet { group:Group; }
+    @call(S.save,save,{forEach:"arg.value.ids",parameter:save::parameters.id})
+    op run(value:Batch | Tagged):void;
+    @call(S.save,save,{forEach:"arg.packet.group.ids",parameter:save::parameters.id})
+    op nested(packet:Packet):void;
+    @call(S.save,save,{forEach:{flatMap:[{path:"arg.groups"},{path:"item.ids"}]},parameter:save::parameters.id})
+    op flatten(groups:Group[]):void;`);
+  const child = 'And I call App.save(id="x") as a at p.App.S.save';
+  for (const call of ['run(value={"ids":["x"]})', 'run(value={"ids":["x"],"tag":1})',
+    'nested(packet={"group":{"ids":["x"],"tag":1}})', 'flatten(groups=[{"ids":[]},{"ids":["x"],"tag":2}])']) {
+    const body = 'When I call App.' + call + ' as p\n' + child;
+    run(ir, body);
+    run(ir, body.replace('id="x"', 'id="y"'), 'CALL_ELEMENT');
+  }
+  const result = run(ir, 'When I call App.run(value={"ids":[]}) as p');
+  assert.deepEqual(result.scenario.hits.calls, []);
+  assert.ok(analyzeImpact(ir, { targets: ['App.Tagged.ids'] }).operations.includes('App.save'));
+
+  const call = '@call(S.save,save,{forEach:"arg.value.ids",parameter:save::parameters.id})';
+  await fixture(t, `
+    enum S { save }
+    op save(id:string):void;
+    model Batch { ids:string[]; }
+    model Missing { other:string[]; }
+    model Optional { ids?:string[]; }
+    model Scalar { ids:string; }
+    model Wrong { ids:int32[]; }
+    model Lists { ids:string[] | int32[]; }
+    model Mixed { ids:(string | int32)[]; }
+    ${call} op absent(value:Batch | Missing):void;
+    ${call} op optional(value:Batch | Optional):void;
+    ${call} op scalarBranch(value:Scalar | Batch):void;
+    ${call} op wrong(value:Wrong | Batch):void;
+    ${call} op lists(value:Lists):void;
+    ${call} op mixed(value:Mixed):void;`, {
+    'App.absent': 'call.collection', 'App.optional': 'call.collection', 'App.scalarBranch': 'call.collection',
+    'App.wrong': 'call.element', 'App.lists': 'call.element', 'App.mixed': 'call.element',
+  });
+});
+
+test('forEach читает снимок до операции по пути и в выражении, сохраняет граф и влияние', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Queue { ids:string[]; }
+    op save(id:string):void;
+    @snapshot(Queue)
+    @call(S.save,save,{forEach:"old.data.ids",parameter:save::parameters.id})
+    op resume():void;
+    @call(S.save,save,{forEach:{map:[{path:"old.data.ids"},{path:"item"}]},parameter:save::parameters.id})
+    @snapshot(Queue)
+    op copy():void;
+    @snapshot(Queue)
+    @call(S.save,save,{forEach:{filter:[{old:"data.ids"},{ne:[{path:"item"},""]}]},parameter:save::parameters.id})
+    op select():void;`);
+  const { data } = analyzeSpec(ir);
+  for (const op of ['App.resume', 'App.copy', 'App.select']) {
+    const start = 'Given snapshot before p = {"ids":["x","y"]}\nWhen I call ' + op + '() as p';
+    const save = (id: string) => 'And I call App.save(id="' + id + '") as ' + id + ' at p.App.S.save';
+    const end = 'Then snapshot after p = {"ids":[]}';
+    const { scenario } = run(ir, [start, save('x'), save('y'), end].join('\n'));
+    assert.equal(scenario.hits.calls.length, 2);
+    run(ir, [start, save('y'), save('x'), end].join('\n'), 'CALL_ELEMENT');
+    run(ir, [start, end].join('\n'), 'CALL_COUNT');
+    run(ir, start, 'CONDITION_UNKNOWN');
+    const empty = run(ir, [start.replace('"x","y"', ''), end].join('\n'));
+    assert.deepEqual(empty.scenario.hits.calls, []);
+    const snapshot = ir.rules.find(r => r.owner === op && r.kind === 'snapshot');
+    const path = op + '::old.data.ids';
+    assert.ok(data.hasDirectedEdge(snapshot.id, path));
+    assert.ok(data.hasDirectedEdge(path, 'App.save::parameters.id'));
+  }
+  const impact = analyzeImpact(ir, { targets: ['App.Queue.ids'] });
+  const chain = impact.results[0].paths.find(row => row.operation === 'App.save');
+  assert.deepEqual(chain.steps.slice(-3, -1).map(edge => edge.kind), ['snapshotValue', 'forEach']);
+  assert.equal(chain.steps.at(-2).target, 'App.save::parameters.id');
+});
+
+test('forEach исключает недоступные или необязательные поля снимка и неподходящие элементы', async t => {
+  const call = (path: string) => '@call(S.save,save,{forEach:' + path + ',parameter:save::parameters.id})';
+  await fixture(t, `
+    enum S { save }
+    model Queue { ids:string[]; maybe?:string[]; numbers:int32[]; }
+    op save(id:string):void;
+    ${call('"old.data.ids"')} op missing():void;
+    @snapshot(Queue) ${call('"old.data.maybe"')} op optional():void;
+    @snapshot(Queue) ${call('"old.data.unknown"')} op typo():void;
+    @snapshot(Queue) ${call('"new.data.ids"')} op future():void;
+    @snapshot(Queue) ${call('{new:"data.ids"}')} op expression():void;
+    @snapshot(Queue) ${call('{old:"data.numbers"}')} op wrong():void;`, {
+    'App.missing': 'call.collection', 'App.optional': 'call.collection', 'App.typo': 'call.collection',
+    'App.future': 'call.collection', 'App.expression': 'call.collection', 'App.wrong': 'call.element',
+  });
+});
+
+test('map после filter по type использует только выбранный исход, не меняя полную историю', async t => {
+  const ir = await fixture(t, `
+    enum S { load, save }
+    model Row { id:string; }
+    op load(id:string):Row | false;
+    op save(row:Row):void;
+    @call(S.load,load,{forEach:"arg.ids",parameter:load::parameters.id})
+    @call(S.save,save,{after:S.load,on:Row,
+      forEach:{map:[{filter:[{path:"history.App.S.load"},{eq:[{path:"item.type"},"App.Row"]}]},{path:"item.result"}]},
+      parameter:save::parameters.row})
+    op run(ids:string[]):void;`);
+  const start = `When I call App.run(ids=["a","b","c"]) as p
+    And I call App.load(id="a") as a at p.App.S.load
+    Then a is App.Row = {"id":"a"}
+    When I call App.load(id="b") as b at p.App.S.load
+    Then b is false
+    When I call App.load(id="c") as c at p.App.S.load
+    Then c is App.Row = {"id":"c"}`;
+  const save = (key: string) => 'When I call App.save(row=$' + key + ') as s' + key + ' at p.App.S.save';
+  run(ir, [start, save('a'), save('c')].join('\n'));
+  run(ir, [start, save('c'), save('a')].join('\n'), 'CALL_ELEMENT');
+  run(ir, [start, save('a')].join('\n'), 'CALL_COUNT');
+  run(ir, start.replaceAll(/App.Row = .*$/gm, 'false'));
+  const empty = run(ir, 'When I call App.run(ids=[]) as p');
+  assert.deepEqual(empty.scenario.hits.calls, []);
+  const { data } = analyzeSpec(ir);
+  assert.ok(data.hasDirectedEdge('App.load::result:App.Row', 'App.run#App.S.load'));
+  assert.ok(!data.hasDirectedEdge('App.load::result:false', 'App.run#App.S.load'));
+  assert.ok(analyzeImpact(ir, { targets: ['App.load'] }).operations.includes('App.save'));
+
+  const rule = ir.rules.find(r => r.args[0] === 'App.S.save');
+  const options = rule.args[2];
+  const path = (name: string) => ({ path: name });
+  const source = path('history.App.S.load'), type = path('item.type');
+  const map = (list: unknown) => ({ map: [list, path('item.result')] });
+  const filter = (condition: unknown) => ({ filter: [source, condition] });
+  const check = (forEach: unknown, expected?: string, extra?: Record<string, unknown>) => {
+    const changed = { ...rule, args: [...rule.args.slice(0, 2), { ...options, forEach, ...extra }] };
+    const result = analyzeSpec({ ...ir, rules: ir.rules.map(r => r === rule ? changed : r) });
+    assert.deepEqual(result.diagnostics.map(d => d.code), expected ? [expected] : [], JSON.stringify(forEach));
+  };
+  check(options.forEach, undefined, { after: undefined, on: undefined });
+  check(map({ filter: [source, 'row', { eq: [{ literal: 'App.Row' }, path('row.type')] }] }));
+  for (const predicate of [{ eq: [type, 'App.Missing'] }, { eq: [path('item.typo'), 'App.Row'] },
+    { eq: [type, false] }, { eq: [type] }, type]) check(map(filter(predicate)), 'call.collection');
+  for (const predicate of [true, { eq: [type, 'false'] }, { eq: [path('item.arg.id'), 'App.Row'] },
+    { or: [{ eq: [type, 'App.Row'] }, true] }]) check(map(filter(predicate)), 'call.element');
+  check(map(source), 'call.element');
+  check({ let: ['rows', options.forEach, map(source)] }, 'call.element');
+  check({ let: ['rows', map(source), options.forEach] });
+  check({ if: [true, options.forEach, map(source)] }, 'call.element');
+});

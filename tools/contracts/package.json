@@ -18,8 +18,10 @@
   "engines": { "node": "^22.18.0 || >=24.11.0" },
   "files": ["lib", "src"],
   "scripts": {
-    "test": "node --test",
-    "build": "node --check src/cli.mjs && node --input-type=module -e \"import '@spec-validation/contracts'\" && tsp compile lib/main.tsp --no-emit --warn-as-error"
+    "prepare": "tsc && node -e \"require('node:fs').chmodSync('src/cli.mjs', 0o755 & ~process.umask())\"",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run prepare && node --check src/cli.mjs && node --input-type=module -e \"import '@spec-validation/contracts'\" && tsp compile lib/main.tsp --no-emit --warn-as-error",
+    "test": "tsc && node --test \"test/*.test.mts\""
   },
   "dependencies": {
     "@cucumber/gherkin": "43.1.2",

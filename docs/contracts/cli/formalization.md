@@ -1,27 +1,41 @@
 # Полнота формализации
 
-Чтобы найти операции без поведенческого правила, запустите отдельный этап.
+В [примере заявки](../design/example.md) сценарии покрывают все восемь
+метрик на 100%. При этом правило поведения есть у 2 из 5 операций.
+Покрытие показывает, что сценарий наблюдал операцию. Формализация показывает,
+какие обязательства автор спецификации задал самой операции.
+
+## Пример
+
+Чтобы получить сводку без обязательного порога, выполните отдельный этап.
 Ему достаточно TypeSpec.
 
 ```sh
-npm run --silent contracts -- --root tools/contracts/examples/approval --stage formalization
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/approval --stage formalization
 ```
 
-В этом примере проверяемые правила есть у 2 из 5 операций. Запуск
-`--strong` успешно проверяет все заявленные обязательства. С дополнительным
-флагом `--require-formalization` три пропуска дают код возврата 1.
-Для каждого пропуска выводится `formalization.missing` с именем операции
-и координатами объявления.
+Полная проверка ниже завершится с кодом 1. У `Approval.requested`,
+`Approval.estimated` и `Approval.notify` нет самостоятельных поведенческих
+правил. Каждое сообщение `formalization.missing` содержит имя операции
+и координаты её объявления.
 
 ```sh
-npm run --silent contracts -- --root tools/contracts/examples/approval --strong --require-formalization
-python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --spec-only --require-formalization
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/approval
 ```
 
-Флаг доступен на этапах с TypeSpec и включает проверку правил даже с
-`compile` и `structural`. В API и разделе `contracts` набора укажите
-`requireFormalization: true`. По умолчанию на этапах `formalization`,
-`all` и `strong` отчёт информационный. Ошибки компиляции исключают оценку.
+Чтобы проверить все остальные строгие требования, отключите только требование
+правила у каждой операции. Команда завершится успешно, а в отчёте останутся
+три пропуска. Для полного отключения оценки служит [`--skip formalization`](skips.md).
+
+```sh
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/approval --skip require-formalization
+```
+
+На отдельных этапах с TypeSpec, включая `compile` и `structural`, флаг
+`--require-formalization` добавляет проверку правил и требование к операциям.
+В обычном `all` и на этапе `formalization` оценка по умолчанию информационная.
+В [наборе](suite.md) и [API](api.md) используйте `requireFormalization`.
+Ошибки компиляции исключают оценку.
 
 ## Как читать JSON
 

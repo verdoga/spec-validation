@@ -34,4 +34,4 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/bulletin --stag
 для каждого состояния. Возможность выбора на реальных данных зависит
 от охран. Степень связности сама по себе не является нарушением.
 
-[Тесты](../../../tools/contracts/test/complexity.test.mjs) · [Все проверки](README.md)
+[Метрики графов](../graphs/metrics.md) · [Все проверки](README.md)

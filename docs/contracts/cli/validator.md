@@ -1,60 +1,81 @@
 # Выбор проверок через общий CLI
 
-В [Python CLI](../../../tools/validators/README.md) параметр `--check`
-выбирает проверку верхнего уровня, а `--stage` — один из [21 этапа](stages.md)
-внутри `contracts`. Команды используют те же [параметры анализа](README.md),
-что и Node.js. Для одного этапа достаточно `--root` и `--stage`.
+Команда [`spec-validate`](../../../tools/validators/README.md) принимает
+`--root DIR`. Без набора и явного выбора она проверяет всё, для чего
+нашлись входные файлы.
+
+| Найденные файлы | Что запускается |
+|---|---|
+| `.tsp` | `typespec` компилирует входы по отдельности с линтером. `contracts` проверяет их вместе, включая сценарии при наличии |
+| `.feature` без `.tsp` | Этап `gherkin` проверяет синтаксис и словарь |
+| `.dsl` | `structurizr` проверяет архитектуру. Нужны [Java и WAR](../../install.md#structurizr) |
+| `.md` | `links` проверяет локальные ссылки, изображения и якоря |
+
+## Одна проверка, этап или весь набор
 
 ```sh
-python3 tools/validators/validate.py --root tools/contracts/examples/dispatch \
+node tools/validators/validate.mjs --root tools/contracts/examples/counters
+node tools/validators/validate.mjs --root tools/contracts/examples/counters --check typespec --check contracts
+node tools/validators/validate.mjs --root tools/contracts/examples/dispatch \
   --stage impact --target Parcel.Label.id --format json
 ```
 
-В текстовом отчёте `impact` показывает до 20 строк с целями, затронутыми
-операциями и цепочками передачи данных. Для полного результата используйте
-`--format json`.
+- `--check NAME` оставляет только перечисленные проверки верхнего уровня.
+  Повторите флаг для нескольких имён. `--check contracts` выбирает анализ
+  контрактов с настройками набора или [полным режимом](strong.md) по умолчанию.
+- `--stage NAME` запускает только указанный [этап контрактов](stages.md)
+  и его зависимости. Это относится также к `--stage strong` и `--stage all`.
+  Из проверок верхнего уровня вместе с ним допустима только `--check contracts`.
+- `--strong` усиливает выбранную проверку контрактов. Если `contracts`
+  нет в списке `--check`, этот флаг ничего не меняет. Остальные параметры
+  анализа контрактов требуют включить `contracts`. Для обычного анализа
+  выберите `--stage all`. Чтобы сохранить остальные проверки проекта,
+  используйте `--skip strong`.
+- [`--skip NAME`](skips.md) исключает проверки из полного запуска.
+  Перечень имён и зависимостей даёт `--list-skips`.
 
-Если выбрана только проверка `contracts`, подходят маски Node.js, например
-`--strong --entry 'main.*'`. Для смешанного запуска указывайте расширения
-`.tsp` и `.dsl`, чтобы CLI мог распределить входы между проверками.
+## Набор и точки входа
 
-## Как работает выбор с набором
+`--suite PATH` задаёт [набор JSON](suite.md). Без `--check` запускаются
+все его разделы. Если набор содержит `typespec` и в проекте есть `.tsp`,
+добавляется и `contracts`. Для явного отбора из набора через `--check`
+нужен соответствующий раздел. Для `contracts` достаточно раздела `typespec`.
 
-| Параметры с `--suite` | Что запускается |
-|---|---|
-| `--prepare FILE` | Только `contracts` на этапе `check`, даже при `strong` в наборе |
-| `--stage NAME` без `--strong` | Только выбранный этап `contracts` с его зависимостями. Это относится и к `--stage strong` |
-| `--prepared FILE` без выбора этапа или проверки | Проверки набора и `contracts` с подготовленной моделью |
-| `--strong` | Все проверки набора и [строгая проверка](strong.md) контрактов. Допустимы `--prepared FILE` и `--stage strong` или `--stage all` |
+Без набора `--entry` меняет входы, сохраняя остальные применимые проверки.
+Пути и маски `.tsp` относятся к `typespec` и `contracts`, `.dsl` —
+к `structurizr`. Маски без однозначного расширения, например `'main.*'`,
+доступны при проверке одних контрактов.
 
-При выборе `--stage` или `--prepare` без `--strong` указывайте только входы
-контрактов. Файлы DSL и `--check` для других проверок здесь недопустимы.
-Без набора один `--prepared FILE` запускает `contracts`. Кеш относится
-только к этой проверке. Типы и примеры раздела `typespec`, Structurizr
-и ссылки проверяются по исходникам.
+С набором передавайте `--entry` при отдельном запуске контрактов через
+`--stage`, `--prepare` или `--prepared` без выбора других проверок.
+Если в `contracts` не заданы `entries`, используются `typespec.entries`.
+Этап `gherkin` читает только сценарии.
 
-## Подготовка и последующие запуски
+## Подготовка модели
 
-В [примере заявки](../../../tools/contracts/examples/approval/suite.json)
-уже включён строгий режим. Подготовьте модель, проверьте отдельно влияние
-операции и затем запустите весь набор.
+`--prepare` выполняет только `check` и создаёт [кеш](cache.md).
+`--prepared` без `--check` запускает только контракты. Для совместного
+запуска перечислите `--check contracts` и другие проверки. Кеш используется
+только для контрактов. В примере [заявки](../design/example.md) проверяем
+влияние изменения, затем все строгие требования, кроме наличия правил
+у каждой операции.
 
 ```sh
 set -eu
-cli=tools/validators/validate.py
+cli=tools/validators/validate.mjs
 root=tools/contracts/examples/approval
 work=$(mktemp -d)
 file="$work/approval.cache"
 
-python3 "$cli" --root "$root" --suite suite.json --prepare "$file"
-python3 "$cli" --root "$root" --suite suite.json --prepared "$file" \
+node "$cli" --root "$root" --suite suite.json --prepare "$file"
+node "$cli" --root "$root" --suite suite.json --prepared "$file" \
   --stage impact --target Approval.approve
-python3 "$cli" --root "$root" --suite suite.json --prepared "$file" --strong --format json
-python3 "$cli" --root "$root" --clear-cache "$file"
+node "$cli" --root "$root" --suite suite.json --prepared "$file" \
+  --skip require-formalization --format json
+node "$cli" --root "$root" --clear-cache "$file"
 rmdir "$work"
 ```
 
-В JSON найдите в `results` элемент с `id: "contracts"`.
-Фактический этап указан в `report.stage`, изменённые настройки набора —
-в `report.overrides`, если они есть. Сведения о [кеше](cache.md) находятся
-в `report.cache`. Правила замены параметров приведены в [справке набора](suite.md).
+В JSON найдите элемент `results` с `id: "contracts"`. Поле `report.stage`
+показывает выполненный этап, `report.overrides` — изменённые настройки набора,
+`report.cache` — статус кеша.

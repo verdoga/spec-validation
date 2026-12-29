@@ -1,11 +1,14 @@
 # Отрицательные сценарии
 
-Пример из [файла отправки](../../../tools/contracts/examples/dispatch/dispatch.feature) проверяет отказ на конкретном вызове.
+Операция [`Parcel.dispatch`](../../../tools/contracts/examples/dispatch/main.tsp)
+принимает только положительный вес. Для нуля ожидайте нарушение предусловия.
 
 ```gherkin
-Сценарий: Нулевой вес
-  Когда вызываю Parcel.dispatch(id=$parcel, weight=0) как delivery
-  Тогда нарушение PRECONDITION_FAILED
+# language: ru
+Функция: Проверка веса
+  Сценарий: Нулевой вес
+    Когда вызываю Parcel.dispatch(id="p", weight=0) как delivery
+    Тогда нарушение PRECONDITION_FAILED
 ```
 
 Код нарушения завершает сценарий. Его указывают сразу за отклонённым вызовом
@@ -24,4 +27,4 @@
 в покрытии исходов. Образец такого ветвления с литералом `"heavy"` есть в
 [английском сценарии](../../../tools/contracts/examples/dispatch/rejection.feature).
 
-[К началу раздела](README.md)
+[Две причины отказа с одним кодом](../mutations/rejections.md) · [Сценарии](README.md)

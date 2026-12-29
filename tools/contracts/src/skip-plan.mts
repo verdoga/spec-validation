@@ -1,0 +1,96 @@
+/** Общий каталог API и обоих CLI. Для справки и проверки флагов загрузка TypeSpec не нужна. */
+const descriptions = {
+  strong: "Обычный режим all без строгих порогов и неявного требования формализации",
+  "require-formalization": "Считать формализацию без требования правила для каждой операции",
+  formalization: "Не оценивать формализацию",
+  gherkin: "Не читать файлы .feature",
+  scenarios: "Только разбор Gherkin, без связи с TypeSpec и исполнения сценариев",
+  coverage: "Не вычислять метрики покрытия",
+  sensitivity: "Не повторять сценарии с подменой состояний",
+  mutations: "Не проводить мутационный анализ",
+  boundaries: "Не строить граничные точки для проверок и поиска",
+  termination: "Не оценивать завершение протоколов",
+  reachability: "Не оценивать достижимость состояний",
+  counterexamples: "Не искать контрпримеры",
+  impact: "Не анализировать влияние изменений",
+  complexity: "Не анализировать сложность графа поведения",
+  minimize: "Не сокращать набор сценариев",
+};
+
+export class InputError extends Error {}
+export type SkipName = keyof typeof descriptions;
+export type SkipPlan = Partial<Record<SkipName, `skip:${SkipName}`>>;
+export const skipNames = Object.freeze(Object.keys(descriptions) as SkipName[]);
+
+// Отключение входа отключает и проверки, которые иначе построили бы его заново.
+const dependent: Partial<Record<SkipName, readonly SkipName[]>> = {
+  formalization: ["require-formalization"],
+  gherkin: ["scenarios"],
+  scenarios: ["coverage", "sensitivity", "mutations"],
+  coverage: ["minimize"],
+  mutations: ["minimize"],
+  sensitivity: ["minimize"],
+  boundaries: ["reachability", "counterexamples", "minimize"],
+};
+
+function dependencies(id: SkipName) {
+  const names = new Set(dependent[id]);
+  for (const name of names) for (const next of dependent[name] ?? []) names.add(next);
+  return Object.freeze([...names]);
+}
+
+export const skipCatalog = Object.freeze(skipNames.map(id => Object.freeze({
+  id, description: descriptions[id], alsoSkips: dependencies(id),
+})));
+export const skipListing = skipCatalog.map(({id, description, alsoSkips}) =>
+  id.padEnd(24) + description + (alsoSkips.length ? ". Также отключает " + alsoSkips.join(", ") : "")).join("\n");
+
+export function buildSkipPlan(skip?: readonly string[]): SkipPlan {
+  if (skip === undefined) return {};
+  if (!Array.isArray(skip) || !skip.length) throw new InputError("Для --skip нужен непустой список имён");
+  const plan: SkipPlan = {};
+  for (const name of skip) {
+    const row = skipCatalog.find(entry => entry.id === name);
+    if (!row) throw new InputError("Неизвестное имя --skip " + String(name) + ". Список доступен по --list-skips");
+    const {id, alsoSkips} = row;
+    if (plan[id] === "skip:" + id) throw new InputError("Повтор --skip " + id);
+    plan[id] = `skip:${id}`;
+    for (const child of alsoSkips) plan[child] ??= `skip:${id}`;
+  }
+  return plan;
+}
+
+interface ModeOptions {
+  stage?: string;
+  strong?: boolean;
+  requireFormalization?: boolean;
+  skip?: readonly string[];
+  specOnly?: boolean;
+  prepare?: string;
+  clearCache?: string;
+}
+
+/** API, оба CLI и отчёт о таймауте используют один выбор этапа и формализации. */
+export function validationMode(options: ModeOptions, skip = buildSkipPlan(options.skip)) {
+  const {strong, specOnly, prepare, clearCache} = options;
+  let {stage} = options;
+  if (strong && stage !== undefined && stage !== "strong") {
+    throw new InputError("Выберите --strong или --stage " + stage);
+  }
+  if (stage === "strong" && strong === false) throw new InputError("Этап strong несовместим с strong=false");
+  if (stage === undefined) {
+    if (clearCache !== undefined) stage = "clear-cache";
+    else if (prepare !== undefined) stage = "check";
+    else stage = (strong ?? !(specOnly || skip.strong)) ? "strong" : "all";
+  }
+  const requireFormalization = options.requireFormalization ?? (stage === "strong" && !skip["require-formalization"]);
+  return {stage, requireFormalization, skip};
+}
+
+/** Зависимые пропуски с общей причиной печатаем одной строкой в обоих CLI. */
+export function* skipLines(report: {skipped?: readonly string[]; skipReasons?: Readonly<Record<string, string>>}) {
+  const groups = Map.groupBy(report.skipped ?? [], key => report.skipReasons?.[key]);
+  for (const [reason, names] of groups) {
+    yield "Пропущено — " + names.join(", ") + (reason ? " (not-evaluated, " + reason + ")" : "");
+  }
+}

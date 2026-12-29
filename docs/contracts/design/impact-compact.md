@@ -7,14 +7,15 @@
 
 ## Восстановление строки
 
-Из корня инструментария выполните команды в одной оболочке.
+Из корня инструментария передайте JSON из CLI в скрипт на TypeScript.
 
 ```sh
 node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch \
-  --stage impact --format json | node --input-type=module -e '
+  --stage impact --format json | node --input-type=module-typescript -e '
 import { text } from "node:stream/consumers";
-import { expandImpact } from "@spec-validation/contracts";
-const { impact } = JSON.parse(await text(process.stdin));
+import { expandImpact, type ValidationReport } from "@spec-validation/contracts";
+const { impact }: ValidationReport = JSON.parse(await text(process.stdin));
+if (!impact || !("mode" in impact)) throw new Error("Нет результатов анализа влияния");
 const row = expandImpact(impact, "Parcel.Label.id");
 console.log(row.direct, row.indirect, row.chains);
 '
@@ -36,21 +37,8 @@ console.log(row.direct, row.indirect, row.chains);
 - `mode` описывает форму отчёта. Полноту проверки показывают `status` и
   `processed` относительно `total`. Неизвестные имена остаются в диагностике.
 
-Форма выбирается до разворачивания путей по оценке объёма строк.
-Ориентир составляет 16 МиБ для всего проекта и 64 МиБ для явных целей.
-Для подробностей удобен `--stage impact --target Parcel.Label.id`.
+Чтобы запросить подробности, укажите `--stage impact --target Parcel.Label.id`.
 Даже для отдельной цели возможен компактный формат, если пути очень длинны.
-Восстанавливайте такие строки по одной, чтобы ограничить расход памяти.
+Раскрывайте такие строки по одной с помощью `expandImpact`.
 
-## Как считаются общие зависимости
-
-После превышения порога анализатор может обработать оставшиеся цели
-вместе. Вершины каждого цикла объединяются в компоненту сильной связности.
-От конечных компонент к начальным передаются множества доступных операций,
-правил и сценариев. Один элемент учитывается один раз, даже если к нему
-ведут несколько путей. Для экономии памяти множества обрабатываются блоками.
-
-Прямые зависимости подсчитываются отдельно по структуре до первой операции.
-Переход к владельцу правила разрешён только в начале пути от самого правила.
-Для восстановления подробной строки сохраняются исходные рёбра в прежнем
-порядке. Поэтому выбор кратчайшего пути при раскрытии остаётся тем же.
+[Влияние изменения](impact.md) · [API Node.js](../cli/api.md)

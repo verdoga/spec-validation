@@ -1,0 +1,85 @@
+import { collectionExpr, repeating } from './iterations.mjs';
+import { validPath } from './expression-values.mjs';
+
+import type { Operation, ReportRule, Rule } from './model.mjs';
+import type { TypeIndex } from './trace-types.mjs';
+
+interface Flow {
+  origin: string;
+  target: string;
+  producer: string;
+  consumer: string;
+  field?: string;
+  each?: boolean;
+  result?: string;
+  index?: number;
+}
+interface Context extends Pick<TypeIndex, 'flowTypes' | 'accepts'> {
+  ops: ReadonlyMap<string, Operation>;
+  lookup(site: string): Rule | undefined;
+  report: ReportRule;
+  link(site: string, details: Flow): void;
+}
+
+export const parentFlow = (kind: string) => kind === 'inputFlow' || kind === 'returnFlow';
+export const parameterName = (id: string) => id.split('::parameters.').at(-1)!;
+export const projection = (options?: { field?: string }) => options?.field ? '.' + options.field : '';
+
+export function inputElements(rule: Rule, call: Rule) {
+  const [source, , target, options] = rule.args;
+  const { forEach, parameter } = call.args[2] ?? {};
+  return options?.each === true || parameter === target &&
+    collectionExpr(forEach)?.path === 'arg.' + parameterName(source) + projection(options);
+}
+
+export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, accepts, report, link }: Context) {
+  const { kind, owner, args } = rule;
+  const [a, b, c, options = {}] = args;
+  const input = kind === 'inputFlow', name = input ? b : a;
+  const call = lookup(name);
+  const parent = ops.get(owner), child = call && ops.get(call.args[1]);
+  const fail = (code: string, message: string) => report(rule, 'flow.' + code, message);
+  if (!parent || !child || !call) return fail('site', 'Неизвестный шаг ' + name);
+  const parameter = (op: Operation, key: string) => op.parameters.find(p => op.id + '::parameters.' + p.name === key);
+  let provided: string, expected: string, optional: boolean | undefined, each = false;
+  if (input) {
+    const source = parameter(parent, a), target = parameter(child, c);
+    if (!source || !target) return fail('parameter', 'Проверьте параметры родителя и шага ' + name);
+    provided = source.type;
+    optional = source.optional;
+    expected = target.type;
+    each = inputElements(rule, call);
+    if (options.each !== undefined && typeof options.each !== 'boolean') {
+      return fail('index', 'В each нужно логическое значение');
+    }
+    if (each && (options.each === false || !repeating(call.args[2]))) {
+      return fail('index', 'Нужен повторный вызов с передачей элементов');
+    }
+  } else {
+    if (!child.returns.includes(b) || !parent.returns.includes(c) || b === 'void' || c === 'void') {
+      return fail('result', 'Проверьте исходы родителя и шага ' + name);
+    }
+    const { index } = options, repeat = call.args[2] ?? {};
+    if (index === undefined ? repeating(repeat)
+      : !Number.isSafeInteger(index) || index < 0 || index >= 0xffffffff ||
+        (repeat.forEach === undefined && index >= (repeat.count ?? 1))) {
+      return fail('index', 'Укажите допустимый номер вызова ' + name + ' с нуля');
+    }
+    provided = b;
+    expected = c;
+  }
+  const field = options.field;
+  if (field !== undefined && (!validPath(field) || field.split('.').length > 64)) {
+    return fail('field', 'Неизвестный путь ' + field);
+  }
+  const sources = flowTypes(provided, field, { parent: true, each, optional });
+  if (!sources) return fail('field', 'Неизвестный или необязательный путь ' + field);
+  if (!sources.length) return fail('type', 'Для each нужен массив');
+  if (!sources.every(id => accepts(expected, id))) {
+    return fail('type', 'Нельзя передать ' + sources.join(' | ') + ' в ' + expected);
+  }
+  link(name, input
+    ? { origin: a, target: c, producer: owner, consumer: child.id, field, each }
+    : { origin: child.id + '::result:' + b, target: owner + '::result:' + c, producer: child.id,
+      consumer: owner, field, result: b, index: options.index ?? 0 });
+}

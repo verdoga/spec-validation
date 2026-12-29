@@ -1,0 +1,220 @@
+import { analyzeSpec, type Analysis } from "./analysis.mjs";
+import { predicate } from "./coverage.mjs";
+import { contractGraph } from "./contract-graph.mjs";
+import { createSimulator } from "./trace.mjs";
+import { impactWalker } from "./impact-walk.mjs";
+import { sitePath } from "./iterations.mjs";
+import { parentFlow } from "./parent-flow.mjs";
+import { timingPolicy } from "./timing.mjs";
+import type { Diagnostic, Spec, StructuralGraph } from "./model.mjs";
+import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
+import type { CompactRow, Dependency, ImpactDetail, ImpactFlow, ImpactReport, ImpactRule, Invocation, Transfer } from "./impact-model.mjs";
+
+interface Graphs extends Pick<Analysis, 'behavior' | 'data'> {
+  structural: StructuralGraph;
+  scenarios?: ScenarioGraph;
+}
+interface ImpactOptions {
+  graphs?: Graphs;
+  targets?: readonly string[];
+  scenarios?: readonly Scenario[];
+}
+type Observed = Scenario & { status: Invocation['status'] };
+
+function append<T>(map: Map<string, T[]>, key: string, item: T) {
+  const entries = map.get(key);
+  if (entries) entries.push(item);
+  else map.set(key, [item]);
+}
+
+// Направление здесь — от изменяемого контракта к его пользователю.
+// Имена пространства имён, соседство в файле и общая база скаляра
+// сами по себе не переносят изменения от одного потребителя к другому.
+function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[]>) {
+  const edges: Dependency[] = [], names = new Set<string>(), defaults = new Set<string>();
+  const flows = new Map<string, ImpactFlow>();
+  const link = (source: string | undefined, target: string | undefined, graph: Dependency['graph'], kind: string,
+      rule?: string, reverse = false) => {
+    if (!source || !target || source === target) return;
+    names.add(source);
+    names.add(target);
+    edges.push({source, target, graph, kind, ...(rule && {rule}), ...(reverse && {reverse})});
+  };
+  const structure = graphs.structural;
+  structure.forEachNode((key, attr) => {
+    if (attr.kind === "Namespace") return;
+    names.add(key);
+    if (attr.source || attr.kind === "Interface") defaults.add(key);
+  });
+  structure.forEachEdge((_, {kind}, source, target, from) => {
+    if (from.kind === "Namespace" || kind === "contains") return;
+    if (kind === "declares" || kind === "inherits") link(source, target, "structural", kind);
+    else link(target, source, "structural", kind, undefined, true);
+  });
+  for (const rule of ir.rules) {
+    defaults.add(rule.id);
+    link(rule.id, rule.owner, "behavior", "owner", rule.id);
+    if (rule.kind === "call") {
+      const [step, , options] = rule.args;
+      link(step, rule.id, "behavior", "site", rule.id);
+      link(rule.id, rule.owner+"#"+step, "behavior", "site", rule.id);
+      if (options?.on) link(options.on, rule.id, "behavior", "on", rule.id);
+    }
+    if (rule.kind === "protocol") {
+      link(rule.args[1], rule.id, "behavior", "scope", rule.id);
+    }
+  }
+  graphs.behavior.forEachNode((key, attr) => {
+    names.add(key);
+    if (attr.kind === "State") {
+      defaults.add(key);
+      link(attr.protocol, key, "behavior", "state");
+    }
+    if (attr.kind === "Resource") link(attr.ref, key, "behavior", "resource");
+  });
+  graphs.behavior.forEachEdge((_, attr, from, to) => {
+    const { kind, rule } = attr;
+    if (kind === "transition") {
+      link(from, rule, "behavior", kind, rule);
+      link(to, rule, "behavior", kind, rule);
+      link(attr.outcome, rule, "behavior", "outcome", rule);
+    } else if (["invokes", "call", "waitsFor", "compensates", "finally", "forbids"].includes(kind)) {
+      link(to, from, "behavior", kind, rule, true);
+    } else if (kind !== "parallel") link(from, to, "behavior", kind, rule);
+  });
+  graphs.data.forEachNode((key, attr) => {
+    names.add(key);
+    if (attr.kind === "Result") link(attr.type, key, "data", "resultType");
+  });
+  graphs.data.forEachEdge((_, attr, from, to) => {
+    const {kind, rule, owner} = attr;
+    link(from, to, "data", kind, rule);
+    if (kind === "flow" || kind === "derive" || parentFlow(kind)) {
+      // Рёбра inputFlow и returnFlow задают свои концы цепочки в атрибутах.
+      const details = attr as Omit<ImpactFlow, 'fromSite' | 'toSite' | 'producer' | 'consumer' | 'observations'>;
+      flows.set(rule, {fromSite:from, toSite:to, producer:graphs.data.getNodeAttribute(from, "operation"),
+        consumer:graphs.data.getNodeAttribute(to, "operation"), ...details, observations:transfers.get(rule) ?? []});
+      link(from, rule, "data", kind, rule);
+      link(rule, attr.target, "data", "supplies", rule);
+    }
+    if (kind === "operand") {
+      const base = from.slice(owner.length+2);
+      if (base.startsWith("parameters.")) {
+        const param = owner+"::"+base.split(".").slice(0,2).join(".");
+        link(param, from, "data", "field", rule);
+      } else if (base.startsWith("steps.") || base.startsWith("history.")) {
+        const match = sitePath(base, name => graphs.data.hasNode(owner+"#"+name));
+        if (match) link(owner+"#"+match.site, from, "data", "stepValue", rule);
+      } else link(owner, from, "data", "value", rule);
+    }
+  });
+  return {edges, names, defaults, flows};
+}
+
+function observations(scenarios: Observed[], trace?: ScenarioGraph) {
+  const invocations = new Map<string, Invocation[]>(), evidence = new Map<string, string[]>();
+  const transfers = new Map<string, Transfer[]>();
+  const metrics = ["calls", "conditions", "flows", "transitions"] as const;
+  for (const s of scenarios) {
+    const hits = new Set(metrics.flatMap(m => s.hits?.[m] ?? []));
+    for (const id of hits) append(evidence, id, s.id);
+    for (const step of s.steps) {
+      if (step.action !== "call") continue;
+      const key = s.id+"/"+step.alias;
+      const entry = trace?.hasNode(key) ? trace.getNodeAttributes(key) : undefined;
+      const node = entry && "operation" in entry ? entry : undefined;
+      const operation = node?.operation ?? step.op;
+      const rejected = s.status === "negative" && step.alias === s.rejection?.alias;
+      append(invocations, operation, {scenario:s.id, alias:step.alias, source:step.source,
+        status:s.status, ...(rejected ? { rejected:true } : {outcome:node?.outcome ?? step.expected?.type})});
+    }
+  }
+  trace?.forEachEdge((_, attr, from, to) => {
+    if (attr.kind !== "dataFlow") return;
+    for (const id of attr.rules ?? []) append(transfers, id, {
+      scenario:from.slice(0,from.lastIndexOf("/")), from, to, parameter:attr.parameter, field:attr.field,
+      ...(attr.argument && {argument:attr.argument}), ...(attr.result && {result:attr.result}),
+      source:attr.source ?? trace.getNodeAttribute(to, "source")});
+  });
+  return {invocations, evidence, transfers};
+}
+
+export function analyzeImpact(ir: Spec, {graphs, targets, scenarios = []}: ImpactOptions = {}): ImpactReport {
+  graphs ??= {structural:ir.structural!, ...analyzeSpec(ir)};
+  const observed = scenarios.filter((s): s is Observed => s.status === "passed" || s.status === "negative");
+  let trace = graphs.scenarios;
+  if (!trace && observed.length) {
+    trace = contractGraph();
+    const simulator = createSimulator(ir);
+    for (const scenario of observed) simulator.run(scenario, trace);
+  }
+  const {invocations, evidence, transfers} = observations(observed, trace);
+  const {edges, names, defaults, flows} = dependencies(ir, graphs, transfers);
+  const diagnostics: Diagnostic[] = [], selection = targets ?? [...defaults];
+  const rows: (Partial<CompactRow> & { target: string })[] = [];
+  for (const target of selection) {
+    const key = Object.hasOwn(ir.operationAliases ?? {}, target) ? ir.operationAliases[target] : target;
+    if (!names.has(key)) {
+      diagnostics.push({severity:"error", code:"impact.unknown", message:"Неизвестная цель анализа — "+target});
+    } else rows.push({target, ...(key !== target && {key})});
+  }
+  const rules: ImpactRule[] = ir.rules.map(rule => ({
+    id:rule.id, owner:rule.owner, kind:rule.kind, source:rule.source,
+    condition:timingPolicy(rule.kind) ? rule.args[0] : predicate(rule),
+    ...(rule.kind === "transition" && {from:rule.args[0], to:rule.args[1], outcome:rule.args[2]}),
+    evidence:evidence.get(rule.id) ?? [],
+  }));
+  const calls = (ops: string[]) => Object.fromEntries(ops.map(op => [op, invocations.get(op) ?? []]));
+  const operations = ir.operations.map(op => op.id);
+  const index = impactWalker({operations, rules, invocations:calls(operations),
+    flows:[...flows.values()], dependencies:edges});
+  const limit = (targets ? 64 : 16) * 1024 * 1024;
+  let size = 0;
+  for (let i = 0; i < rows.length; i++) {
+    // После выбора compact длины путей больше не нужны. На малом остатке
+    // запроса оставляем обычный обход без построения общего индекса.
+    if (size > limit && rows.length - i >= 32) {
+      const counts = index.batch(rows.slice(i).map(row => row.key ?? row.target));
+      for (let j = 0; j < counts.length; j++) rows[i + j].counts = counts[j];
+      break;
+    }
+    const row = rows[i];
+    const summary = index.walk(row.key ?? row.target);
+    row.counts = {...summary.counts};
+    size += summary.size;
+  }
+  // Меняется только представление. Для небольших запросов повторяем обход
+  // с материализацией путей, для больших передаём общую таблицу зависимостей.
+  const compact = size > limit;
+  const {used} = index;
+  let selectedRules: ImpactRule[];
+  if (compact) {
+    // Для повторного обхода нужен исходный порядок правил каждого владельца.
+    const selected = new Set(used.rules);
+    selectedRules = rules.filter(rule => selected.has(rule.id));
+  } else {
+    const byId = new Map(rules.map(rule => [rule.id, rule]));
+    selectedRules = used.rules.map(id => byId.get(id)!);
+  }
+  const reason = diagnostics.length ? "unknown-target" : !rows.length ? "no-targets" : undefined;
+  return { status:!rows.length ? "not-evaluated" : reason ? "partial" : "evaluated", ...(reason && {reason}),
+    total:selection.length, processed:rows.length, truncated:false,
+    // Оба пути подсчёта выше заполняют counts для каждой выбранной цели.
+    ...(compact ? {mode:"compact", results:rows as CompactRow[], dependencies:edges.filter(index.visited)}
+      : {mode:"detailed", results:rows.map(row => index.details(row.target, row.key))}),
+    operations:used.operations, scenarios:used.scenarios, invocations:calls(used.operations),
+    rules:selectedRules,
+    flows:used.rules.filter(id => flows.has(id)).map(id => flows.get(id)!), diagnostics };
+}
+
+/** Восстанавливает подробную строку в том числе из сохранённого компактного отчёта. */
+export function expandImpact(impact: ImpactReport, target: string): ImpactDetail {
+  if (impact.mode === "compact") {
+    const row = impact.results?.find(item => item.target === target);
+    if (row) return impactWalker(impact).details(target, row.key);
+  } else {
+    const row = impact.results?.find(item => item.target === target);
+    if (row) return row;
+  }
+  throw new RangeError("В отчёте нет цели анализа — "+target);
+}

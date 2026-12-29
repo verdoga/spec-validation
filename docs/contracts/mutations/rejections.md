@@ -13,7 +13,7 @@ namespace Print;
 op order(pages:int32, copies:int32): void;
 ```
 
-Для первого опыта в `order.feature` обе величины равны нулю.
+В сценарии `order.feature` обе величины равны нулю.
 
 ```gherkin
 Feature: Print order
@@ -28,7 +28,7 @@ Feature: Print order
 Из корня инструментария укажите каталог с этими двумя файлами.
 
 ```sh
-npm run --silent contracts -- --root /path/to/print --stage mutations --mutation-kind invertCondition
+node tools/contracts/src/cli.mjs --root /path/to/print --stage mutations --mutation-kind invertCondition
 ```
 
 Сценарий проходит. После инверсии первого правила заказ отклоняется по второй
@@ -41,4 +41,4 @@ npm run --silent contracts -- --root /path/to/print --stage mutations --mutation
 условия отказ исчезает, сценарий замечает `VIOLATION_MISSING`. Итог — 2 из 2.
 Так можно проверить каждую причину отдельно ещё до выбора публичных кодов ошибок.
 
-[Тесты движка](../../../tools/contracts/test/mutations.test.mjs) · [Мутационный анализ](README.md)
+[Отрицательные сценарии](../gherkin/negative.md) · [Мутационный анализ](README.md)

@@ -1,0 +1,82 @@
+import type { Analysis, GraphMetrics } from "./analysis.mjs";
+import type { BoundaryReport } from "./boundaries.mjs";
+import type { ComplexityReport } from "./complexity.mjs";
+import type { Coverage } from "./coverage.mjs";
+import type { ExplorationReport } from "./exploration.mjs";
+import type { FormalizationReport } from "./formalization.mjs";
+import type { ImpactReport } from "./impact-model.mjs";
+import type { MinimizeReport } from "./minimize.mjs";
+import type { Diagnostic, StructuralGraph } from "./model.mjs";
+import type { MutationReport, SensitivityReport } from "./mutation-model.mjs";
+import { skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
+import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
+
+export type ReportFormat = "text" | "json";
+/** Рабочий поток сам вывел отчёт. Повторно передавать его целиком не нужно. */
+export interface RenderedReport { ok: boolean; rendered: true }
+
+export interface ValidationMetrics extends Partial<Analysis["metrics"]> {
+  operations?: number;
+  types?: number;
+  rules?: number;
+  scenarios?: GraphMetrics;
+}
+
+export interface ValidationGraphs extends Pick<Analysis, "data" | "behavior"> {
+  structural: StructuralGraph;
+  scenarios?: ScenarioGraph;
+}
+export type GraphName = keyof ValidationGraphs;
+export type ExportedGraphs = {
+  [K in GraphName]?: ReturnType<NonNullable<ValidationGraphs[K]>["export"]>;
+};
+
+/** У пропущенной проверки нет счётчиков. У проведённой без наблюдений они остаются. */
+export interface Skipped { status: "not-evaluated"; reason?: string }
+export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagnostics">> {
+  ok: boolean;
+  stage: string;
+  strong: boolean;
+  diagnostics: Diagnostic[];
+  metrics: ValidationMetrics;
+  entries: string[];
+  features: string[];
+  scenarios: Scenario[];
+  coverage: Coverage | Skipped;
+  sensitivity: SensitivityReport | Skipped;
+  mutations: MutationReport | Skipped;
+  gherkin?: { status: "failed" | "evaluated"; linked: boolean } | Skipped;
+  graphs?: ExportedGraphs;
+  cache?: { status: "created" | "reused" | "cleared"; file: string };
+  formalization?: { required: boolean } & (FormalizationReport | Skipped);
+  boundaries?: BoundaryReport | Skipped;
+  impact?: ImpactReport | Skipped;
+  complexity?: ComplexityReport | Skipped;
+  minimize?: MinimizeReport | Skipped;
+  overrides?: string[];
+  skipped?: SkipName[];
+  skipReasons?: SkipPlan;
+}
+
+/** Отмечаем исключённые разделы до старта работ, даже если проверка прервётся. */
+export function recordSkips(report: ValidationReport, plan: SkipPlan) {
+  const skipped = skipNames.filter(key => plan[key]);
+  if (!skipped.length) return;
+  report.skipped = skipped;
+  report.skipReasons = plan;
+  for (const key of skipped) {
+    const section = {status: "not-evaluated", reason: plan[key]!} as const;
+    switch (key) {
+      // У режима, требования и списка сценариев нет собственного раздела со статусом.
+      case "strong":
+      case "require-formalization":
+      case "scenarios":
+        break;
+      case "formalization":
+        report.formalization = {required:false, ...section};
+        break;
+      default:
+        report[key] = section;
+    }
+  }
+}

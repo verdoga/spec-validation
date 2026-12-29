@@ -1,0 +1,516 @@
+import { contractGraph, prepareGraph } from './contract-graph.mjs';
+import { evaluateCondition } from './conditions.mjs';
+import { branchId, byMetric, hasBranches, outcomeId, predicate, type Hits } from './coverage.mjs';
+import { typeIndex, type TypeIndex } from './trace-types.mjs';
+import { invariantIndex, valueInvariants } from './value-invariants.mjs';
+import { verifyRelations } from './trace-relations.mjs';
+import { registerCall, variables } from './trace-children.mjs';
+import { argumentReference, returnEdges, returnReferences } from './trace-references.mjs';
+import { protocolIndex, traceState } from './trace-state.mjs';
+import { snapshotEdges, violationTarget } from './trace-snapshots.mjs';
+import { protocolOf } from './termination.mjs';
+import { orderCache, type EvaluationContext, type OrderCache } from './expression-time.mjs';
+import { observeTiming, timingEdges, timingFailures, timingPolicy, verifyTiming } from './timing.mjs';
+import type { Numeric } from './exact.mjs';
+import type { FixtureValue } from './fixture-values.mjs';
+import type { Diagnostic, Operation, Parameter, Rule, Spec } from './model.mjs';
+import type {
+  AddEdge, Call, CallContext, CallStep, Comparisons, EvaluatedScenario, ExpectedResult, Hit, Metadata,
+  Rejection, Replay, Scenario, ScenarioGraph, ScenarioResult, Signature, SimulationStatus, Step, Stop,
+  TestRule, Trace, TransitionGroup, Unavailable, Values, VerifyValue,
+} from './scenario-model.mjs';
+
+type Runtime = ReturnType<typeof buildRuntime>;
+type States = ReturnType<typeof traceState>;
+type Fail = (code: string, message: string) => never;
+type Copies = Map<Parameter, { type: string; value: FixtureValue }>;
+interface Inputs {
+  values: Values;
+  index: TypeIndex;
+  unavailable: Unavailable;
+  cache: WeakMap<object, Copies>;
+}
+
+const emptyHits = (): Hits => byMetric(() => []);
+
+// Один узел условия может исполниться много раз внутри цикла или функции.
+// Храним значения обеих сторон в пределах конкретного правила и вызова.
+class ComparedValues extends Map<object, [Set<Numeric>, Set<Numeric>]> implements Comparisons {
+  add(expression: object, left: Numeric, right: Numeric) {
+    let values = this.get(expression);
+    if (!values) this.set(expression, values = [new Set(), new Set()]);
+    values[0].add(left);
+    values[1].add(right);
+  }
+}
+
+class SimulationFailure extends Error {
+  readonly diagnostic: Diagnostic;
+  readonly step: Step | ExpectedResult;
+
+  constructor(diagnostic: Diagnostic, step: Step | ExpectedResult) {
+    super(diagnostic.message);
+    this.diagnostic = diagnostic;
+    this.step = step;
+  }
+}
+
+const rejectable = new Set([
+  'PRECONDITION_FAILED', 'POSTCONDITION_FAILED', 'INVARIANT_FAILED',
+  'TRANSITION_FORBIDDEN', 'CALL_FORBIDDEN', 'RESOURCE_REUSED', 'WAIT_REQUIRED',
+  ...timingFailures,
+]);
+const isLiteral = (type: string) => /^(?:true|false|null|-?\d+(?:\.\d+)?|".*")$/.test(type);
+
+function params(step: CallStep, { fields, required }: Signature, { values, index, unavailable, cache }: Inputs,
+    stop: Fail, parent?: Call) {
+  const arg: Record<string, unknown> = Object.create(null), metadata: Metadata = Object.create(null);
+  for (const item of step.parameters) {
+    const field = fields.get(item.name);
+    if (!field) stop('UNKNOWN_PARAMETER', 'Неизвестный параметр ' + item.name);
+    const key = `arg.${item.name}` as const;
+    let value = item.value, type = field.type;
+    if (item.ref) {
+      const record = argumentReference(item.ref, parent, values, index, stop, unavailable);
+      if (record.error !== undefined) stop('INVALID_REFERENCE', record.error);
+      const actual = index.referenceType(field.type, record);
+      if (!actual) {
+        stop('TYPE_MISMATCH', key + ' ожидает ' + field.type + ', передано ' + (record.alternatives?.join(' | ') ?? record.type));
+      }
+      type = actual;
+      value = record.value;
+      metadata[key] = { type, origin: record.origin };
+    } else metadata[key] = { type };
+    if (value !== undefined) {
+      // Повторные ссылки на одни данные в рамках сценария. Ограничения
+      // принадлежат конкретному параметру. Инварианты проверяем на каждом шаге.
+      let copies: Copies | undefined;
+      if (item.ref && value && typeof value === 'object') {
+        if (!cache.has(value)) cache.set(value, new Map());
+        copies = cache.get(value);
+      }
+      const cached = copies?.get(field);
+      if (cached?.type === type) value = cached.value;
+      else {
+        const fixture = index.normalize(value, type, field, key);
+        if (fixture.error !== undefined) stop('TYPE_MISMATCH', fixture.error);
+        copies?.set(field, { type, value: fixture.value });
+        value = fixture.value;
+      }
+    }
+    arg[item.name] = value;
+  }
+  for (const p of required) {
+    if (!Object.hasOwn(arg, p.name)) stop('MISSING_ARGUMENT', 'Не передан ' + p.name);
+  }
+  return { arg, metadata };
+}
+
+function addRule(groups: Map<string, Rule[]>, key: string, rule: Rule) {
+  const group = groups.get(key);
+  if (group) group.push(rule);
+  else groups.set(key, [rule]);
+}
+
+function buildRuntime(ir: Spec) {
+  const index = typeIndex(ir);
+  const byId = new Map(ir.operations.map(op => [op.id, op])), parameters = new Map<Operation, Signature>();
+  const byOwner = new Map<string, Rule[]>(), timed = new Map<string, Rule[]>();
+  const transitions = new Map<string, Map<string, TransitionGroup>>();
+  for (const rule of ir.rules) {
+    if (rule.kind === 'transition') {
+      const { owner, args: [from] } = rule, name = protocolOf(from);
+      if (!transitions.has(owner)) transitions.set(owner, new Map());
+      const protocols = transitions.get(owner)!;
+      if (!protocols.has(name)) protocols.set(name, { first: rule, states: new Map() });
+      addRule(protocols.get(name)!.states, from, rule);
+      continue;
+    }
+    addRule(byOwner, rule.owner, rule);
+    if (timingPolicy(rule.kind)) addRule(timed, rule.owner, rule);
+  }
+  return { ir, index, byId, parameters, byOwner, timed, transitions,
+    catalog: protocolIndex(ir), invariants: invariantIndex(ir, index) };
+}
+
+// Индексы живут один проход по набору. Сами сценарии, наблюдения, истории
+// протоколов и индексы событий независимы даже при повторе того же сценария.
+export function createSimulator(ir: Spec) {
+  const runtime = buildRuntime(ir);
+  function run(item: Scenario): ScenarioResult<undefined>;
+  function run<G extends ScenarioGraph | undefined>(item: Scenario, graph: G, observations?: Trace[],
+    change?: Replay): ScenarioResult<G>;
+  function run(item: Scenario, graph?: ScenarioGraph, observations?: Trace[], change?: Replay) {
+    return execute(runtime, item, graph, observations, change);
+  }
+  function calls(item: Scenario) {
+    const observations: Trace[] = [];
+    if (item.status === 'passed' || item.status === 'negative') run(item, undefined, observations);
+    return observations;
+  }
+  return { run, calls, index: runtime.index };
+}
+
+function signatureOf(op: Operation, parameters: Map<Operation, Signature>) {
+  let signature = parameters.get(op);
+  if (!signature) {
+    signature = {
+      fields: new Map(op.parameters.map(p => [p.name, p])),
+      required: op.parameters.filter(p => !p.optional), outcomes: new Set(op.returns),
+    };
+    parameters.set(op, signature);
+  }
+  return signature;
+}
+
+function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: VerifyValue, states: States,
+    target?: CallStep, change?: Replay) {
+  const { ir, index, byId, parameters, byOwner, timed } = runtime;
+  const calls: Call[] = [], names = new Map<string, Call>(), values: Values = new Map();
+  // Подмена затрагивает лишь правила владельца. Список общий для его вызовов.
+  const owner = change?.rule.kind === 'transition' ? undefined : change?.rule.owner;
+  let modified: Rule[] | undefined;
+  const returns = returnReferences(item, calls, names, values, index, checkValue, stop);
+  const inputs: Inputs = { values, index, unavailable: returns.unavailable, cache: new WeakMap() };
+  let time: number | undefined, latest: number | undefined;
+  for (const step of item.steps) {
+    const fail: Fail = (code, message) => stop(code, message, step);
+    switch (step.action) {
+      case 'snapshot':
+      case 'state': {
+        const parent = step.action === 'snapshot' ? returns.parents.get(step.alias)
+          : step.initial ? undefined : calls.at(-1)?.step.parent;
+        states.observe(step, values, names, returns.unavailable, parent);
+        continue;
+      }
+      case 'time':
+        if (latest !== undefined && latest > step.time) fail('TIME_REVERSED', 'Время убывает');
+        latest = time = step.time;
+        continue;
+      case 'given': {
+        if (!index.known(step.type)) fail('UNKNOWN_TYPE', 'Неизвестный тип ' + step.type);
+        const { value, error } = index.normalize(step.value, step.type, {}, step.alias);
+        if (error !== undefined) fail('TYPE_MISMATCH', error);
+        checkValue(value, step.type, step.alias, step);
+        values.set(step.alias, { type: step.type, value, origin: step.alias, position: values.size });
+        continue;
+      }
+      case 'result': returns.confirm(step); continue;
+      case 'timing': observeTiming(names.get(step.alias), step, stop); continue;
+      case 'call': break;
+      default: continue;
+    }
+    const op = byId.get(ir.operationAliases?.[step.op] ?? step.op);
+    if (!op) fail('UNKNOWN_OPERATION', 'Неизвестная операция ' + step.op);
+    const parent = step.parent === undefined ? undefined : names.get(step.parent);
+    if (step.parent && !parent) fail('UNKNOWN_PARENT', 'Нет вызывающего шага ' + step.parent);
+    const signature = signatureOf(op, parameters);
+    const { arg, metadata } = params(step, signature, inputs, fail, parent);
+    for (const name of Object.keys(arg)) {
+      const path = `arg.${name}` as const;
+      checkValue(arg[name], metadata[path].type, path, step, { model: op.id + '::parameters', name });
+    }
+    const type = step.expected?.type ?? (op.returns.length === 1 ? op.returns[0] : undefined);
+    const negative = target === step;
+    if (!type && (!negative || item.steps.at(-2) !== step)) fail('RESULT_REQUIRED', 'Укажите исход для ' + step.alias);
+    if (type && !signature.outcomes.has(type)) fail('INVALID_OUTCOME', 'У ' + op.id + ' нет результата ' + type);
+    let result = step.expected?.value;
+    if (step.expected?.ref) {
+      if (result !== undefined) fail('INVALID_REFERENCE', 'У результата одновременно ссылка и значение');
+    } else if (step.expected && result !== undefined) {
+      // При единственном исходе API может передать только данные.
+      const fixture = index.normalize(result, type!, {}, 'result');
+      if (fixture.error !== undefined) stop('RESULT_VALUE', fixture.error, step.expected);
+      result = fixture.value;
+    } else if (type && isLiteral(type)) result = JSON.parse(type);
+    if (type && !negative && !step.expected?.ref) checkValue(result, type, 'result', step.expected ?? step);
+    const binding = step.site === undefined ? undefined : parent?.sites?.get(step.site)?.rule;
+    if (parent && binding?.args[1] !== op.id) fail('UNBOUND_CALL', 'Нет привязки шага ' + step.site);
+    metadata.result = { type, origin: step.alias };
+    const vars = variables(values, metadata, returns.unavailable, step.parent, calls.length);
+    let rules = byOwner.get(op.id) ?? [];
+    if (change && owner === op.id) rules = modified ??= rules.map(r => r === change.rule ? change.replacement : r);
+    const call: Call = {
+      step, op, type, result, protocols: new Map(), flowRules: new Map(), parent,
+      callRule: binding?.id,
+      rules, signature,
+      transitions: runtime.transitions.get(op.id),
+      timingRules: timed.get(op.id),
+      context: { event: op.id, index: calls.length, time, arg, result, vars, metadata,
+        assignable: index.assignable, steps: Object.create(null), history: Object.create(null) },
+    };
+    registerCall(call);
+    calls.push(call);
+    time = undefined;
+    names.set(step.alias, call);
+    if (step.expected?.ref) returns.add(call);
+    else if (type !== undefined) values.set(step.alias, { type, value: result, origin: step.alias, position: values.size });
+  }
+  returns.finish();
+  states.finish(names);
+  return calls;
+}
+
+function transitions(call: Call, states: States, test: TestRule, hit: Hit, stop: Stop, change?: Replay) {
+  for (const [name, group] of call.transitions ?? []) {
+    const current = states.current(call, name);
+    const applicable: Rule[] = [];
+    for (const rule of group.states.get(current) ?? []) {
+      if (!call.type || rule.args[2] === call.type) applicable.push(rule === change?.rule ? change.replacement : rule);
+    }
+    const valid = applicable.filter(r => test(r, call));
+    if (!valid.length) stop('TRANSITION_FORBIDDEN', 'Нет допустимого перехода из ' + current,
+      call.step, applicable.length === 1 ? applicable[0] : undefined,
+      { protocol: name, state: current, rules: applicable.map(r => r.id) });
+    if (valid.length > 1) stop('TRANSITION_AMBIGUOUS', 'Несколько переходов из ' + current,
+      call.step, undefined, { protocol: name, state: current, rules: valid.map(r => r.id) });
+    const [rule] = valid;
+    call.protocols.set(name, rule.id);
+    states.advance(call, name, rule.args[1]);
+    hit('transitions', rule.id);
+    hit('states', current);
+    hit('states', rule.args[1]);
+  }
+}
+
+function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status: SimulationStatus) {
+  prepareGraph(graph);
+  graph.addNode(item.id, { kind: 'scenario', name: item.name, status, source: item.source });
+  const edge: AddEdge = (from, kind, to, attrs = {}) =>
+    graph.addDirectedEdgeWithKey(item.id + '#' + graph.size, from, to, { kind, ...attrs });
+  const key = (name: string) => item.id + '/' + name;
+  let previous: string | undefined;
+  for (const step of item.steps) {
+    if (step.action === 'given') {
+      graph.addNode(key(step.alias), { kind: 'given', type: step.type, source: step.source });
+      edge(item.id, 'given', key(step.alias));
+    }
+  }
+  const confirmed = status === 'passed';
+  for (const call of calls) {
+    const { step, op, type, protocols, context, callRule, flowRules } = call;
+    const id = key(step.alias);
+    graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, status, source: step.source });
+    graph.mergeNode(op.id, { kind: 'operation' });
+    timingEdges(call, confirmed, edge, key, graph);
+    edge(id, 'invokes', op.id);
+    edge(step.parent ? key(step.parent) : item.id, 'step', id,
+      { site: step.site, ...(context.iteration && { iteration: context.iteration.index }),
+        ...(confirmed && callRule && { rule: callRule }) });
+    if (previous) edge(previous, 'before', id);
+    previous = id;
+    for (const { name, ref } of step.parameters) if (ref) {
+      const [origin, ...field] = ref.split('.');
+      const [source, argument] = origin.split('::');
+      const ruleIds = confirmed && flowRules.get(name);
+      edge(key(source), 'dataFlow', id, { ...(argument && { argument: field.shift() }),
+        field: field.join('.'), parameter: name,
+        ...(ruleIds && { rule: ruleIds[0], rules: ruleIds }) });
+    }
+    for (const [name, rule] of protocols) {
+      const state = (snapshot: Record<string, unknown>) => {
+        let member: unknown = snapshot;
+        for (const part of name.split('.')) member = (member as Record<string, unknown>)[part];
+        return name + '.' + member;
+      };
+      if (context.old && context.new) {
+        const a = state(context.old), b = state(context.new);
+        for (const state of [a, b]) graph.mergeNode(state, { kind: 'state' });
+        const attrs = { ...(confirmed && { rule }),
+          ...(call.instances?.has(name) && { instance: call.instances.get(name) }) };
+        edge(a, 'beforeState', id, attrs);
+        edge(id, 'afterState', b, { ...attrs });
+      }
+    }
+  }
+  for (const call of calls) snapshotEdges(call, confirmed, edge, key, graph);
+  returnEdges(calls, confirmed, edge, key);
+}
+
+// Каждая проверка создаёт собственное состояние. replay не изменяет item, IR или проект.
+export function simulate(ir: Spec, item: Scenario, graph: ScenarioGraph = contractGraph(),
+    observations?: Trace[]) {
+  return createSimulator(ir).run(item, graph, observations);
+}
+
+function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Scenario, graph: G,
+    observations?: Trace[], change?: Replay): ScenarioResult<G> {
+  const { ir, index, byOwner, catalog, invariants } = runtime;
+  const diagnostics: Diagnostic[] = [], checked = new Set<Call>();
+  let status: SimulationStatus = 'passed', hits = emptyHits(), calls: Call[] = [];
+  let trace: CallContext[] | undefined, afterTrace: CallContext[] | undefined, rejection: Rejection | undefined;
+  const pending: [Rule, Call][] = [], emptyIterations = new Set<string>();
+  const hit: Hit = (metric, id) => hits[metric].push(id);
+  const lastStep = item.steps.at(-1);
+  const expected = lastStep?.action === 'violation' ? lastStep : undefined;
+  const target = violationTarget(item.steps);
+  const eventIndex: OrderCache = {};
+  const needsData = target && (item.steps.some(s => s.action === 'snapshot' && !s.initial && s.alias === target.alias) ||
+    byOwner.get(ir.operationAliases?.[target.op] ?? target.op)?.some(r => r.kind === 'snapshot'));
+  const stop: Stop = (code, message, step, rule, details) => {
+    throw new SimulationFailure({ code, message, source: step.source,
+      scenario: item.id, severity: 'error', ...(rule && { rule: rule.id }), ...details }, step);
+  };
+
+  function checkTiming(call: Call) {
+    if (!call.timingRules || call.measurements) return;
+    const ctx = call.context;
+    const inputs: EvaluationContext = { ...ctx, state: ctx.new ?? ctx.state, trace: afterTrace ?? trace,
+      complete: true, [orderCache]: eventIndex };
+    verifyTiming(call, inputs, hit, stop);
+  }
+
+  function test(rule: Rule, call: Call, phase: 'state' | 'new' = 'state', defer = false): boolean {
+    const expr = predicate(rule);
+    if (expr === undefined) return true;
+    const ctx = call.context;
+    let value: boolean | null;
+    const observed = observations && (call.comparisons?.get(rule.id) ?? new ComparedValues());
+    try { value = evaluateCondition(expr, { ...ctx, state: ctx[phase],
+      trace: phase === 'new' ? afterTrace : trace, complete: true, [orderCache]: eventIndex }, observed); }
+    catch (e) { stop('INVALID_CONDITION', e instanceof Error ? e.message : String(e), call.step, rule); }
+    if (value === null && defer) {
+      pending.push([rule, call]);
+      return true;
+    }
+    if (value === null) stop('CONDITION_UNKNOWN', 'Недостаточно данных для ' + rule.id, call.step, rule);
+    if (observed) {
+      call.comparisons ??= new Map();
+      call.comparisons.set(rule.id, observed);
+    }
+    hit('conditions', rule.id);
+    if (hasBranches(rule)) hit('branches', branchId(rule, value));
+    return value;
+  }
+
+  function classify(failure: SimulationFailure): Rejection | Diagnostic {
+    const { diagnostic, step } = failure;
+    const last = calls.at(-1);
+    const { code, rule, protocol, state, rules } = diagnostic;
+    if (!target || step !== target || code !== expected?.code || !rejectable.has(code) ||
+        needsData && !last?.snapshot) return diagnostic;
+
+    // Ошибка постусловия может прервать проверку до измерений. Отказ до
+    // вызова не требует измерения, но явное наблюдение всегда проверяем.
+    if (!timingFailures.includes(code)) {
+      if (!last) {
+        if (item.steps.some(s => s.action === 'timing' && s.alias === target.alias)) return diagnostic;
+      } else if (last.timing || last.context.new && code !== 'PRECONDITION_FAILED') {
+        try { checkTiming(last); }
+        catch (issue) {
+          if (!(issue instanceof SimulationFailure)) throw issue;
+          return issue.diagnostic;
+        }
+      }
+    }
+    return { code, operation: ir.operationAliases?.[target.op] ?? target.op, alias: target.alias, source: target.source,
+      ...(rule && { rule }), ...(protocol && { protocol, state, rules }) };
+  }
+
+  // Отказ последнего действия не оправдывает пропущенные вызовы, неизвестные
+  // условия или неверные результаты в уже завершённой части сценария.
+  const before = target && item.steps.slice(0, item.steps.lastIndexOf(target));
+  // Парсер не пропускает промежуточный отказ. Прямой вызов API также
+  // должен завершиться диагностикой, а не цепочкой рекурсивных повторов.
+  const early = item.steps.find((s, i) => s.action === 'violation' && i !== item.steps.length - 1);
+  if (early) {
+    const scenario: EvaluatedScenario = { ...item, status: 'invalid', hits };
+    diagnostics.push({ code: 'VIOLATION_POSITION', severity: 'error', scenario: item.id,
+      source: early.source, message: 'Нарушение ожидается только в конце сценария' });
+    if (graph) graphTrace(graph, item, [], scenario.status);
+    return { graph, diagnostics, scenario };
+  }
+  if (target && before?.some(s => s.action === 'call')) {
+    const prefix = execute(runtime, { ...item,
+      steps: before.filter(s => s.action !== 'snapshot' || s.alias !== target.alias) }, undefined, undefined, change);
+    if (prefix.scenario.status !== 'passed') {
+      const scenario = { ...item, status: prefix.scenario.status, hits: emptyHits() };
+      if (graph) graphTrace(graph, item, [], scenario.status);
+      return { graph, diagnostics: prefix.diagnostics, scenario };
+    }
+  }
+  try {
+    const checkValue = valueInvariants(ir, index, stop, hit, invariants, change);
+    const states = traceState(ir, index, stop, checkValue, catalog);
+    calls = prepare(runtime, item, stop, checkValue, states, target, change);
+    trace = calls.map(c => c.context);
+    let pos = 0, current: Call | undefined;
+    for (const step of item.steps) {
+      if (step.action === 'state' && states.assertState(step, current) && current) checked.add(current);
+      if (step.action !== 'call') continue;
+      current = calls[pos++];
+      states.begin(current);
+      for (const r of current.rules) {
+        if (r.kind === 'requires' && !test(r, current, 'state', true)) {
+          stop('PRECONDITION_FAILED', 'Нарушена предпосылка ' + r.id, step, r);
+        }
+        if (r.kind === 'invariant' && !test(r, current, 'state', true)) {
+          stop('INVARIANT_FAILED', 'Нарушен инвариант до вызова ' + r.id, step, r);
+        }
+      }
+      transitions(current, states, test, hit, stop, change);
+      states.end(current);
+      if (step.expected || current.snapshot || current.timing) checked.add(current);
+      hit('operations', current.op.id);
+      if (current.type) hit('outcomes', outcomeId(current.op.id, current.type));
+    }
+    afterTrace = trace.map(ctx => ({ ...ctx, state: ctx.new }));
+    for (const [r, call] of pending) {
+      if (!test(r, call)) stop(r.kind === 'requires' ? 'PRECONDITION_FAILED' : 'INVARIANT_FAILED',
+        'Условие не выполнено ' + r.id, call.step, r);
+    }
+    const consumed = new Set<string>(), previous = new Set<string>();
+    for (const call of calls) {
+      for (const rule of call.rules) {
+        if (rule.kind === 'ensures' && !test(rule, call, 'new')) {
+          stop('POSTCONDITION_FAILED', 'Нарушено постусловие ' + rule.id, call.step, rule);
+        }
+        if (rule.kind === 'invariant' && !test(rule, call, 'new')) {
+          stop('INVARIANT_FAILED', 'Нарушен инвариант после вызова ' + rule.id, call.step, rule);
+        }
+      }
+      checkTiming(call);
+      verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations });
+      previous.add(call.op.id);
+    }
+    if (expected) stop('VIOLATION_MISSING', 'Не получено нарушение ' + expected.code, expected);
+    for (const c of calls) if (!c.parent && !checked.has(c)) {
+      stop('UNCHECKED_CALL', 'Нет проверки вызова ' + c.step.alias, c.step);
+    }
+  } catch (error) {
+    if (!(error instanceof SimulationFailure)) throw error;
+    const outcome = classify(error);
+    if ('severity' in outcome) {
+      status = outcome.code === 'CONDITION_UNKNOWN' ? 'unknown' : 'invalid';
+      hits = emptyHits();
+      diagnostics.push(outcome);
+    } else {
+      status = 'negative';
+      rejection = outcome;
+      hits = { ...emptyHits(),
+        conditions: hits.conditions.filter(id => id === outcome.rule),
+        branches: hits.branches.filter(id => id === outcome.rule + ' = false') };
+    }
+  }
+  if (graph) graphTrace(graph, item, calls, status);
+  const { rejection: previousRejection, ...input } = item;
+  const scenario: EvaluatedScenario = { ...input, status, hits, ...(rejection && { rejection }) };
+  if (observations && (status === 'passed' || status === 'negative')) {
+    for (const { step, op, context, type, result, protocols, comparisons = new Map<string, Comparisons>() } of calls) {
+      if (!context.old) continue;
+      observations.push({ operation: op.id, alias: step.alias, parent: step.parent, site: step.site,
+        source: step.source, arg: context.arg, type, result, old: context.old, new: context.new,
+        transitions: Object.fromEntries(protocols), observedRules: [...comparisons.keys()], comparisons });
+    }
+  }
+  // Нулевая кратность активного forEach позволяет проверить лишний вызов,
+  // но не подтверждает прохождение самого дочернего шага.
+  if (status === 'passed' && emptyIterations.size) scenario.emptyIterations = [...emptyIterations];
+  return { diagnostics, graph, scenario };
+}
+
+// Внутренние факты по конкретным вызовам, без копирования значений в отчёт CLI.
+export function traceCalls(ir: Spec, scenario: Scenario): Trace[] {
+  if (scenario.status !== 'passed' && scenario.status !== 'negative') return [];
+  return createSimulator(ir).calls(scenario);
+}

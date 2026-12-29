@@ -5,6 +5,12 @@
 проверку типа. Синтетический вызов не добавляет покрытие Gherkin.
 
 ```typespec
+import "@spec-validation/contracts";
+using Spec;
+namespace Entry;
+
+@protocol(P.Idle, string, {terminal: [P.Done]})
+enum P { Idle, Done }
 @minLength(4) @maxLength(4) @pattern("^[A-Z0-9]{4}$")
 scalar Code extends string;
 
@@ -58,3 +64,5 @@ op accept(id: Code): void;
 `combinations` к их сочетаниям. Проверка может подтвердить все состояния
 и при этом остаться частичной, если не удалось подставить необязательное
 поле или проверить предусмотренный размер массива.
+
+[Достижимость](reachability.md) · [Контрпримеры](counterexamples.md)

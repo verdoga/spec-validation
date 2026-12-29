@@ -18,22 +18,24 @@
 
 ## Запуск
 
-Из корня инструментария после [установки](../cli/README.md) выполните
-проверки на [примере заявки](example.md). Затем [закройте пробелы на границах](experiment.md)
-в копиях двух более сложных примеров.
+Из корня инструментария после [установки](../../install.md) проверьте
+[пример заявки](example.md). Первая команда показывает, какие суммы
+проверены в сценариях. Вторая показывает, у каких операций есть правила.
 
 ```sh
 node tools/contracts/src/cli.mjs --root tools/contracts/examples/approval --stage boundaries
-node tools/contracts/src/cli.mjs --root tools/contracts/examples/approval --stage strong
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/approval --stage formalization
 ```
 
-Для изучения всех полей укажите `--format json`. Этап `all` объединяет проверки,
-а [строгий режим](../cli/strong.md) повышает требования и расширяет поиск.
-Флаг `--spec-only` позволяет проверить только TypeSpec, даже если в проекте
-уже есть Gherkin. Он доступен в `all`, `impact`, `boundaries`, `reachability`
-и `counterexamples`. В `strong` используются все доступные входы.
+Для подробного отчёта добавьте `--format json`. Команда без `--stage`
+включает [строгий режим](../cli/strong.md) с обязательной формализацией.
+Для обзора проекта без автоматических порогов выберите `--stage all`.
 
-Сопоставляйте конкретные пути, условия и свидетельства. Процент покрытия сам
-по себе не объясняет, какие ошибки способны обнаружить сценарии.
+Чтобы проверить только TypeSpec, добавьте `--spec-only` к `--stage all`,
+`impact`, `boundaries`, `reachability` или `counterexamples`.
+В строгом режиме чтение сценариев можно [отключить](../cli/skips.md)
+через `--skip gherkin`. Сравнивайте найденные пути с условиями и примерами.
+Полное покрытие переходов само по себе не показывает, заметит ли сценарий
+неверный результат.
 
 [Мутационный анализ](../mutations/README.md) · [Руководство](../README.md)

@@ -1,0 +1,295 @@
+import { compileSpec } from "./compiler.mjs";
+import { analyzeSpec, graphMetrics } from "./analysis.mjs";
+import { analyzeFormalization } from "./formalization.mjs";
+import { runScenarios } from "./gherkin.mjs";
+import { assessSensitivity } from "./sensitivity.mjs";
+import { assessMutations, mutationKinds } from "./mutations.mjs";
+import { discoveryStages, fullStages, scoringStages, input } from "./pipeline-options.mjs";
+import { graphPlan, graphStages } from "./stages.mjs";
+import { designFields, qualityChecks } from "./quality.mjs";
+import { exploreBehavior } from "./exploration.mjs";
+import { analyzeBoundaries } from "./boundaries.mjs";
+import { minimizeScenarios } from "./minimize.mjs";
+import { analyzeImpact } from "./impact.mjs";
+export { expandImpact } from "./impact.mjs";
+import { analyzeComplexity } from "./complexity.mjs";
+import { phaseLimits, runTimed } from "./timeouts.mjs";
+
+export { compileSpec, analyzeSpec, graphMetrics, runScenarios, assessSensitivity, assessMutations, mutationKinds };
+export { analyzeFormalization };
+export { exploreBehavior, analyzeBoundaries, minimizeScenarios, analyzeImpact, analyzeComplexity };
+export { analysisStages } from "./stages.mjs";
+export { InputError } from "./pipeline-options.mjs";
+export { evaluateCondition, validateCondition, analyzeCondition, conditionPaths } from "./conditions.mjs";
+export { validateExpression, expressionType, evaluateExpression, unknown } from "./conditions.mjs";
+export { parseFeature } from "./gherkin.mjs";
+export { simulate } from "./trace.mjs";
+export { importGraph } from "./contract-graph.mjs";
+export { vocabulary } from "./vocabulary.mjs";
+
+import { assertAvailable, clearPrepared, fingerprint, readPrepared, writePrepared } from "./prepared-cache.mjs";
+import type { PreparedData, TemporaryFile } from "./prepared-cache.mjs";
+import type { CompiledSpec, Diagnostic, Spec } from "./model.mjs";
+import type { AnalysisStage } from "./stages.mjs";
+import type { ValidationOptions } from "./pipeline-options.mjs";
+import { recordSkips, type GraphName, type ValidationGraphs, type ValidationReport } from "./validation-report.mjs";
+import type { SensitivityReport, MutationReport } from "./mutation-model.mjs";
+
+export { skipCatalog, skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
+export type { Analysis, GraphMetrics, ProtocolMetrics } from "./analysis.mjs";
+export type { CompileOptions } from "./compiler.mjs";
+export type { CompiledSpec, Diagnostic, Operation, Parameter, Rule, SourceLocation, Spec, SpecType } from "./model.mjs";
+export type { AnalysisStage, GraphStage, Stage } from "./stages.mjs";
+export type { CacheOptions, ProjectOptions, ValidationOptions, ValidationThresholds } from "./pipeline-options.mjs";
+export type { ExportedGraphs, GraphName, ReportFormat, Skipped, ValidationMetrics, ValidationReport } from "./validation-report.mjs";
+export type { Coverage, Metric, MetricCoverage } from "./coverage.mjs";
+export type { Scenario, Step, ScenarioResult, EvaluatedScenario, ParsedScenario } from "./scenario-model.mjs";
+export type { MutationKind, MutationOptions, MutationReport, MutationResult, MutationSummary } from "./mutations.mjs";
+export type { SensitivityReport, SensitivityResult } from "./sensitivity.mjs";
+export type { FormalizationReport, FormalizationSection } from "./formalization.mjs";
+export type { ImpactDetail, ImpactReport } from "./impact-model.mjs";
+export type { ComplexityReport } from "./complexity.mjs";
+export type { ExplorationOptions, ExplorationReport, CounterexampleReport, ReachabilityReport } from "./exploration.mjs";
+export type { TerminationReport } from "./termination.mjs";
+export type { BoundaryPoint, BoundaryReport } from "./boundaries.mjs";
+export type { MinimizeOptions, MinimizeReport } from "./minimize.mjs";
+
+export interface ValidationHooks {
+  phase?: (name: string) => void;
+  requestTemporary?: () => Promise<TemporaryFile>;
+  beforeCommit?: () => Promise<void>;
+}
+
+const failed = (diagnostics: Diagnostic[]) => diagnostics.some(d => d.severity === "error");
+const skipped = (reason: string) => ({status: "not-evaluated", reason} as const);
+
+function explainScore<T extends SensitivityReport | MutationReport>(section: T): T {
+  if (section.status === "not-evaluated") {
+    section.reason = !section.total ? "no-applicable-rules" : section.truncated ? "budget" : "no-observations";
+  }
+  return section;
+}
+
+function impactGraphs({structural, data, behavior, scenarios}: Partial<ValidationGraphs>): ValidationGraphs {
+  if (!structural || !data || !behavior) throw new Error("Для анализа влияния нужны все три графа");
+  return {structural, data, behavior, scenarios};
+}
+
+/** Пропуски независимых этапов имеют собственные причины. */
+export async function runValidation(options: ValidationOptions = {},
+    {phase = () => {}, requestTemporary, beforeCommit}: ValidationHooks = {}): Promise<ValidationReport> {
+  const limits = phaseLimits(options);
+  // При каждой подготовке нужен свежий кеш модулей Node.js. Рабочий
+  // поток запрашивает временный файл у родителя и не запускает второй поток.
+  if (limits || (typeof options.prepare === "string" && !requestTemporary)) {
+    return runTimed(options, limits, undefined, phase);
+  }
+  phase("input");
+  const opts = await input(options);
+  const {root, stage, entries, features, strong} = opts;
+  const result: ValidationReport = {
+    stage, strong, ok: false, diagnostics: [], metrics: {}, entries, features, scenarios: [],
+    coverage: {status: "not-evaluated"}, sensitivity: {status: "not-evaluated"}, mutations: {status: "not-evaluated"},
+  };
+  if (opts.stage === "clear-cache") {
+    phase("cache");
+    await clearPrepared(opts.clearCache, {root, beforeCommit});
+    result.cache = {status:"cleared", file:opts.clearCache};
+    result.ok = true;
+    return result;
+  }
+
+  const {targets, prepare, prepared, skip} = opts;
+  recordSkips(result, skip);
+  const full = fullStages.some(id => id === stage);
+  const wants = (key: AnalysisStage & keyof typeof skip) => (full || stage === key) && !skip[key];
+  const score = scoringStages.some(id => id === stage);
+  const {compileOnly, projection} = graphPlan(stage, opts.requireFormalization);
+  const formalize = wants("formalization") || opts.requireFormalization;
+  const discover = discoveryStages.some(wants);
+  const withBoundaries = wants("boundaries") || stage === "minimize" || wants("reachability") || wants("counterexamples");
+  const exportGraph = (name: GraphName) => opts.graphs && (!projection || name === projection);
+  // Метрики и диагностики читаются независимо от живых графов.
+  const needsGraph = (name: GraphName) => exportGraph(name) || wants("impact") ||
+    (name === "structural" && (formalize || withBoundaries)) || (name === "behavior" && wants("complexity"));
+  const {diagnostics, metrics} = result;
+  const graphs: Partial<ValidationGraphs> = {};
+  const append = (items: Diagnostic[]) => { for (const item of items) diagnostics.push(item); };
+  if (opts.graphs) result.graphs = {};
+  function finish() {
+    const out = result.graphs;
+    if (out && Object.keys(graphs).length) {
+      phase("graphs");
+      if (graphs.structural && exportGraph("structural")) out.structural = graphs.structural.export();
+      if (graphs.data && exportGraph("data")) out.data = graphs.data.export();
+      if (graphs.behavior && exportGraph("behavior")) out.behavior = graphs.behavior.export();
+      if (graphs.scenarios && exportGraph("scenarios")) out.scenarios = graphs.scenarios.export();
+    }
+    return result;
+  }
+
+  let ir: Spec | undefined;
+  let blocker: "compile-error" | "check-error" | undefined;
+  let savePrepared: (() => Promise<void>) | undefined;
+  if (stage !== "gherkin") {
+    let source: PreparedData | {ir: CompiledSpec; key?: string} | undefined;
+    if (prepared) {
+      phase("cache");
+      source = await readPrepared(prepared, {root, entries, graphs:graphStages.filter(needsGraph)});
+      result.cache = {status:"reused", file:prepared};
+    } else if (!entries.length) {
+      diagnostics.push({severity:"error", code:"MISSING_SPEC", message:"Нет точек входа .tsp"});
+    } else {
+      let key: string | undefined;
+      if (prepare) {
+        phase("cache");
+        await assertAvailable(prepare);
+        key = await fingerprint(root, entries);
+      }
+      phase("compile");
+      source = {ir:await compileSpec(opts), key};
+    }
+    ir = source?.ir;
+    if (ir) append(ir.diagnostics);
+    if (!source || !ir || failed(diagnostics)) blocker = "compile-error";
+    else {
+      metrics.operations = ir.operations.length;
+      metrics.types = ir.types.length;
+      metrics.rules = ir.rules.length;
+      if (ir.structural) graphs.structural = ir.structural;
+      if (compileOnly) {
+        metrics.structural = "analysis" in source ? source.analysis.metrics.structural : graphMetrics(source.ir.structural);
+      } else {
+        let analysis: PreparedData["analysis"] | ReturnType<typeof analyzeSpec>;
+        if ("analysis" in source) analysis = source.analysis;
+        else {
+          phase("check");
+          const checked = analyzeSpec(source.ir);
+          analysis = checked;
+          // Записываем только свежую и полностью проверенную модель после всех проверок качества.
+          const {key, ir: compiled} = source;
+          if (prepare && key !== undefined) {
+            savePrepared = () => writePrepared(prepare, {root, entries, fingerprint:key,
+              ir:compiled, analysis:checked, requestTemporary, beforeCommit});
+          }
+        }
+        append(analysis.diagnostics);
+        Object.assign(metrics, analysis.metrics);
+        if (analysis.data) graphs.data = analysis.data;
+        if (analysis.behavior) graphs.behavior = analysis.behavior;
+        // Логическое противоречие оставляет структуру связей пригодной
+        // для поиска свидетельств. Ошибка всё равно блокирует успех.
+        const inspect = strong || designFields.some(id => id === stage);
+        const unsafe = diagnostics.some(d => d.severity === "error" &&
+          (!inspect || !["condition.contradiction","transition.overlap"].includes(d.code)));
+        if (unsafe) blocker = "check-error";
+      }
+    }
+  }
+  // Отсутствие обязательств не мешает проверять имеющиеся правила и трассы.
+  if (formalize) {
+    if (blocker !== "compile-error") phase("formalization");
+    const report = !ir || blocker === "compile-error" ? skipped("compile-error") : analyzeFormalization(ir, diagnostics);
+    result.formalization = {required: opts.requireFormalization, ...report};
+    if (opts.requireFormalization && report.status === "evaluated") {
+      for (const {id, source, reason} of report.operations.missing) {
+        diagnostics.push({severity: "error", code: "formalization.missing", operation: id, source, reason,
+          message: id + " — нет проверяемого поведенческого правила или обоснованного исключения"});
+      }
+    }
+  }
+  if (blocker && !strong) return finish();
+  const {sensitivity, mutations, boundaries, ...thresholds} = opts.thresholds;
+  const needsTrace = !skip.gherkin && (score || features.length > 0);
+  let invalid = false;
+  if (needsTrace) {
+    phase(skip.scenarios ? "gherkin" : "scenarios");
+    const run = await runScenarios(blocker || skip.scenarios ? null : ir, {
+      root, features, thresholds: blocker ? {} : thresholds, measureCoverage: !skip.coverage,
+    });
+    append(run.diagnostics);
+    result.scenarios = run.scenarios;
+    if (!skip.coverage) result.coverage = run.coverage;
+    invalid = run.diagnostics.some(d => d.severity === "error" &&
+      !["COVERAGE_LOW","COVERAGE_EMPTY","COVERAGE_MISSING"].includes(d.code));
+    if (features.length && ir && !blocker && !skip.scenarios) {
+      metrics.scenarios = graphMetrics(run.graph);
+      graphs.scenarios = run.graph;
+    }
+  }
+  const reason = opts.specOnly ? "spec-only" : blocker ?? (invalid ? "scenario-error" : !features.length ? "no-scenarios" : undefined);
+  if (!skip.gherkin) {
+    if (opts.specOnly) result.gherkin = skipped("spec-only");
+    else if (strong || skip.scenarios) result.gherkin = !features.length ? skipped("no-scenarios") :
+      {status: invalid ? "failed" : "evaluated", linked: !blocker && !skip.scenarios};
+  }
+  if ((strong || opts.specOnly) && reason) {
+    if (!skip.coverage && (opts.specOnly || blocker || !features.length)) result.coverage = skipped(reason);
+    if (!skip.sensitivity) result.sensitivity = skipped(reason);
+    if (!skip.mutations) result.mutations = skipped(reason);
+  }
+  if (blocker) {
+    for (const key of designFields) if (!skip[key]) result[key] = skipped(blocker);
+    return finish();
+  }
+  if (ir) {
+    const scenarios = result.scenarios.filter(s => s.status === "passed" || s.status === "negative");
+    let sensitivityReport: SensitivityReport | undefined;
+    let mutationReport: MutationReport | undefined;
+    if ((score || stage === "sensitivity") && !reason && !skip.sensitivity) {
+      phase("sensitivity");
+      sensitivityReport = explainScore(assessSensitivity(ir, scenarios, strong ? {budget:Number.MAX_SAFE_INTEGER} : {}));
+      result.sensitivity = sensitivityReport;
+    }
+    if (score && !reason && !skip.mutations) {
+      phase("mutations");
+      mutationReport = explainScore(assessMutations(ir, scenarios, opts.mutations));
+      result.mutations = mutationReport;
+    }
+    if (withBoundaries) {
+      phase("boundaries");
+      result.boundaries = analyzeBoundaries(ir, scenarios, {strong});
+      append(result.boundaries.diagnostics);
+    }
+    const boundaryReport = result.boundaries && "points" in result.boundaries ? result.boundaries : undefined;
+    if (discover) {
+      phase(skip.termination ? "exploration" : "termination");
+      const data = exploreBehavior(ir, {boundaries:boundaryReport, scenarios, strong, stage,
+        enabled: {termination:wants("termination"), reachability:wants("reachability"), counterexamples:wants("counterexamples")},
+        depth:opts.depth, budget:opts.explorationBudget}, skip.termination ? undefined : () => phase("exploration"));
+      append(data.diagnostics);
+      if (wants("termination")) result.termination = data.termination;
+      if (wants("reachability")) result.reachability = data.reachability;
+      if (wants("counterexamples")) result.counterexamples = data.counterexamples;
+    }
+    if (wants("impact")) {
+      phase("impact");
+      result.impact = analyzeImpact(ir, {targets, graphs:impactGraphs(graphs), scenarios});
+      append(result.impact.diagnostics);
+    }
+    if (wants("complexity")) {
+      phase("complexity");
+      result.complexity = analyzeComplexity(ir, {graphs});
+    }
+    if (wants("minimize")) {
+      if (reason) result.minimize = skipped(reason);
+      else {
+        phase("minimize");
+        result.minimize = minimizeScenarios(ir, scenarios, {
+          strong, boundaries:boundaryReport, mutations:mutationReport, sensitivity:sensitivityReport,
+        });
+        append(result.minimize.diagnostics);
+      }
+    }
+  }
+  phase("quality");
+  qualityChecks(result, opts);
+  result.ok = !failed(diagnostics);
+  finish();
+  if (prepare && result.ok && savePrepared) {
+    phase("cache");
+    await savePrepared();
+    result.cache = {status:"created", file:prepare};
+  }
+  return result;
+}

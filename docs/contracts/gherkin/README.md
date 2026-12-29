@@ -1,37 +1,52 @@
-# Gherkin, проверка сценариев и покрытие
+# Сценарии Gherkin
 
-Сценарий задаёт входные данные, последовательность вызовов и ожидаемые исходы.
-Валидатор проверяет, допускает ли такую последовательность модель TypeSpec.
-Код приложения не запускается. Ожидаемые данные в сценарии — примеры, с которыми
-должны согласоваться типы, переходы, условия и происхождение значений.
+Каждый сценарий задаёт одну последовательность вызовов, или трассу.
+Валидатор сверяет входы, результаты, состояния и порядок вызовов с TypeSpec.
+Код приложения не запускается.
 
-- [Полный словарь RU / EN](vocabulary.md) и машинно-читаемые примеры.
-- [Запись шагов](steps.md) и [параметризация](outlines.md).
-- [Типизированные фикстуры и ссылки на элементы](fixtures.md).
-- [Период, длительность и повторы](timing.md).
-- [От шага до графа и обратно](mapping.md) с адресами кода и сценария.
-- [Контролируемые нарушения](errors.md) и [отрицательные сценарии](negative.md).
-- [Критерии покрытия](coverage.md) и [проверка силы ожиданий](quality.md).
-- [Экземпляры протоколов и снимки данных](snapshots.md).
-- [Границы симуляции](limits.md).
+## Как записать вызов
 
-## Первый запуск
+В [контракте доставки](../../../tools/contracts/examples/dispatch/main.tsp)
+операция `Parcel.prepare` отклоняет посылку тяжелее 10 кг. Сохраните сценарий
+в файле с расширением `.feature` рядом с `main.tsp` своего проекта доставки.
 
-В корне инструментов установите зависимости через `npm ci --ignore-scripts --no-audit --no-fund`.
-Воспроизведите проверку [посылки](../../../tools/contracts/examples/dispatch/main.tsp).
-
-```sh
-npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage gherkin
-npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage coverage
-npm run --silent contracts -- --root tools/contracts/examples/dispatch --graphs --format json
+```gherkin
+# language: ru
+Функция: Приём посылки
+  Сценарий: Вес выше предела
+    Дано значение Parcel.Id "p" как parcel
+    Когда вызываю Parcel.prepare(id=$parcel, weight=11) как ticket
+    Тогда ticket имеет тип "heavy"
+    И состояние Parcel.Phase.Rejected
 ```
 
-Первая команда проверяет Gherkin и словарь автономно. Вторая компилирует TypeSpec,
-проверяет формальные контракты и сопоставляет с ними сценарии. Третья включает
-графы в JSON. При отсутствии `.feature` удобны этапы `compile`, `check`, `graphs`
-или `all` без порогов. Подробности в [руководстве CLI](../cli/README.md).
+Здесь `parcel` именует вход, `$parcel` передаёт его значение, `ticket`
+именует вызов. Два последних шага проверяют исход операции и состояние
+протокола. Для связывания шагов используйте [встроенный словарь](vocabulary.md).
 
-Сценарии используют встроенный словарь. Входные проекты
-должны быть доверенными, поскольку TypeSpec может импортировать модули JavaScript.
+## Как проверить
 
-[Все разделы](../README.md)
+После [установки](../../install.md) выполните из корня инструментария
+команды для готовых [русских](../../../tools/contracts/examples/dispatch/dispatch.feature)
+и [английских](../../../tools/contracts/examples/dispatch/rejection.feature) сценариев.
+
+```sh
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch --stage gherkin
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch --stage scenarios
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch --stage coverage
+```
+
+`gherkin` проверяет синтаксис и словарь без TypeSpec. `scenarios` сверяет
+сценарии с контрактом и рассчитывает восемь метрик покрытия. `coverage`
+добавляет проверку чувствительности и мутации. Для фрагментов TypeSpec
+и Gherkin из справочника используйте `--stage scenarios`. При запуске
+без `--stage` действуют [строгие требования ко всему проекту](../cli/strong.md).
+
+## Справочник
+
+- [Словарь RU / EN](vocabulary.md), [правила записи шагов](steps.md) и [параметризация](outlines.md).
+- [Типизированные значения](fixtures.md), [состояния и снимки](snapshots.md), [время и повторы](timing.md).
+- [Ожидаемые нарушения](negative.md), [разбор ошибок](errors.md) и [границы симуляции](limits.md).
+- [Связь шага с правилом](mapping.md), [покрытие](coverage.md) и [проверка ожиданий](quality.md).
+
+[Руководство по контрактам](../README.md)

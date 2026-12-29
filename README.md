@@ -1,78 +1,142 @@
 # Spec Validation
 
-[Руководство по контрактам](docs/contracts/README.md) · [Словарь Gherkin RU / EN](docs/contracts/gherkin/vocabulary.md)
+Spec Validation проверяет спецификации локально и в CI. Без запуска приложения
+можно сверить сценарии Gherkin с контрактами TypeSpec, найти переходы без
+примеров и узнать, какие операции затронет изменение поля.
 
-Набор локальных инструментов для проверки спецификаций. Проект передаёт путь к исходникам
-и при необходимости JSON с ожиданиями. Одна команда подходит для разных деревьев каталогов,
-пространств имён и правил зависимостей.
+[Первый запуск](#пользователю) · [Свой проект](#свой-проект) · [Команды](#выбор-проверок) · [Документация](#документация) · [Разработка](#разработчику)
 
-## Быстрый старт
-
-Из корня этого репозитория выполните команды для Node.js 22.18+ в ветке 22
-или 24.11+ и Python 3.9+. Java нужна только для Structurizr.
-
-```sh
-npm ci --ignore-scripts --no-audit --no-fund
-npm run --silent contracts -- --root tools/contracts/examples/dispatch
-npm run --silent contracts -- --list-stages
-npm run --silent contracts -- --root tools/contracts/examples/approval --strong
-python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --stage impact --target Parcel.Label.id
-npm run validate -- --root tools/validators/examples/inventory --suite suite.json --check typespec
-```
-
-В [примере доставки](tools/contracts/examples/dispatch/main.tsp) модуль Node.js
-строит три графа и проверяет пять сценариев. Стадия `--stage check` работает
-без Gherkin. Добавьте `--graphs --format json` для экспорта в Graphology.
-В [разборе покрытия](docs/contracts/gherkin/quality.md) видно, как потерять
-проверку важного перехода при неизменных 100% покрытия.
-На [примере публикации статьи](docs/contracts/mutations/README.md) можно проверить,
-как сценарии реагируют на шесть видов изменений в контрактах.
-В [руководстве по проектированию](docs/contracts/design/README.md) собраны семь видов
-анализа модели. Каждый доступен [отдельно](docs/contracts/cli/stages.md) и в составе
-[строгой проверки](docs/contracts/cli/strong.md).
-В [общем CLI](docs/contracts/cli/validator.md) и Node.js можно один раз
-[подготовить модель и графы](docs/contracts/cli/cache.md) через `--prepare FILE`,
-затем запускать отдельные этапы с `--prepared FILE --stage NAME`.
-
-В [примере магазина](tools/validators/examples/inventory/suite.json) количество ограничено
-диапазоном от 1 до 99. Если поднять верхнюю границу до 100, компиляция пройдёт.
-Проверка примеров обнаружит, что значение 100 неожиданно стало допустимым.
-
-## Проверка своего проекта
-
-```sh
-python3 tools/validators/validate.py --list
-python3 tools/validators/validate.py --root /path/to/project
-python3 tools/validators/validate.py --root /path/to/project --entry src/catalog.tsp
-python3 tools/validators/validate.py --root /path/to/project --suite testdata/suite.json --format json
-```
-
-Без набора и явного выбора проверяются найденные TypeSpec и Structurizr DSL.
-Путь к дополнительным проверкам передаётся явно. Ссылки Markdown проверяются
-по запросу `--check links` или через `"links": true` в наборе.
-
-| Что требуется проверить | Какие данные передать |
+| Что проверять | Что умеет валидатор |
 |---|---|
-| Связность исходников и границы импортов | Точки входа, разрешённые пути и обязательные зависимости |
-| Контракты моделей | Фильтр моделей, базовый тип, обязательные и наследуемые поля, подстановки типов |
-| Числа, строки, операции и отчёты | Допустимые значения, недопустимые значения и точные коды отказов |
-| Строковые шаблоны | Примеры для скаляров и при необходимости эталонный шаблон |
-| Архитектуру | Узлы, ограничения связей, состав компонентов и допустимость циклов |
+| [TypeSpec](docs/inputs/typespec.md) | Компилирует спецификации, проверяет импорты, структуру моделей и примеры значений |
+| [Контракты](docs/contracts/README.md) | Строит [три графа](docs/contracts/graphs/README.md) для анализа структуры, потоков данных и поведения. Проверяет достижимость состояний и ищет контрпримеры |
+| [Gherkin на русском и английском](docs/contracts/gherkin/README.md) | Моделирует вызовы и смену состояний, измеряет покрытие и проверяет, заметят ли сценарии подмену правила |
+| [Structurizr DSL](docs/inputs.md#structurizr) | Проверяет состав архитектурной модели, ищет циклы и запрещённые зависимости |
+| [Markdown](docs/inputs.md#ссылки) | Находит битые ссылки на локальные файлы, изображения и заголовки |
 
-- [Формат данных](docs/inputs.md) описывает все поля, примеры и ограничения.
-- [Тайм-ауты](docs/timeouts.md) ограничивают время отдельных проверок и фаз контрактов.
-- [Запуск и установка](tools/validators/README.md) описывает CLI, Structurizr, коды завершения и тесты.
-- [AGENTS.md](AGENTS.md) задаёт порядок согласования работ.
+## Пользователю
 
-## Структура
+Нужны npm и Node.js 22.18+ в ветке 22 или 24.11+. Выполните команды из корня
+репозитория. Первая установит зависимости и соберёт оба инструмента, вторая
+проверит [пример со счётчиками](tools/contracts/examples/counters/).
 
-В `tools/` каждый инструмент занимает собственный каталог. Общий Python CLI
-[validators](tools/validators/) может запустить модуль Node.js
-[contracts](tools/contracts/) вместе с остальными проверками. Зависимости
-JavaScript зафиксированы общим `package-lock.json`.
+```sh
+npm ci
+npm run --silent validate -- --root tools/contracts/examples/counters
+```
 
-Для нового инструмента на JavaScript или TypeScript используйте `tools/<name>/`
-со своим `package.json`, `src/`, `tests/` и `README.md`. Настройки TypeScript и команда
-сборки принадлежат конкретному инструменту. Корневой npm workspace подхватывает
-пакеты `tools/*`. Команды `npm test` и `npm run build` запускают объявленные в них
-сценарии. Внешние спецификации и данные их владельцев остаются у соответствующих проектов.
+Начало отчёта показывает результат компиляции и проверки контрактов.
+
+```text
+OK   typespec — TypeSpec 1.19.0, точек входа 1, исходников 1
+OK   contracts — Этап strong
+```
+
+Два сценария покрывают все три перехода и обнаруживают 11 из 11
+[подмен правил](docs/contracts/mutations/README.md). По умолчанию действует
+[строгий режим](docs/contracts/cli/strong.md). Для каждой операции нужно
+поведенческое правило или [обоснованное исключение](docs/contracts/decorators/formalization.md).
+
+### Как проверить ожидаемый отказ
+
+В [main.tsp](tools/contracts/examples/counters/main.tsp) предусловие `@requires`
+разрешает запуск `Meter.start` только при нулевом показании счётчика.
+
+```typespec
+@snapshot(Reading, Id)
+@transition(Phase.Idle, Phase.Active, void)
+@requires(#{eq: #[#{path: "old.data.total"}, 0]})
+@ensures(#{changed: "data.total"})
+@ensures(#{unchanged: "data.unit"})
+@ensures(#{eq: #[#{path: "new.data.total"}, #{path: "arg.amount"}]})
+op start(id: Id, amount: uint32): void;
+```
+
+Во втором сценарии [meters.feature](tools/contracts/examples/counters/meters.feature)
+начальное показание равно единице. Сценарий проходит, если валидатор обнаружит
+ожидаемое нарушение предусловия `PRECONDITION_FAILED`.
+
+```gherkin
+# language: ru
+Функция: Независимые счётчики
+  Сценарий: Повторная инициализация с ненулевым показанием
+    Дано снимок до bad = {"total":1,"unit":"m"}
+    Когда вызываю Meter.start(id="a", amount=2) как bad
+    Тогда снимок после bad = {"total":1,"unit":"m"}
+    И нарушение PRECONDITION_FAILED
+```
+
+### Свой проект
+
+Замените `../my-spec` путём к проекту и выполните команду из корня `spec-validation`.
+Проверяйте только доверенные проекты, поскольку импорты TypeSpec могут загружать JavaScript.
+
+```sh
+npm run --silent validate -- --root ../my-spec --format json
+```
+
+Команда [`validate`](tools/validators/README.md) выбирает проверки по файлам
+`.tsp`, `.feature`, `.dsl` и `.md`. Без TypeSpec доступны синтаксис и словарь Gherkin.
+Чтобы описать поведение операций, [подключите декораторы Spec](docs/contracts/decorators/README.md#подключение).
+Для Structurizr нужны [Java и WAR](docs/install.md#structurizr).
+Если точки входа и требования проекта заданы в [наборе JSON](docs/inputs.md),
+укажите путь к нему от `--root` через `--suite suite.json`.
+
+В отчёте JSON поле `ok` показывает общий итог, а `results` содержит результаты
+проверок. При неверном `--root` или некорректном наборе `validate` возвращает
+`ok: false` и `error` без `results`. О синтаксических ошибках в аргументах команда
+сообщает в `stderr` даже с `--format json`.
+
+Код выхода `0` означает успех, `1` — нарушение или сбой проверки,
+`2` — ошибку параметров, путей или входных данных.
+
+### Выбор проверок
+
+В `validate` параметр [`--check`](docs/contracts/cli/validator.md) выбирает одну
+или несколько проверок. Команда [`contracts`](tools/contracts/README.md) работает
+только с контрактами и сценариями.
+
+```sh
+# Проверить раздел TypeSpec из набора магазина
+npm run --silent validate -- --root tools/validators/examples/inventory \
+  --suite suite.json --check typespec
+
+# Проверить ссылки в документации этого репозитория
+npm run --silent validate -- --root . --check links
+
+# Узнать, какие операции зависят от поля total
+npm run --silent contracts -- --root tools/contracts/examples/counters \
+  --stage impact --target Meter.Reading.total
+
+# Пропустить мутации и зависимое от них сокращение набора сценариев
+npm run --silent contracts -- --root tools/contracts/examples/counters --skip mutations
+```
+
+В обоих инструментах [`--stage`](docs/contracts/cli/stages.md) запускает только
+выбранный этап проверки контрактов и его зависимости, а [`--skip`](docs/contracts/cli/skips.md)
+исключает часть полной проверки. Флаг `--list` перечисляет проверки в `validate`
+и этапы в `contracts`. В обоих CLI `--list-stages` показывает этапы,
+а `--list-skips` — доступные отключения.
+
+Для повторной проверки сценариев сохраните [модель в кеше](docs/contracts/cli/cache.md)
+через `--prepare FILE`. Флаг `--prepared FILE` позволяет обойтись без повторной
+компиляции TypeSpec, а `--clear-cache FILE` удаляет файл кеша.
+
+### Документация
+
+- [Установка и сборка](docs/install.md) · [Общий валидатор](tools/validators/README.md) · [Валидатор контрактов](tools/contracts/README.md)
+- [Входные данные и схемы JSON](docs/inputs.md) · [Язык контрактов](docs/contracts/README.md) · [Словарь Gherkin RU / EN](docs/contracts/gherkin/vocabulary.md)
+- [Команды](docs/contracts/cli/README.md) · [Анализ проекта](docs/contracts/design/README.md) · [Отчёт и пороги](docs/contracts/cli/report.md) · [Тайм-ауты](docs/timeouts.md) · [API Node.js](docs/contracts/cli/api.md)
+
+## Разработчику
+
+Оба инструмента написаны на TypeScript и входят в npm workspaces. После правок
+исходников `.mts` пересоберите исполняемые файлы `.mjs` и запустите проверки.
+
+```sh
+npm run build
+npm run typecheck
+npm test
+```
+
+[Руководство разработчика](docs/developer/README.md) · [Добавление проверок](docs/developer/extending.md) · [Тесты и профилирование](docs/developer/testing.md)

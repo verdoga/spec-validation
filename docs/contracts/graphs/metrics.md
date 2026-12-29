@@ -20,7 +20,6 @@
 
 В JSON сводки представлены в `metrics.structural`, `metrics.data`,
 `metrics.behavior`, `metrics.protocols` и при наличии трасс — в `metrics.scenarios`.
-Функция `graphMetrics(graph)` позволяет получить базовые показатели для
-собственного экземпляра Graphology. Для пустого графа все показатели равны нулю.
+Для расчёта по [импортированному графу](README.md) используйте `graphMetrics(graph)`. Для пустого графа все показатели равны нулю.
 
 [Работа с графами](README.md) · [Чувствительность](sensitivity.md)
