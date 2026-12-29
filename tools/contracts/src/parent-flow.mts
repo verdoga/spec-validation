@@ -1,8 +1,10 @@
-import { collectionExpr, repeating } from './iterations.mjs';
+import { collectionExpr, repeating, type CallOptions } from './iterations.mjs';
 import { validPath } from './expression-values.mjs';
 
 import type { Operation, ReportRule, Rule } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
+
+export type ReturnIndex = number | 'last' | 'firstOutcome';
 
 interface Flow {
   origin: string;
@@ -12,7 +14,7 @@ interface Flow {
   field?: string;
   each?: boolean;
   result?: string;
-  index?: number;
+  index?: ReturnIndex;
 }
 interface Context extends Pick<TypeIndex, 'flowTypes' | 'accepts'> {
   ops: ReadonlyMap<string, Operation>;
@@ -24,6 +26,21 @@ interface Context extends Pick<TypeIndex, 'flowTypes' | 'accepts'> {
 export const parentFlow = (kind: string) => kind === 'inputFlow' || kind === 'returnFlow';
 export const parameterName = (id: string) => id.split('::parameters.').at(-1)!;
 export const projection = (options?: { field?: string }) => options?.field ? '.' + options.field : '';
+
+export const dynamicReturnIndex = (index: unknown): index is 'last' | 'firstOutcome' =>
+  index === 'last' || index === 'firstOutcome';
+
+export function validReturnIndex(index: unknown, call?: CallOptions) {
+  if (index === undefined) return !repeating(call);
+  if (dynamicReturnIndex(index)) return true;
+  return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 && index < 0xffffffff &&
+    (call?.forEach !== undefined || call?.sequence !== undefined || index < (call?.count ?? 1));
+}
+
+export function returnPosition(index: ReturnIndex | undefined, count: number, first?: number) {
+  const position = index === 'last' ? count - 1 : index === 'firstOutcome' ? first : index ?? 0;
+  if (typeof position === 'number' && Number.isSafeInteger(position) && position >= 0 && position < count) return position;
+}
 
 export function inputElements(rule: Rule, call: Rule) {
   const [source, , target, options] = rule.args;
@@ -64,11 +81,8 @@ export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, accepts, r
     if (!child.returns.includes(b) || !parent.returns.includes(c) || b === 'void' || c === 'void') {
       return fail('result', 'Проверьте исходы родителя и шага ' + name);
     }
-    const { index } = options, repeat = call.args[2] ?? {};
-    if (index === undefined ? repeating(repeat)
-      : !Number.isSafeInteger(index) || index < 0 || index >= 0xffffffff ||
-        (repeat.forEach === undefined && repeat.sequence === undefined && index >= (repeat.count ?? 1))) {
-      return fail('index', 'Укажите допустимый номер вызова ' + name + ' с нуля');
+    if (!validReturnIndex(options.index, call.args[2])) {
+      return fail('index', 'Укажите номер вызова ' + name + ' с нуля, "last" или "firstOutcome"');
     }
     provided = b;
     expected = c;

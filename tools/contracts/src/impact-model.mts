@@ -1,4 +1,5 @@
 import type { Diagnostic, Rule, SourceLocation } from './model.mjs';
+import type { ReturnIndex } from './parent-flow.mjs';
 
 /** Направление ребра в отчёте всегда от изменённого элемента к пользователю. */
 export interface Dependency {
@@ -17,6 +18,7 @@ export interface Invocation {
   status: 'passed' | 'negative';
   rejected?: boolean;
   outcome?: string;
+  outcomeValue?: boolean;
 }
 
 export interface Transfer {
@@ -45,7 +47,7 @@ export interface ImpactFlow {
   field?: string;
   via?: string;
   each?: boolean;
-  index?: number;
+  index?: ReturnIndex;
   observations: Transfer[];
 }
 
@@ -88,6 +90,7 @@ export interface ImpactRule extends Omit<Rule, 'args' | 'subject'> {
   from?: string;
   to?: string;
   outcome?: string;
+  on?: string | boolean;
   evidence: string[];
 }
 export interface ImpactData {

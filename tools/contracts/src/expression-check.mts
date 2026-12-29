@@ -93,13 +93,13 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
   const diagnostics: Inspection['diagnostics'] = [], paths = new Set<string>();
   let observedPaths = paths;
   const collectPath = (path: string) => observedPaths.add(path);
-  const live = typeResolver(options.resolvePath, collectPath, options.skipPath, options.variantPath);
-  const inactive = typeResolver(options.resolvePath, undefined, undefined, options.variantPath, 'kinds');
+  const live = typeResolver(options.resolvePath, collectPath, options);
+  const inactive = typeResolver(options.resolvePath, undefined, options, 'kinds');
   const meter = budget();
   // Проверка наличия и чтение значения могут по-разному разрешать один
   // и тот же путь. У каждой проекции свой кеш, список путей общий.
   const presence = options.resolvePresence
-    ? typeResolver(options.resolvePresence, collectPath, options.skipPath, options.variantPath).project : live.project;
+    ? typeResolver(options.resolvePresence, collectPath, options).project : live.project;
   const nodeThreshold = 2048, workThreshold = 100000, depthThreshold = 64;
   let nodes = nodeThreshold, work = workThreshold;
   // При сборе границ интересны только достижимые специализации тела
@@ -130,6 +130,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     const before = diagnostics.length;
     const { project, element, result } = scope.inactive ? inactive : live;
     const readPath = readPresence && !scope.inactive ? presence : project;
+    const pathFacts = options.discriminatorPaths ? scope.facts : undefined;
     const fail = (message: string, code = 'condition.shape') => {
       diagnostics.push(issue(code, path, message));
       return dynamic;
@@ -186,7 +187,8 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
         const test = scope.facts.findLast(f => f.variable === selected && f.equal);
         if (test) guards = [...guards ?? [], { joined: true, field: test.field, value: test.value }];
       }
-      const projected = selected ? readPath(selected, parts, fail, guards) : readPath(source(value), [], fail, guards);
+      const projected = selected ? readPath(selected, parts, fail, guards, pathFacts)
+        : readPath(source(value), [], fail, guards, pathFacts);
       // Факты от предыдущего операнда and уточняют тип, но этот операнд
       // мог вычислиться в unknown. Доказательство берём из самого let.
       let fixed = variable?.fixed;
@@ -216,7 +218,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     }
     if (historyOps.has(op)) {
       if (!validPath(value)) return invalid();
-      if (op === 'old' || op === 'new') return readPath(source(op + '.' + value));
+      if (op === 'old' || op === 'new') return readPath(source(op + '.' + value), [], fail, undefined, pathFacts);
       for (const side of ['old', 'new']) project(source(side + '.' + value));
       return { type: 'boolean' };
     }
@@ -418,7 +420,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     if (op === 'if' && typeof condition === 'boolean') {
       info = selectedType(info, inputs[condition ? 1 : 2]);
     }
-    if (options.variantPath && (!scope.unreachable || scope.position)) {
+    if ((options.variantPath || options.discriminatorPaths) && (!scope.unreachable || scope.position)) {
       if (op === 'eq') {
         const test = equality(args, inputs, scope.vars);
         if (scope.position && test?.selector === 'event' && test.binding === scope.position &&

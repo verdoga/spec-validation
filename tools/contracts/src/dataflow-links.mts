@@ -2,7 +2,7 @@ import { pathAnalysis } from './analysis-paths.mjs';
 import { predicate } from './coverage.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
-import { parameterName } from './parent-flow.mjs';
+import { dynamicReturnIndex, parameterName } from './parent-flow.mjs';
 import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import type { Diagnostic, Operation, ReportRule, Rule, Spec } from './model.mjs';
 
@@ -19,6 +19,7 @@ export interface Site {
   conditional: boolean;
   inputs: Map<string, Link>;
   results: Map<string, Link>;
+  dynamicReturn?: boolean;
   plan?: { prefix: string; argument?: string; source?: Site; outcomes?: ReadonlySet<string> };
 }
 interface Scope {
@@ -122,6 +123,7 @@ export function indexDataFlow(ir: Spec) {
     } else if (kind === 'returnFlow') {
       const child = sites.get(a), parent = get(owner);
       if (!child?.signature.results.has(b) || !parent?.results.has(c)) continue;
+      if (dynamicReturnIndex(d?.index)) child.dynamicReturn = true;
       connect(child, 'results', b, conditional || parent.op.returns.length > 1);
     } else if (kind === 'flow' || kind === 'derive') {
       const source = sites.get(a), target = sites.get(c);

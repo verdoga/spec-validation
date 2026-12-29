@@ -1,8 +1,9 @@
 import { predicate } from './coverage.mjs';
+import { acceptsOutcome } from './call-outcomes.mjs';
 import { validateCondition } from './conditions.mjs';
 import { replayChange } from './trace-relations.mjs';
 import { collectionSources, repeating, sequencePath, type CallOptions } from './iterations.mjs';
-import { inputElements, parameterName, parentFlow } from './parent-flow.mjs';
+import { inputElements, parameterName, parentFlow, validReturnIndex } from './parent-flow.mjs';
 import type { Operation, Parameter, Rule, Spec } from './model.mjs';
 import type { Replay } from './scenario-model.mjs';
 
@@ -153,7 +154,7 @@ function substitute(rule: Rule, { calls, allows, sites, byOperation }: Dependenc
   // Выбор только по спецификации. Два набора примеров проверяют один и тот же вариант.
   for (const { args: [site, operation] } of calls) {
     if (site === before || site === to || !ops.get(operation)?.returns.includes(result)) continue;
-    if (consumer?.after === site && consumer.on !== undefined && consumer.on !== result) continue;
+    if (consumer?.after === site && consumer.on !== undefined && !acceptsOutcome(consumer.on, result)) continue;
     if (derived) {
       if (!mappers.some(mapper => mapper !== site && mapper !== to &&
           allows(rule, [[site, mapper], [mapper, to]]))) continue;
@@ -187,9 +188,7 @@ function substituteParent(rule: Rule, order: Dependencies, ops: Operations): Mod
   } else {
     for (const { args: [site, operation, repeat] } of order.calls) {
       if (site === before || !ops.get(operation)?.returns.includes(outcome)) continue;
-      if (options?.index === undefined && repeating(repeat)) continue;
-      if (repeat?.forEach === undefined && repeat?.sequence === undefined &&
-          (options?.index ?? 0) >= (repeat?.count ?? 1)) continue;
+      if (!validReturnIndex(options?.index, repeat)) continue;
       return change(site);
     }
   }

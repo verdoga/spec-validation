@@ -2,6 +2,7 @@ import { conditionPaths, evaluateCondition } from './conditions.mjs';
 import { predicate } from './coverage.mjs';
 import { collectionSources, repeating } from './iterations.mjs';
 import { parameterName, projection } from './parent-flow.mjs';
+import { matchesOutcome, type CallOutcome } from './call-outcomes.mjs';
 import { record, type ResourceFinding, type ResourceIndex, type ResourceReport } from './resources-model.mjs';
 import type { EvaluationContext } from './expression-time.mjs';
 import type { Operation, Rule } from './model.mjs';
@@ -11,7 +12,8 @@ interface Site {
   call: Rule;
   op: Operation;
   after?: string;
-  on?: string;
+  on?: CallOutcome;
+  choices: CallOutcome[];
   readsSteps?: boolean;
 }
 interface Frame { site: Site; index: number; choice: number }
@@ -25,23 +27,27 @@ interface Action extends Effect {
   site: Site;
 }
 type Summary = Map<string, Effect[]>;
-type Branch = Map<string, string>;
+type Branch = Map<string, CallOutcome>;
 const maxPaths = 512, witnessPart = 12;
 
 function result(type: string) {
   return /^(?:true|false|null|-?\d+(?:\.\d+)?|".*")$/.test(type) ? JSON.parse(type) : undefined;
 }
 
-function context(op: Operation, type: string, active?: Branch): EvaluationContext {
+const outcomeType = (outcome?: CallOutcome) => typeof outcome === 'boolean' ? 'boolean' : outcome;
+const outcomeValue = (outcome?: CallOutcome) => typeof outcome === 'string' ? result(outcome) : outcome;
+
+function context(op: Operation, type: string, active?: Branch, value = result(type)): EvaluationContext {
   const metadata: Record<string, unknown> = { result: { type } };
-  const ctx: EvaluationContext = { event: op.id, metadata, result: result(type) };
+  const ctx: EvaluationContext = { event: op.id, metadata, result: value };
   if (!active) return ctx;
   const steps = Object.create(null);
-  for (const [site, type] of active) {
+  for (const [site, outcome] of active) {
+    const type = outcomeType(outcome)!;
     const parts = site.split('.'), name = parts.pop()!;
     let obj = steps;
     for (const part of parts) obj = obj[part] ??= Object.create(null);
-    obj[name] = { type, result: result(type) };
+    obj[name] = { type, result: outcomeValue(outcome) };
     metadata['steps.' + site + '.result'] = { type };
   }
   return { ...ctx, steps };
@@ -82,6 +88,7 @@ interface Environment {
   summaries: Map<string, Summary>;
   incomplete: Set<string>;
   relevant: Map<string, Rule>;
+  booleanChoices: Map<Operation, CallOutcome[]>;
   remaining: number;
 }
 
@@ -89,6 +96,7 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
   const { index, report, summaries } = env, owner = parent.id;
   const related = (index.rules.get(owner) ?? []).filter(r =>
     ['flow', 'inputFlow', 'returnFlow', 'finally', 'forbids'].includes(r.kind));
+  const observedBoolean = new Set(calls.filter(r => typeof r.args[2]?.on === 'boolean').map(r => r.args[2].after));
   const sites = new Map<string, Site>(), active: Branch = new Map();
   const stack: Frame[] = [];
   const summary: Summary = new Map();
@@ -118,8 +126,11 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
       if (alias && active.has(alias) && !names.includes(alias) && !last.includes(alias)) names.push(alias);
       names.push(...last);
     }
-    const steps = names.map(site => ({ site, outcome: active.get(site)! }));
-    const path = steps.map(s => s.site + '=' + s.outcome);
+    const steps = names.map(site => {
+      const outcome = active.get(site)!;
+      return { site, outcome: outcomeType(outcome)!, ...(typeof outcome === 'boolean' && { outcomeValue: outcome }) };
+    });
+    const path = steps.map(s => s.site + '=' + (s.outcomeValue ?? s.outcome));
     if (stack.length > steps.length) path.splice(witnessPart, 0, '… всего шагов ' + stack.length + ' …');
     const item: ResourceFinding = { code, severity: warning ? 'warning' : 'error', resource, alias,
       operation: owner, rule: primary.id, rules: [...new Set([primary.id, rule.id, ...rules])], outcome, steps,
@@ -143,7 +154,15 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
     if (!op || !op.returns.length || sites.has(name)) {
       return finding('resource.unknown', 'Не определена операция шага ' + name);
     }
-    sites.set(name, { name, op, call, after: options?.after, on: options?.on });
+    let choices: CallOutcome[] = op.returns;
+    if (observedBoolean.has(name)) {
+      if (!env.booleanChoices.has(op)) {
+        env.booleanChoices.set(op, op.returns.includes('boolean')
+          ? op.returns.flatMap<CallOutcome>(type => type === 'boolean' ? [false, true] : [type]) : op.returns);
+      }
+      choices = env.booleanChoices.get(op)!;
+    }
+    sites.set(name, { name, op, call, after: options?.after, on: options?.on, choices });
   }
   function blocked(site: Site, outcome: string, covered?: string[], reason = 'Не определено условие шага ' + site.name) {
     const effects = index.effects.get(site.op.id) ?? [env.relevant.get(site.op.id) ?? example];
@@ -180,7 +199,7 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
   // шаг не управляет ресурсом, а его исход нигде не читается.
   const compact = new Set<Site>();
   let width = parent.returns.length;
-  for (const site of order) width = Math.min(maxPaths + 1, width * site.op.returns.length);
+  for (const site of order) width = Math.min(maxPaths + 1, width * site.choices.length);
   if ((width > maxPaths || width * order.length > env.remaining) && !order.some(s => s.readsSteps) &&
       !related.some(r => predicate(r) !== undefined && conditionPaths(predicate(r)).some(p => /^(steps|history)(\.|$)/.test(p)))) {
     const observed = new Set<string>();
@@ -208,7 +227,7 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
         example, outcome, undefined, [], rule);
       if (!applies) continue;
       if (rule.kind === 'returnFlow') {
-        if (active.get(a) !== b) return;
+        if (outcomeType(active.get(a)) !== b) return;
         returns.set(a, projection(d));
       } else if (rule.kind === 'finally') {
         if (!invoked.has(a)) missing.push(rule);
@@ -218,19 +237,20 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
         const input = rule.kind === 'inputFlow';
         const target = (input ? b : c) + '::' + parameterName(input ? c : d);
         const origin = input ? '::' + parameterName(a) + projection(d)
-          : active.get(a) === b ? a + projection(opts) : undefined;
+          : outcomeType(active.get(a)) === b ? a + projection(opts) : undefined;
         inputs.set(target, inputs.has(target) && inputs.get(target) !== origin ? undefined : origin);
         refs.set(target, rule);
       }
     }
-    for (const [name, type] of active) {
+    for (const [name, observed] of active) {
+      const type = outcomeType(observed)!;
       const site = sites.get(name)!, op = site.op;
       const direct = index.effects.get(op.id) ?? [], nested = summaries.get(op.id)?.get(type) ?? [];
       if ((env.remaining -= direct.length + nested.length) < 0) return limit();
       for (const rule of direct) {
         const binding = index.binding(op, rule, type);
         if (binding.kind === 'inactive') continue;
-        const applies = enabled(rule, context(op, type));
+        const applies = enabled(rule, context(op, type, undefined, outcomeValue(observed)));
         if (applies === null) return finding('resource.unknown', 'Не определено условие ' + rule.id,
           rule, outcome, { rule, site }, [site.call.id], rule);
         if (!applies) continue;
@@ -332,7 +352,9 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
         check(outcome);
       } else {
         const site = order[i], { name, op, after, on, call } = site;
-        if (after && (!active.has(after) || on !== undefined && active.get(after) !== on)) {
+        const previous = after === undefined ? undefined : active.get(after);
+        if (after && (previous === undefined || on !== undefined &&
+            !matchesOutcome(on, outcomeType(previous), outcomeValue(previous)))) {
           i++;
           continue;
         }
@@ -352,7 +374,7 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
           blocked(site, outcome, undefined, 'Не проверена передача ресурса через ' + op.id);
         } else {
           stack.push({ site, index: i, choice: 0 });
-          active.set(name, op.returns[0]);
+          active.set(name, site.choices[0]);
           i++;
           continue;
         }
@@ -360,8 +382,8 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
       if (stopped) return;
       while (stack.length) {
         const frame = stack[stack.length - 1], { site } = frame;
-        if (!compact.has(site) && ++frame.choice < site.op.returns.length) {
-          active.set(site.name, site.op.returns[frame.choice]);
+        if (!compact.has(site) && ++frame.choice < site.choices.length) {
+          active.set(site.name, site.choices[frame.choice]);
           i = frame.index + 1;
           break;
         }
@@ -383,7 +405,8 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
 
 export function checkResourceContracts(index: ResourceIndex, report: ResourceReport) {
   const relevant = new Map<string, Rule>();
-  const env: Environment = { index, report, summaries: new Map(), incomplete: new Set(), relevant, remaining: 200_000 };
+  const env: Environment = { index, report, summaries: new Map(), incomplete: new Set(), relevant,
+    booleanChoices: new Map(), remaining: 200_000 };
   // Сначала проверяем вложенные операции. Цикл не разворачиваем. Само
   // объявление open без использующей его операции не образует утечки.
   const parents = new Map<string, Set<string>>(), calls = new Map<string, Rule[]>();

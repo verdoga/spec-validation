@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { analyzeComplexity, analyzeDataFlow, analyzeImpact, analyzeSpec, compileSpec } from '../src/index.mjs';
 import { plans } from '../src/mutation-operators.mjs';
+import { checkSequences } from '../src/sequence-analysis.mjs';
+import { typeIndex } from '../src/trace-types.mjs';
+import type { Rule } from '../src/model.mjs';
 
 async function fixture(t: TestContext, source: string) {
   const root = await mkdtemp(join(tmpdir(), 'sequence-analysis-'));
@@ -179,6 +182,114 @@ test('обязательные поля и типы проверяются на 
     ir.rules.filter(r => r.kind === 'call').map((r, i) => [
       r.owner, i < cases.length ? 'call.sequence' : 'call.observed', r.source.line,
     ]));
+});
+
+test('условие активации каждого места разрешает только необязательные контейнеры журнала', async t => {
+  const ir = await fixture(t, definitions + `
+    model Data { workflow?: { transaction?:Log; }; }
+    model EditData { workflow?: { transaction?: {
+      visits:{key:"edit";args:edit::parameters;reply:string | Failure;}[];
+    }; }; }
+    model OptionalLog { transaction?:{ visits?:Edit[]; }; }
+    model WrongLog { transaction?:{ visits:{key:"edit";args:edit::parameters;reply:int32;}[]; }; }
+    model ScalarLog { transaction?:{ visits:string; }; }
+    op prepare():Batch;
+    const tautology = #{or: #[true,false]};
+    const fixedTitles = #["first"];
+    @snapshot(Data)
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.workflow.transaction.visits",
+      when:{path:"arg.enabled"}})
+    @call(S.drop,drop,{sequence:"arg.items",key:"drop",observed:"new.data.workflow.transaction.visits"},
+      #{path:"arg.enabled"})
+    op valid(items:(Edit|Drop)[], enabled:boolean):void;
+    @snapshot(Data)
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.workflow.transaction.visits",
+      when:{path:"arg.enabled"}})
+    @call(S.drop,drop,{sequence:"arg.items",key:"drop",observed:"new.data.workflow.transaction.visits"})
+    op partlyActive(items:(Edit|Drop)[], enabled:boolean):void;
+    @snapshot(Data)
+    @call(S.prep,prepare,{count:2})
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.workflow.transaction.visits",
+      after:S.prep,on:Batch,when:typeof tautology})
+    @call(S.drop,drop,{sequence:"arg.items",key:"drop",observed:"new.data.workflow.transaction.visits",
+      after:S.prep})
+    op always(items:(Edit|Drop)[]):void;
+    @snapshot(EditData)
+    @call(S.prep,edit,{forEach:typeof fixedTitles,parameter:edit::parameters.title})
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.workflow.transaction.visits",after:S.prep})
+    op fixedVisit(items:Edit[]):void;
+    @snapshot(Data)
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.workflow.transaction.visits",after:S.drop})
+    @call(S.drop,drop,{sequence:"arg.items",key:"drop",observed:"new.data.workflow.transaction.visits"})
+    op samePlan(items:(Edit|Drop)[]):void;
+    @snapshot(Data)
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.workflow.transaction.missing"},
+      #{path:"arg.enabled"})
+    op missing(items:Edit[],enabled:boolean):void;
+    @snapshot(OptionalLog)
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.transaction.visits"},#{path:"arg.enabled"})
+    op terminal(items:Edit[],enabled:boolean):void;
+    @snapshot(WrongLog)
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.transaction.visits"},#{path:"arg.enabled"})
+    op wrong(items:Edit[],enabled:boolean):void;
+    @snapshot(ScalarLog)
+    @call(S.edit,edit,{sequence:"arg.items",key:"edit",observed:"new.data.transaction.visits"},#{path:"arg.enabled"})
+    op scalarJournal(items:Edit[],enabled:boolean):void;`);
+  const { diagnostics, data } = analyzeSpec(ir);
+  const cases = [
+    ['partlyActive', 'drop', /new\.data\.workflow.*when.*after.*on/],
+    ['always', 'edit', /new\.data\.workflow.*when.*after.*on/],
+    ['fixedVisit', 'edit', /new\.data\.workflow.*предшественником/],
+    ['samePlan', 'edit', /new\.data\.workflow.*предшественником/],
+    ['missing', 'edit', /new\.data\.workflow\.transaction\.missing/],
+    ['terminal', 'edit', /обязательный массив журнала new\.data\.transaction\.visits/],
+    ['wrong', 'edit', /проверьте type и reply/],
+    ['scalarJournal', 'edit', /обязательный путь к массиву/],
+  ] as const;
+  assert.equal(diagnostics.length, cases.length);
+  for (const [owner, site, message] of cases) {
+    const rule = ir.rules.find(r => r.owner === 'App.' + owner && r.args[0] === 'App.S.' + site)!;
+    const [diagnostic] = diagnostics.filter(d => d.owner === rule.owner);
+    assert.deepEqual([diagnostic.code, diagnostic.rule, diagnostic.source], ['call.observed', rule.id, rule.source]);
+    assert.match(diagnostic.message, message);
+  }
+  assert.equal(data.filterEdges((_, edge) => edge.kind === 'observed').length, 2);
+});
+
+test('места с общим предшественником проверяют длинную цепочку активации один раз', () => {
+  const origin = { file: 'main.tsp', line: 1, column: 1 };
+  const call = (name: string, options: object): Rule => ({
+    id: name, owner: 'run', kind: 'call', args: [name, 'visit', options], source: origin,
+  });
+  const length = 7000, count = 200;
+  const root = call('S.root', { when: { path: 'arg.enabled' } });
+  const chain = Array.from({ length }, (_, i) => call('S.phase' + i,
+    { after: i === 0 ? 'S.root' : 'S.phase' + (i - 1) }));
+  const actions = Array.from({ length: count }, (_, i) => call('S.visit' + i, {
+    sequence: 'arg.actions', key: 'visit' + i, after: chain.at(-1)!.id, observed: 'new.data.log.visits',
+  }));
+  const rules = [root, ...chain, ...actions], byName = new Map(rules.map(rule => [rule.id, rule]));
+  const snapshot: Rule = { id: 'snapshot', owner: 'run', kind: 'snapshot', args: ['Data'], source: origin };
+  const index = typeIndex({ types: [
+    { id: 'Data', kind: 'Model', properties: [{ name: 'log', type: 'Log', optional: true }] },
+    { id: 'Log', kind: 'Model', properties: [{ name: 'visits', type: 'Actions', optional: false }] },
+    { id: 'Actions', kind: 'Array', element: 'Action' },
+    { id: 'Action', kind: 'Model', properties: [
+      { name: 'key', type: 'string', optional: false }, { name: 'args', type: 'Args', optional: false },
+    ] },
+    { id: 'Args', kind: 'Model', properties: [] },
+  ] });
+  const ops = new Map([
+    ['run', { id: 'run', parameters: [{ name: 'actions', type: 'Actions', optional: false }], returns: ['void'] }],
+    ['visit', { id: 'visit', parameters: [], returns: ['void'] }],
+  ]);
+  const reports: string[] = [];
+  let lookups = 0, links = 0;
+  checkSequences(rules, { index, ops, snapshot, lookup: name => { lookups++; return byName.get(name); },
+    link: () => { links++; }, report: (_, code) => reports.push(code) });
+  assert.deepEqual(reports, []);
+  assert.equal(links, count);
+  assert.equal(lookups, length + count);
 });
 
 test('границы группы, источники, порядок и локальные номера проверяются независимо', async t => {

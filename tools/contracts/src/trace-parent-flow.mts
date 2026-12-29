@@ -1,9 +1,9 @@
-import { inputElements, parameterName, projection } from './parent-flow.mjs';
-import { positions } from './trace-iterations.mjs';
+import { dynamicReturnIndex, inputElements, parameterName, projection, returnPosition, type ReturnIndex } from './parent-flow.mjs';
+import { firstStop, positions } from './trace-iterations.mjs';
 import { suppliedReference } from './trace-references.mjs';
 
 import type { Rule } from './model.mjs';
-import type { Call, Hit, Stop } from './scenario-model.mjs';
+import type { Call, Hit, Site, Stop } from './scenario-model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
 export function checkInput(rule: Rule, call: Call, hit: Hit, stop: Stop, index: TypeIndex, replace: boolean) {
@@ -28,17 +28,35 @@ export function checkInput(rule: Rule, call: Call, hit: Hit, stop: Stop, index: 
   }
 }
 
+function returnCount(site: Site, before: number | undefined) {
+  if (before === undefined) return 0;
+  if (site.returnCount !== undefined) return site.returnCount;
+  const stop = firstStop(site)?.context.iteration?.index;
+  let low = 0, high = stop === undefined ? site.all.length : stop + 1;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    if (site.all[middle].context.index < before) low = middle + 1;
+    else high = middle;
+  }
+  return site.returnCount = low;
+}
+
 export function checkReturn(rule: Rule, call: Call, hit: Hit, stop: Stop, index: TypeIndex, replace: boolean) {
   const [source, type]: string[] = rule.args;
-  const options: { field?: string; index?: number } | undefined = rule.args[3];
-  const position = options?.index ?? 0;
-  const child = call.sites!.get(source)!.all[position];
-  const valid = child && child.type === type && call.returnAt !== undefined && child.context.index < call.returnAt;
-  if (replace && (!valid || options?.field &&
+  const options: { field?: string; index?: ReturnIndex } | undefined = rule.args[3];
+  const site = call.sites!.get(source)!;
+  const count = returnCount(site, call.returnAt);
+  const first = options?.index === 'firstOutcome' ? site.outcomes.get(type)?.[0]?.context.iteration?.index : undefined;
+  const position = returnPosition(options?.index, count, first);
+  const child = position === undefined ? undefined : site.all[position];
+  const valid = child && child.type === type;
+  if (replace && (!valid || (child.outcomeOrder ?? -1) >= call.outcomeOrder! || options?.field &&
     index.project({ type, value: child.result, origin: child.step.alias }, options.field.split('.')).error)) return;
   if (!valid || call.step.expected?.ref !== child.step.alias + projection(options)) {
-    stop('FLOW_ORIGIN', 'Нужен результат шага ' + source + '[' + position + ']', call.step.expected ?? call.step, rule);
+    const selection = position ?? options?.index ?? 0;
+    stop('FLOW_ORIGIN', 'Нужен результат шага ' + source + '[' + selection + ']', call.step.expected ?? call.step, rule);
   }
+  if (dynamicReturnIndex(options?.index)) call.returnCount = count;
   (call.returnRules ??= []).push(rule.id);
   hit('flows', rule.id);
 }

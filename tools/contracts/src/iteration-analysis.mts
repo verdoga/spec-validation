@@ -1,9 +1,10 @@
 import { inspect } from './expression-check.mjs';
-import { projectionKey } from './expression-types.mjs';
+import { acceptsOutcome } from './call-outcomes.mjs';
+import { projectionKey, restrictVariants } from './expression-types.mjs';
 import { collectionExpr, repeating, sitePath } from './iterations.mjs';
 import { iterationPresence } from './iteration-presence.mjs';
 
-import type { ExpressionFailure, ExpressionInfo, ExpressionOptions, SkipPath } from './expression-model.mjs';
+import type { ExpressionFailure, ExpressionInfo, ExpressionOptions, PathGuard, SkipPath } from './expression-model.mjs';
 import type { Operation, ReportRule, Rule } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
@@ -36,22 +37,26 @@ export function checkIteration(rule: Rule, context: Context) {
   const origins = new Map<string, Origin>(), cache = new Map<string, Schema | undefined>();
   const presenceCache = new Map<string, Schema | undefined>();
   const optionalCache = new Map<string, Schema | undefined>();
+  const projection = { types, properties, base, accepts };
   let bad: string | undefined, work = 100000;
 
   // Раскрываем объединения один раз на позицию пути, включая последнюю.
   // У общей ветви и у обратной ссылки повторного обхода не будет.
-  function alternatives(ids: Iterable<string>) {
-    const pending = new Set(ids), leaves: string[] = [];
+  function alternatives(ids: Iterable<string>, guards?: PathGuard[]) {
+    const pending = new Set(ids), leaves: string[] = [], fallback: string[] = [];
+    const other = guards?.some(g => g.discriminator) ? guards.filter(g => !g.discriminator) : undefined;
     for (const id of pending) {
       if (--work < 0) return;
       const type = types.get(id);
-      if (type?.kind !== 'Union') leaves.push(id);
-      else {
+      if (type?.kind === 'Union') {
         if (!type.variants.length || (work -= type.variants.length) < 0) return;
         for (const variant of type.variants) pending.add(variant);
-      }
+      } else if (!guards?.length || restrictVariants(pending, id, type, undefined, guards, projection)) leaves.push(id);
+      else if (other && restrictVariants(pending, id, type, undefined, other, projection)) fallback.push(id);
     }
-    if (leaves.length) return leaves;
+    // Если сравнение исключило все варианты, всё равно проверяем адрес и
+    // схему в ветви по исходным типам на этой позиции пути.
+    if (leaves.length || fallback.length) return leaves.length ? leaves : fallback;
   }
 
   // Только равенство дискриминатора текущей записи и литерала доказывает
@@ -73,7 +78,8 @@ export function checkIteration(rule: Rule, context: Context) {
     return { ...item, outcome };
   }
 
-  function resolve(path: string, selector: string, outcome?: string, presence = false, required = true): Schema | undefined {
+  function resolve(path: string, selector: string, outcome?: string, presence = false, required = true,
+      guards?: PathGuard[]): Schema | undefined {
     const [root, first, ...tail] = selector.split('.');
     let ids: string[] | undefined, parts: string[];
     if (root === 'arg') {
@@ -117,12 +123,14 @@ export function checkIteration(rule: Rule, context: Context) {
       } else if (member === 'type' && history) ids = ['string'];
       else if (member === 'result') {
         const selected = history ? outcome : after === name ? on : undefined;
-        ids = selected === undefined ? op.returns : [selected];
+        ids = typeof selected === 'boolean' ? op.returns.filter(id => acceptsOutcome(selected, id))
+          : selected === undefined ? op.returns : [selected];
         for (const id of ids) output?.results?.add(id);
       } else return;
     }
-    ids = alternatives(ids);
-    for (const part of parts) {
+    const at = (tail: number) => guards?.filter(guard => guard.tail === tail);
+    ids = alternatives(ids, at(parts.length));
+    for (const [i, part] of parts.entries()) {
       if (!ids) return;
       const next = new Set<string>();
       for (const id of ids) {
@@ -138,31 +146,34 @@ export function checkIteration(rule: Rule, context: Context) {
           next.add(field.type);
         }
       }
-      ids = alternatives(next);
+      ids = alternatives(next, at(parts.length - i - 1));
     }
     if (!ids) return;
     const kinds = new Set(ids.map(base));
     return { type: kinds.size === 1 ? base(ids[0]) : 'dynamic', ids };
   }
-  function schema(path: string, selector = path, outcome?: string, presence = false, required = true) {
+  function schema(path: string, selector = path, outcome?: string, presence = false, required = true,
+      guards?: PathGuard[]) {
     const key = projectionKey(selector, outcome);
     const entries = required ? (presence ? presenceCache : cache) : optionalCache;
-    if (!entries.has(key)) entries.set(key, resolve(path, selector, outcome, presence, required));
-    const result = entries.get(key);
+    if (!guards?.length && !entries.has(key)) entries.set(key, resolve(path, selector, outcome, presence, required));
+    const result = guards?.length ? resolve(path, selector, outcome, presence, required, guards) : entries.get(key);
     if (!result && required) bad ??= path;
     return result;
   }
 
   const options: ExpressionOptions = {
+    discriminatorPaths: true,
     refineFilter,
     // Результат ещё не доступен в forEach. Проверяем его даже без родителя.
     skipPath: skipPath && ((path, selector) => selector.startsWith('arg.') && skipPath(path, selector)),
-    resolvePath(path, mode, selector, outcome) {
+    resolvePath(path, mode, selector, outcome, guards) {
       if (mode === 'record') return false;
-      const result = schema(path, selector, outcome, false, mode !== 'kinds');
-      return result?.type ?? (mode === 'kinds' ? [] : undefined);
+      const result = schema(path, selector, outcome, false, mode === undefined, guards);
+      if (mode === 'kinds') return result?.ids ? [...new Set(result.ids.map(base))] : result ? [result.type] : [];
+      return result?.type;
     },
-    resolvePresence: (path, _, selector, outcome) => schema(path, selector, outcome, true)?.type,
+    resolvePresence: (path, _, selector, outcome, guards) => schema(path, selector, outcome, true, true, guards)?.type,
     presentInBranch: iterationPresence(ops, rule, typeof after === 'string' ? lookup(after) : undefined),
     validState: () => false, validEvent: () => false,
   };
@@ -188,7 +199,7 @@ export function checkIteration(rule: Rule, context: Context) {
     const matches = (item: ExpressionInfo | undefined, type = expected) => compatible(item, type, depth + 1);
     if (value.sources) return [...value.sources].every(x => matches(x));
     if (value.unchecked) return true;
-    if (value.path) return !!schema(value.path, value.selector, value.outcome, value.present, !value.inactivePath)
+    if (value.path) return !!schema(value.path, value.selector, value.outcome, value.present, !value.inactivePath, value.guards)
       ?.ids?.every(id => accepts(expected, id));
     if (expected === 'unknown') return true;
     if (value.constant !== undefined) return !mismatch(value.constant, expected);
@@ -217,7 +228,7 @@ export function checkIteration(rule: Rule, context: Context) {
   let valid = true;
   for (const array of arrays) {
     if (array.path) {
-      const ids = schema(array.path, array.selector, array.outcome, array.present, !array.inactivePath)?.ids;
+      const ids = schema(array.path, array.selector, array.outcome, array.present, !array.inactivePath, array.guards)?.ids;
       if (!ids?.length) return collection('нужен путь к массиву');
       for (const id of ids) {
         const type = types.get(id);

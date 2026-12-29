@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { analyzeBoundaries, analyzeFormalization, analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+import { analyzeBoundaries, analyzeDataFlow, analyzeFormalization, analyzeSpec, assessMutations,
+  compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
 
 const program = `
   model Request { id:string; }
@@ -144,6 +145,132 @@ test('при повторе равные элементы и результат�
   for (const index of [undefined, -1, 0.1]) {
     const rules = ir.rules.map(r => r !== outcome ? r : { ...r, args: [...r.args.slice(0, 3), { index }] });
     assert.deepEqual(analyzeSpec({ ...ir, rules }).diagnostics.map(d => d.code), ['flow.index']);
+  }
+});
+
+const repeatedWrite = `
+  enum S { write, other }
+  model Written { file:string; note:string; }
+  @error model FileFailure { file:string; note:string; }
+  op write(file:string):Written | FileFailure;`;
+
+const writeStep = (alias: string, file: string, outcome: string, site = 'write') =>
+  'When I call App.write(file="' + file + '") as ' + alias + ' at p.App.S.' + site + '\n' +
+  'Then ' + alias + ' is App.' + outcome + ' = {"file":"same","note":"same"}';
+
+function batch(...lines: string[]) {
+  return 'Feature: Batch\n  Scenario: Write\n' + lines.join('\n').split('\n').map(line => '    ' + line).join('\n');
+}
+
+test('stopOn оставляет второй вызов источником возврата для обоих способов выбора', async t => {
+  const parent = (name: string, index: string) => `
+    @call(S.write,write,{forEach:"arg.files",parameter:write::parameters.file,stopOn:FileFailure})
+    @call(S.other,write)
+    @returnFlow(S.write,FileFailure,string,{index:"${index}",field:"file"})
+    op ${name}(files:string[]):string;`;
+  const { ir } = await fixture(t, repeatedWrite + parent('chooseLast', 'last') + parent('chooseFirst', 'firstOutcome'));
+  const analysis = analyzeSpec(ir);
+  const one = writeStep('a', 'a', 'Written'), two = writeStep('b', 'b', 'FileFailure');
+  const extra = writeStep('c', 'c', 'FileFailure'), other = writeStep('x', 'x', 'FileFailure', 'other');
+  for (const [operation, index] of [['chooseLast', 'last'], ['chooseFirst', 'firstOutcome']]) {
+    const start = 'When I call App.' + operation + '(files=["a","b","c"]) as p';
+    const finish = 'Then p is string = $b.file';
+    const result = run(ir, batch(start, one, two, other, finish));
+    const { graph, scenario } = result;
+    const rule = ir.rules.find(r => r.owner === 'App.' + operation && r.kind === 'returnFlow')!;
+    assert.deepEqual(scenario.hits.flows, [rule.id]);
+    for (const staticGraph of [analysis.data, analysis.behavior]) {
+      const attrs = staticGraph.findEdge((_, a) => a.kind === 'returnFlow' && a.rule === rule.id);
+      assert.equal(staticGraph.getEdgeAttribute(attrs!, 'index'), index);
+    }
+    const edge = graph.findEdge((_, a) => a.kind === 'dataFlow' && a.rule === rule.id)!;
+    assert.equal(graph.source(edge), scenario.id + '/b');
+    assert.equal(graph.target(edge), scenario.id + '/p');
+    assert.equal(graph.getEdgeAttribute(edge, 'field'), 'file');
+    assert.equal(graph.getEdgeAttribute(edge, 'returnCount'), 2);
+    assert.equal(analyzeDataFlow(ir, { graph, scenarios:[scenario] }).transfers.linked, 1);
+    run(ir, batch(start, one, two, other, finish.replace('$b', '$x')), 'FLOW_ORIGIN');
+    run(ir, batch(start, one, two, other, finish.replace('.file', '.note')), 'FLOW_ORIGIN');
+    run(ir, batch(start, one, two, extra, other, finish), 'CALL_COUNT');
+    run(ir, batch(start.replace('["a","b","c"]', '[]'), other, finish.replace('$b', '$x')), 'FLOW_ORIGIN');
+    const mutation = assessMutations(ir, [scenario], { kinds:['replaceSource'] }).results.find(r => r.rule === rule.id)!;
+    assert.deepEqual([mutation.after, mutation.status, mutation.scenarios[0].code], ['App.S.other', 'detected', 'FLOW_ORIGIN']);
+  }
+});
+
+test('первый подходящий вызов и последний вызов различаются при продолжении обхода', async t => {
+  const parent = (name: string, index: string) => `
+    @call(S.write,write,{forEach:"arg.files",parameter:write::parameters.file})
+    @returnFlow(S.write,FileFailure,string,{index:"${index}",field:"file"})
+    op ${name}(files:string[]):string;`;
+  const { ir } = await fixture(t, repeatedWrite + parent('chooseLast', 'last') + parent('chooseFirst', 'firstOutcome'));
+  const first = 'When I call App.chooseFirst(files=["a","b","c"]) as p';
+  const last = first.replace('chooseFirst', 'chooseLast');
+  const one = writeStep('a', 'a', 'Written'), two = writeStep('b', 'b', 'FileFailure');
+  const three = writeStep('c', 'c', 'FileFailure');
+  const fromSecond = 'Then p is string = $b.file', fromThird = 'Then p is string = $c.file';
+  const acceptedFirst = run(ir, batch(first, one, two, three, fromSecond));
+  const acceptedLast = run(ir, batch(last, one, two, three, fromThird));
+  run(ir, batch(first, one, two, three, fromThird), 'FLOW_ORIGIN');
+  run(ir, batch(last, one, two, three, fromSecond), 'FLOW_ORIGIN');
+  run(ir, batch(last, one, two, three.replace('FileFailure', 'Written'), fromSecond), 'FLOW_ORIGIN');
+  const noMatch = first.replace('["a","b","c"]', '["a"]');
+  run(ir, batch(noMatch, one, fromSecond.replace('$b', '$a')), 'FLOW_ORIGIN');
+  const late = run(ir, batch(last, one, two, fromSecond, three));
+  const lateReturn = late.graph.findEdge((_, a) => a.kind === 'dataFlow')!;
+  assert.equal(late.graph.getEdgeAttribute(lateReturn, 'returnCount'), 2);
+  assert.equal(analyzeDataFlow(ir, { graph:late.graph, scenarios:[late.scenario] }).transfers.linked, 1);
+  const stale = analyzeDataFlow(ir, { graph:late.graph, scenarios:[acceptedLast.scenario] });
+  assert.equal(stale.transfers.linked, 0);
+  assert.equal(stale.transfers.status, 'partial');
+  assert.ok(stale.diagnostics.some(d => d.code === 'DATAFLOW_GRAPH'));
+
+  // Имитируем подмену ребра между двумя вызовами с тем же типом и значением.
+  for (const [result, wrong] of [[acceptedFirst, 'c'], [acceptedLast, 'b']] as const) {
+    const { graph, scenario } = result;
+    const edge = graph.findEdge((_, a) => a.kind === 'dataFlow')!;
+    const attrs = graph.getEdgeAttributes(edge);
+    graph.dropEdge(edge);
+    graph.addDirectedEdge(scenario.id + '/' + wrong, scenario.id + '/p', attrs);
+    const audited = analyzeDataFlow(ir, { graph, scenarios:[scenario] });
+    assert.equal(audited.transfers.linked, 0);
+    assert.equal(audited.findings.filter(f => f.code === 'DATAFLOW_UNDECLARED').length, 1);
+  }
+});
+
+test('подмена источника учитывает порядок подтверждений обычного и вложенного ответа', async t => {
+  const { ir } = await fixture(t, `
+    enum S { first, other, nested }
+    op read():string;
+    @call(S.nested,read)
+    @returnFlow(S.nested,string,string)
+    op wrap():string;
+    @call(S.first,read)
+    @call(S.other,read)
+    @returnFlow(S.first,string,string,{index:"last"})
+    op plain():string;
+    @call(S.first,read)
+    @call(S.other,wrap)
+    @returnFlow(S.first,string,string,{index:"firstOutcome"})
+    op nested():string;`);
+  const first = 'When I call App.read() as a at p.App.S.first';
+  const returned = 'Then p is string = $a';
+  for (const [op, steps, then] of [
+    ['plain', ['When I call App.read() as b at p.App.S.other'], 'Then b is string = "same"'],
+    ['nested', ['When I call App.wrap() as b at p.App.S.other',
+      'When I call App.read() as c at b.App.S.nested'], 'Then b is string = $c'],
+  ] as const) {
+    const prefix = ['When I call App.' + op + '() as p', first, ...steps, 'Then a is string = "same"'];
+    if (op === 'nested') prefix.push('Then c is string = "same"');
+    const rule = ir.rules.find(r => r.kind === 'returnFlow' && r.owner === 'App.' + op)!;
+    function mutation(order: string[]) {
+      const { scenario } = run(ir, batch(...prefix, ...order));
+      return assessMutations(ir, [scenario], { kinds:['replaceSource'] }).results.find(r => r.rule === rule.id)!;
+    }
+    const absent = mutation([returned, then]);
+    assert.deepEqual([absent.after, absent.status, absent.reason], ['App.S.other', 'untested', 'alternative-unobserved']);
+    const available = mutation([then, returned]);
+    assert.deepEqual([available.status, available.scenarios[0].code], ['detected', 'FLOW_ORIGIN']);
   }
 });
 

@@ -189,6 +189,93 @@ test('условие отключает группу целиком, но не �
   run([...initial(true), child, ...end([item])]);
 });
 
+test('журнал во вложенном необязательном контейнере проверяется после активации всей группы', async t => {
+  const { ir, run } = await fixture(t, `
+    enum S { gate, prepare, set, tag }
+    model Args { id:int32; }
+    model Action { key:string; args:Args; }
+    model Batch { actions:Action[]; }
+    model Log { visits:Action[]; }
+    model Data { transaction?:Log; }
+    op gate():string | false;
+    op prepare():Batch;
+    op apply(...Args):void;
+    @snapshot(Data)
+    @call(S.gate,gate)
+    @call(S.prepare,prepare,{after:S.gate,on:string},#{path:"arg.enabled"})
+    @call(S.set,apply,{after:S.prepare,sequence:"steps.App.S.prepare.result.actions",key:"set",
+      observed:"new.data.transaction.visits"})
+    @call(S.tag,apply,{after:S.prepare,sequence:"steps.App.S.prepare.result.actions",key:"tag",
+      observed:"new.data.transaction.visits"})
+    op run(enabled:boolean):void;`);
+  const { data } = analyzeSpec(ir), observed = 'App.run::new.data.transaction.visits';
+  for (const key of ['set', 'tag']) {
+    assert.ok(data.someEdge('App.run#App.S.' + key, observed, (_, edge) => edge.kind === 'observed'));
+  }
+  const before = (enabled = true) => ['Given snapshot before p = {}',
+    `When I call App.run(enabled=${enabled}) as p`, 'And I call App.gate() as g at p.App.S.gate'];
+  const passed = 'Then g is string = "ok"';
+  const prepare = (items: unknown[]) => ['When I call App.prepare() as q at p.App.S.prepare',
+    'Then q is App.Batch = ' + JSON.stringify({ actions: items })];
+  const items = [{ key: 'set', args: { id: 1 } }, { key: 'tag', args: { id: 2 } }];
+  const calls = items.map(({ key }, i) => `When I call App.apply(id=$q.actions.${i}.args.id) as c${i} at p.App.S.${key}`);
+  const finish = (visits?: unknown[]) => ['Then p is void', 'And snapshot after p = ' +
+    JSON.stringify(visits === undefined ? {} : { transaction: { visits } })];
+  run([...before(), 'Then g is false', ...finish()]);
+  run([...before(false), passed, ...finish()]);
+  run([...before(), 'Then g is false', calls[0].replace('$q.actions.0.args.id', '1'), ...finish()], 'CALL_FORBIDDEN', 7);
+
+  const prepared = [...before(), passed, ...prepare(items)];
+  const { graph } = run([...prepared, ...calls, ...finish(items)]);
+  const actions = graph.filterEdges((_, edge) => edge.kind === 'step' && edge.planIndex !== undefined);
+  assert.deepEqual(actions.map(edge => graph.getEdgeAttribute(edge, 'planIndex')), [0, 1]);
+  run([...prepared, ...calls, ...finish()], 'CALL_OBSERVED', 12);
+  run([...prepared, ...calls, ...finish(items.slice(0, 1))], 'CALL_OBSERVED', 12);
+  run([...prepared, ...calls, ...finish([...items].reverse())], 'CALL_OBSERVED', 12);
+  run([...prepared, ...calls, ...finish([items[0], { ...items[1], args: { id: 1 } }])], 'CALL_OBSERVED', 12);
+  run([...prepared, calls[0], ...finish(items.slice(0, 1))], 'CALL_COUNT', 4);
+
+  const empty = [...before(), passed, ...prepare([])];
+  assert.equal(run([...empty, ...finish([])]).scenario.emptyIterations?.length, 2);
+  run([...empty, ...finish()], 'CALL_OBSERVED', 10);
+  run([...empty, ...finish(items)], 'CALL_OBSERVED', 10);
+});
+
+test('forEach и отдельный sequence с нулём вызовов отключают зависимую группу', async t => {
+  const { run } = await fixture(t, `
+    enum S { previous, apply }
+    model Action { key:string; args:apply::parameters; }
+    model Log { journal?:{ visits:Action[]; }; }
+    op apply(id:int32):void;
+    @snapshot(Log)
+    @call(S.previous,apply,{forEach:"arg.ids",parameter:apply::parameters.id})
+    @call(S.apply,apply,{after:S.previous,sequence:"arg.plan",key:"apply",observed:"new.data.journal.visits"})
+    op afterList(ids:int32[],plan:Action[]):void;
+    @snapshot(Log)
+    @call(S.previous,apply,{sequence:"arg.previousPlan",key:"previous"})
+    @call(S.apply,apply,{after:S.previous,sequence:"arg.plan",key:"apply",observed:"new.data.journal.visits"})
+    op afterPlan(previousPlan:Action[],plan:Action[]):void;`);
+  const item = { key: 'apply', args: { id: 1 } };
+  const predecessor = { key: 'previous', args: { id: 1 } };
+  const before = 'Given snapshot before p = {}';
+  const apply = 'When I call App.apply(id=$p::arg.plan.0.args.id) as a at p.App.S.apply';
+  const finish = (visits?: unknown[]) => ['Then p is void', 'And snapshot after p = ' +
+    JSON.stringify(visits === undefined ? {} : { journal: { visits } })];
+  for (const [operation, argument, full, ref] of [
+    ['afterList', 'ids', [1], '1'],
+    ['afterPlan', 'previousPlan', [predecessor], '$p::arg.previousPlan.0.args.id'],
+  ] as const) {
+    const start = (preceding: readonly unknown[], plan: unknown[] = [item]) => [before,
+      `When I call App.${operation}(${argument}=${JSON.stringify(preceding)},plan=${JSON.stringify(plan)}) as p`];
+    const previous = `When I call App.apply(id=${ref}) as q at p.App.S.previous`;
+    run([...start([]), ...finish()]);
+    run([...start(full), previous, apply, ...finish([item])]);
+    run([...start(full), previous, apply, ...finish()], 'CALL_OBSERVED', 8);
+    run([...start(full, []), previous, ...finish([])]);
+    run([...start(full, []), previous, ...finish()], 'CALL_OBSERVED', 7);
+  }
+});
+
 test('тысячи одинаковых действий с двумя ключами сохраняют общий индекс до последнего аргумента', async t => {
   const { ir } = await fixture(t, `
     enum S { set, tag }

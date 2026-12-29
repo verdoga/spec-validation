@@ -6,6 +6,7 @@ import { createSimulator } from "./trace.mjs";
 import { impactWalker } from "./impact-walk.mjs";
 import { sitePath, stopOutcomes } from "./iterations.mjs";
 import { parentFlow } from "./parent-flow.mjs";
+import { acceptsOutcome } from "./call-outcomes.mjs";
 import { timingPolicy } from "./timing.mjs";
 import type { Diagnostic, Spec, StructuralGraph } from "./model.mjs";
 import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
@@ -53,6 +54,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
     else link(target, source, "structural", kind, undefined, true);
   });
   const protocols = new Set(ir.rules.filter(rule => rule.kind === "protocol").map(rule => rule.owner));
+  const ops = new Map(ir.operations.map(op => [op.id, op]));
   for (const rule of ir.rules) {
     defaults.add(rule.id);
     link(rule.id, rule.owner, "behavior", "owner", rule.id);
@@ -60,7 +62,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
       const [step, , options] = rule.args;
       link(step, rule.id, "behavior", "site", rule.id);
       link(rule.id, rule.owner+"#"+step, "behavior", "site", rule.id);
-      if (options?.on) link(options.on, rule.id, "behavior", "on", rule.id);
+      if (typeof options?.on === "string") link(options.on, rule.id, "behavior", "on", rule.id);
       if (options?.pauseOn) link(options.pauseOn, rule.id, "behavior", "pauseOn", rule.id);
       for (const outcome of stopOutcomes(options)) link(outcome, rule.id, "behavior", "stopOn", rule.id);
     }
@@ -96,7 +98,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
     }
     if (attr.kind === "Resource") link(attr.ref, key, "behavior", "resource");
   });
-  graphs.behavior.forEachEdge((_, attr, from, to, _source, target) => {
+  graphs.behavior.forEachEdge((_, attr, from, to, source, target) => {
     const { kind, rule } = attr;
     // Ссылка на тип в @writes, @emits и других производящих эффектах
     // не разворачивает сам поток ресурса от потребителя к производителю.
@@ -107,7 +109,14 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
       link(attr.outcome, rule, "behavior", "outcome", rule);
     } else if (["invokes", "call", "waitsFor", "compensates", "finally", "forbids"].includes(kind)) {
       link(to, from, "behavior", kind, rule, true);
-    } else if (kind !== "parallel") link(from, to, "behavior", kind, rule);
+    } else if (kind !== "parallel") {
+      link(from, to, "behavior", kind, rule);
+      if (kind === "precedes" && typeof attr.on === "boolean") {
+        for (const type of ops.get(source.operation)?.returns ?? []) {
+          if (acceptsOutcome(attr.on, type)) link(type, rule, "behavior", "on", rule);
+        }
+      }
+    }
   });
   graphs.data.forEachNode((key, attr) => {
     names.add(key);
@@ -152,8 +161,10 @@ function observations(scenarios: Observed[], trace?: ScenarioGraph) {
       const node = entry && "operation" in entry ? entry : undefined;
       const operation = node?.operation ?? step.op;
       const rejected = s.status === "negative" && step.alias === s.rejection?.alias;
+      const outcomeValue = node?.outcomeValue;
       append(invocations, operation, {scenario:s.id, alias:step.alias, source:step.source,
-        status:s.status, ...(rejected ? { rejected:true } : {outcome:node?.outcome ?? step.expected?.type})});
+        status:s.status, ...(rejected ? { rejected:true } : {outcome:node?.outcome ?? step.expected?.type,
+          ...(outcomeValue !== undefined && {outcomeValue})})});
     }
   }
   trace?.forEachEdge((_, attr, from, to) => {
@@ -189,6 +200,7 @@ export function analyzeImpact(ir: Spec, {graphs, targets, scenarios = []}: Impac
     id:rule.id, owner:rule.owner, kind:rule.kind, source:rule.source,
     condition:timingPolicy(rule.kind) ? rule.args[0] : predicate(rule),
     ...(rule.kind === "transition" && {from:rule.args[0], to:rule.args[1], outcome:rule.args[2]}),
+    ...(rule.kind === "call" && rule.args[2]?.on !== undefined && {on:rule.args[2].on}),
     evidence:evidence.get(rule.id) ?? [],
   }));
   const calls = (ops: string[]) => Object.fromEntries(ops.map(op => [op, invocations.get(op) ?? []]));

@@ -1,12 +1,13 @@
 import { conditionPaths } from './conditions.mjs';
 import { validPath } from './expression-values.mjs';
+import type { CallOutcome } from './call-outcomes.mjs';
 
 export interface CallOptions {
   forEach?: unknown;
   count?: number;
   parameter?: string;
   after?: string;
-  on?: string;
+  on?: CallOutcome;
   always?: boolean;
   when?: unknown;
   stopOn?: string | string[];

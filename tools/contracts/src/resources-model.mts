@@ -22,7 +22,7 @@ export interface ResourceFinding extends Diagnostic {
   outcome?: string;
   count?: number;
   outcomes?: string[];
-  steps?: { site: string; outcome: string }[];
+  steps?: { site: string; outcome: string; outcomeValue?: boolean }[];
 }
 
 export interface ResourceReport {

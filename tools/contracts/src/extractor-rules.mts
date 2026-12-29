@@ -85,6 +85,8 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]):
         if (kind === "call" && depth === 0 && name === "stopOn" && p.type.kind === "Tuple") {
           if ((remaining -= p.type.values.length) < 0) throw new Error("Превышен размер аргумента правила");
           fields.push([name, p.type.values.map(type => text(reference(type)))]);
+        } else if (kind === "call" && depth === 0 && name === "on" && p.type.kind === "Boolean") {
+          fields.push([name, p.type.value]);
         } else if (name === "on" || kind === "call" && depth === 0 && (name === "stopOn" || name === "pauseOn")) {
           fields.push([name, text(reference(p.type))]);
         } else fields.push([name, child(p.type)]);

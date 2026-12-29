@@ -299,7 +299,8 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
     const { step, op, type, protocols, context, callRule, flowRules } = call;
     const id = key(step.alias);
     const plan = confirmed && call.planIndex !== undefined && { planIndex: call.planIndex };
-    graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, status, source: step.source });
+    const outcomeValue = type === 'boolean' && typeof call.result === 'boolean' ? { outcomeValue: call.result } : {};
+    graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, ...outcomeValue, status, source: step.source });
     graph.mergeNode(op.id, { kind: 'operation' });
     timingEdges(call, confirmed, edge, key, graph);
     edge(id, 'invokes', op.id);

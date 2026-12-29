@@ -370,6 +370,39 @@ test('после is элемент массива и значение слова
   checkExpression(choice, read('label'), 'condition.path');
 });
 
+test('is уточняет массив результата в истории и сохраняет проверку поля элемента', async t => {
+  const ir = await compileBranches(t, `
+    enum S { children }
+    model Child { id:string; hidden:boolean; }
+    model Unavailable { parent:string; }
+    op children(parent:string):Child[] | Unavailable;
+    const value = #{path:"read.result"};
+    const visible = #{map: #[#{path:"history.App.S.children"}, "read",
+      #{\`if\`: #[#{\`is\`: #[value, "array"]},
+        #{map: #[#{filter: #[value, #{not: #{path:"item.hidden"}}]}, #{path:"item.id"}]}, #[]]}]};
+    @call(S.children,children,{forEach:"arg.parents",parameter:children::parameters.parent})
+    @ensures(#{eq: #[visible, #{path:"arg.visible"}]})
+    op run(parents:string[], visible:string[][]):void;`);
+  const feature = parseFeature(`Feature: History
+    Scenario: Navigation
+      When I call App.run(parents=["a","b"],visible=[["ok"],[]]) as p
+      And I call App.children(parent="a") as a at p.App.S.children
+      Then a is App.Child[] = [{"id":"ok","hidden":false},{"id":"skip","hidden":true}]
+      When I call App.children(parent="b") as b at p.App.S.children
+      Then b is App.Unavailable = {"parent":"b"}
+      And p is void`);
+  assert.deepEqual(feature.diagnostics, []);
+  const outcome = simulate(ir, feature.scenarios[0]);
+  assert.deepEqual(outcome.diagnostics, []);
+  assert.equal(outcome.scenario.status, 'passed');
+
+  const condition = ir.rules.find(rule => rule.kind === 'ensures')!;
+  condition.args[0].eq[0].map[2].if[1].map[0].filter[1].not.path = 'item.hiddden';
+  const { diagnostics } = analyzeSpec(ir);
+  assert.deepEqual(diagnostics.map(d => [d.code, d.rule]), [['condition.path', condition.id]]);
+  assert.match(diagnostics[0].message, /history\.App\.S\.children\.0\.result\.0\.hiddden/);
+});
+
 test('ветви if не меняют тип соседнего выражения и одноимённой внутренней переменной', () => {
   const value = path('arg.value'), x = path('x');
   const count = (v: unknown) => ({ gt: [{ count: v }, 0] });

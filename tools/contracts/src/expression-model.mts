@@ -12,6 +12,7 @@ export interface PathGuard {
   value?: string;
   models?: Set<string>;
   joined?: boolean;
+  discriminator?: boolean;
 }
 
 export interface TypeBranches {
@@ -69,6 +70,7 @@ export type ExpressionFailure = (message: string, code?: string) => ExpressionIn
 export interface ExpressionOptions {
   valueOnly?: boolean;
   variantPath?: boolean;
+  discriminatorPaths?: boolean;
   skipPath?: SkipPath;
   resolvePath?: ResolvePath;
   resolvePresence?: ResolvePath;

@@ -3,12 +3,38 @@ import { evaluateExpression } from './conditions.mjs';
 import { budget, read, unknown } from './expression-values.mjs';
 import { collectionExpr, collectionSources, repeating, stopOutcomes, type CallOptions } from './iterations.mjs';
 import { sameFixtureTypes } from './fixture-values.mjs';
+import { booleanOutcomeValue, type CallOutcome } from './call-outcomes.mjs';
 
 import type { Rule } from './model.mjs';
 import type { Call, Hit, Site, Stop } from './scenario-model.mjs';
 
 const optionsOf = (site?: Site): CallOptions => site?.rule.args[2] ?? {};
-const selected = (site?: Site, on?: string) => (on === undefined ? site?.all : site?.outcomes.get(on)) ?? [];
+const outcomeAt = (call: Call) => call.returnAt ?? call.context.index + 1;
+
+function selected(site?: Site, on?: CallOutcome) {
+  if (!site) return [];
+  if (on === undefined) return site.all;
+  if (typeof on === 'string') return site.outcomes.get(on) ?? [];
+  if (!site.booleanOutcomes) {
+    // К этому моменту ссылки на результаты разрешены. Индекс строится
+    // один раз, с сохранением порядка и без записей без значения.
+    const outcomes: NonNullable<Site['booleanOutcomes']> = site.booleanOutcomes = new Map();
+    for (const call of site.all) {
+      const result = booleanOutcomeValue(call.type, call.result);
+      if (result === undefined) {
+        if (call.type === 'boolean') site.unknownBooleanOutcome ??= call;
+      } else {
+        const availableAt = outcomeAt(call), outcome = outcomes.get(result);
+        if (!outcome) outcomes.set(result, { calls: [call], availableAt });
+        else {
+          outcome.calls.push(call);
+          outcome.availableAt = Math.min(outcome.availableAt, availableAt);
+        }
+      }
+    }
+  }
+  return site.booleanOutcomes.get(on)?.calls ?? [];
+}
 
 export function firstStop(site: Site) {
   let first: Call | undefined;
@@ -77,10 +103,24 @@ function collection(call: Call, site: Site, stop: Stop): unknown[] {
   return indices ? indices.map(i => items[i]) : items;
 }
 
-export function activeCall(rule: Rule, call: Call, enabled: boolean, stop: Stop) {
-  const name: string = rule.args[0], { after, on }: CallOptions = rule.args[2] ?? {};
-  if (after) enabled &&= selected(call.sites!.get(after), on).length !== 0;
+export function activeCall(rule: Rule, call: Call, when: () => boolean, stop: Stop) {
+  const name: string = rule.args[0], options: CallOptions = rule.args[2] ?? {};
+  const { after, on } = options;
   const first = call.sites!.get(name)!.all[0];
+  const before = after ? call.sites!.get(after) : undefined;
+  let enabled: boolean;
+  if (after && typeof on === 'boolean') {
+    const matches = selected(before, on).length !== 0, unknown = before?.unknownBooleanOutcome;
+    enabled = (matches || unknown !== undefined) && when();
+    if (enabled && unknown) {
+      const known = before?.booleanOutcomes?.get(on);
+      const paired = repeating(options) && repeating(optionsOf(before));
+      if (paired || !known || first && known.availableAt > first.context.index) {
+        stop('CONDITION_UNKNOWN', 'Нет логического результата шага ' + after, unknown.step, rule);
+      }
+    }
+    enabled &&= matches;
+  } else enabled = when() && (!after || selected(before, on).length !== 0);
   if (!enabled && first) stop('CALL_FORBIDDEN', 'Условие вызова не выполнено ' + name, first.step, rule);
   return enabled;
 }
@@ -104,6 +144,14 @@ export function checkCall(rule: Rule, call: Call, hit: Hit, stop: Stop,
   if (required === 0) emptyIterations.add(rule.id);
   const paired = repeating(options) && repeating(optionsOf(before));
   const reverse = change === 'reverseOrder';
+  const { on } = options, boolean = typeof on === 'boolean';
+  const unpaired = !paired && boolean ? before?.booleanOutcomes?.get(on) : undefined;
+  const boundary = unpaired ? instances.at(reverse ? -1 : 0) : undefined;
+  if (unpaired && boundary && (reverse ? unpaired.calls.at(-1)!.context.index <= boundary.context.index
+    : unpaired.availableAt > boundary.context.index)) {
+    const direction = reverse ? [name, options.after] : [options.after, name];
+    stop('CALL_ORDER', 'Нарушена зависимость ' + direction.join(' → '), boundary.step, rule);
+  }
   for (const [i, step] of instances.entries()) {
     if (items) {
       if (parameter === undefined || !Object.hasOwn(step.context.arg, parameter)) {
@@ -115,10 +163,10 @@ export function checkCall(rule: Rule, call: Call, hit: Hit, stop: Stop,
       }
       if (!same) stop('CALL_ELEMENT', 'Шаг ' + name + ' ожидает элемент ' + i, step.step, rule);
     }
-    if (before) {
+    if (before && !unpaired) {
       const previous = paired ? predecessors[i] : predecessors.at(reverse ? -1 : 0);
       if (!previous || (reverse ? previous.context.index <= step.context.index
-        : previous.context.index >= step.context.index)) {
+        : (boolean ? outcomeAt(previous) : previous.context.index + 1) > step.context.index)) {
         const direction = reverse ? [name, options.after] : [options.after, name];
         stop('CALL_ORDER', 'Нарушена зависимость ' + direction.join(' → '), step.step, rule);
       }

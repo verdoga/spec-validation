@@ -1,4 +1,4 @@
-import { read, record, unavailable, unknown } from './expression-values.mjs';
+import { missing, read, record, unavailable, unknown } from './expression-values.mjs';
 import { sequencePath, type CallOptions } from './iterations.mjs';
 import { firstStop, sameElement } from './trace-iterations.mjs';
 import type { Rule } from './model.mjs';
@@ -66,6 +66,7 @@ function checkReply(child: Call, entry: Record<string, unknown>, rule: Rule, sto
 
 function checkObserved(parent: Call, group: Group, observed: string, stop: Stop) {
   const log = read(parent.context, observed), at = parent.snapshot?.pair.new ?? parent.step;
+  if (log === missing) stop('CALL_OBSERVED', 'Для активной группы нужен журнал ' + observed, at, group.rules[0]);
   if (unavailable(log)) stop('CONDITION_UNKNOWN', 'Нет журнала ' + observed, at, group.rules[0]);
   if (!Array.isArray(log) || log.length !== group.children.length) {
     stop('CALL_OBSERVED', 'Журнал не соответствует числу вызовов ' + observed, at, group.rules[0]);

@@ -1,5 +1,6 @@
 import { indexDataFlow, type DataFlowIndex, type Site } from './dataflow-links.mjs';
 import { auditTransfers } from './dataflow-trace.mjs';
+import type { CallOutcome } from './call-outcomes.mjs';
 import type { Diagnostic, SourceLocation, Spec } from './model.mjs';
 import type { Scenario, ScenarioGraph } from './scenario-model.mjs';
 
@@ -194,7 +195,7 @@ function gapSearch() {
   const byType = new Map<Signature, Map<string, string[]>>();
   const common = new Map<Signature, Map<Signature, string[]>>();
   let remaining = 500_000;
-  function find(before: Site, after: Site, on?: string) {
+  function find(before: Site, after: Site, on?: CallOutcome) {
     const source = before.signature, target = after.signature;
     let inputs = byType.get(target);
     if (!inputs) {
@@ -211,7 +212,9 @@ function gapSearch() {
       const parameter = inputs!.get(outcome)?.find(name => !after.inputs.has(name));
       if (parameter !== undefined) return { outcome, parameter };
     }
-    if (on !== undefined) return candidate(on);
+    if (on !== undefined) {
+      return typeof on === 'string' ? candidate(on) : candidate(String(on)) ?? candidate('boolean');
+    }
     if (!common.has(source)) common.set(source, new Map());
     const pairs = common.get(source)!;
     if (!pairs.has(target)) {

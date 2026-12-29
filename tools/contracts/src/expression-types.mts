@@ -1,6 +1,6 @@
 import { blocked, own, validPath } from './expression-values.mjs';
 import type {
-  EqualityTest, ExpressionFailure, ExpressionInfo, PathGuard, PathMode, ResolvePath, SkipPath, TypeBranches,
+  EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, PathGuard, PathMode, ResolvePath, TypeBranches,
 } from './expression-model.mjs';
 import type { SpecType } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
@@ -17,6 +17,8 @@ export const array = (element: ExpressionInfo | undefined, items?: ExpressionInf
 // У is для этих имён проверяется само значение. Доменные имена зависят
 // от метаданных конкретной фикстуры и её подтипа.
 const families = new Set(['array', 'object', 'number', 'string', 'boolean', 'null']);
+const stringLiteral = /^"(?:[^"\\]|\\.)*"$/;
+const discriminator = (guard: PathGuard) => guard.discriminator === true;
 
 // current — множество вариантов на одной позиции пути. Дополняем его
 // только подтипами из объединённых источников. Сходства полей недостаточно.
@@ -28,7 +30,7 @@ export function restrictVariants(current: Set<string>, id: string, t: SpecType |
     if (guard.field) {
       const field = properties(id).get(guard.field);
       if (!field && mode === 'probe' && guard.equal && t?.kind === 'Model') return false;
-      if (field && !field.optional && field.type.startsWith('"') &&
+      if (field && !field.optional && (guard.discriminator ? stringLiteral.test(field.type) : field.type.startsWith('"')) &&
         (field.type === JSON.stringify(guard.value)) !== guard.equal) return false;
     }
     if (guard.models && t?.kind === 'Model') for (const child of guard.models) {
@@ -53,6 +55,22 @@ export function equality(args: unknown[], inputs: ExpressionInfo[],
     const variable = vars.get(name);
     if (field && !extra && variable?.joined) return { variable, field, value };
   }
+}
+
+// Селектор сохраняет адрес объекта после let. Привязка отличает два
+// обхода, у которых адрес элемента в схеме один и тот же.
+function discriminatorGuards(selector: string, binding: object | undefined, facts?: Fact[]) {
+  const guards: PathGuard[] = [];
+  for (const fact of facts ?? []) {
+    if (fact.binding !== binding || !fact.selector) continue;
+    const end = fact.selector.lastIndexOf('.');
+    if (end < 0) continue;
+    const owner = fact.selector.slice(0, end);
+    if (selector !== owner && !selector.startsWith(owner + '.')) continue;
+    const tail = selector === owner ? 0 : selector.slice(owner.length + 1).split('.').length;
+    guards.push({ tail, field: fact.selector.slice(end + 1), equal: fact.equal, value: fact.value, discriminator: true });
+  }
+  return guards;
 }
 
 // let или функция могут вернуть кортеж по условию. Если при чтении
@@ -146,7 +164,8 @@ export function common(types: ExpressionInfo[], limit = { left: 2048 }, depth = 
   if (!first || types.some(x => x.type !== first.type)) return dynamic;
   if (types.every(x => x === first || first.path && first.path === x.path &&
     first.selector === x.selector && first.outcome === x.outcome && first.event === x.event &&
-    first.binding === x.binding && first.inactivePath === x.inactivePath)) return first;
+    first.binding === x.binding && first.inactivePath === x.inactivePath &&
+    (first.guards === x.guards || !first.guards?.some(discriminator) && !x.guards?.some(discriminator)))) return first;
   if (types.some(x => x.path || x.sources)) {
     const sources = new Set<ExpressionInfo>();
     for (const x of types) for (const source of x.sources ?? [x]) {
@@ -187,7 +206,8 @@ export const projectionKey = (selector: string, outcome?: string) =>
 // Для списка путей и автономных обработчиков сохраняем индекс 0. Анализатору
 // схемы отдельно передаём шаблон, где * отличает любой элемент от первого.
 export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: ((path: string) => void) | undefined,
-    skipPath?: SkipPath, variantPath?: boolean, mode?: 'kinds') {
+    { skipPath, variantPath, discriminatorPaths }: Pick<ExpressionOptions, 'skipPath' | 'variantPath' | 'discriminatorPaths'>,
+    mode?: 'kinds') {
   // Одинаковый путь в разных операциях может иметь разные типы.
   const caches = new Map<string | undefined, Map<string, ExpressionInfo>>();
   const inactiveCaches = new Map<string | undefined, Map<string, ExpressionInfo>>();
@@ -195,10 +215,10 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     const value = resolvePath?.(path, optional ? 'kinds' : undefined, selector, outcome, guards, event);
     return resolved(optional && Array.isArray(value) && value.length === 1 ? value[0] : value);
   }
-  // Уточнения is относятся к префиксам исходного пути даже после let,
+  // Уточнения относятся к префиксам исходного пути даже после let,
   // вызова функции или добавления неявного индекса элемента.
   function pathGuards(source: ExpressionInfo, tail: number) {
-    let guards: PathGuard[] | undefined = source.guards?.filter(g => g.kinds).map(g => ({ ...g, tail: g.tail! + tail }));
+    let guards = source.guards?.filter(g => g.kinds || discriminator(g)).map(g => ({ ...g, tail: g.tail! + tail }));
     if (source.checked) (guards ??= []).push({ tail, kinds: source.checked });
     return guards;
   }
@@ -209,7 +229,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     inactivePath: source.inactivePath, ...(source.unchecked && { unchecked: true }),
   });
   function project(source: ExpressionInfo, parts: string[] = [], fail?: ExpressionFailure,
-      guards?: PathGuard[]): ExpressionInfo {
+      guards?: PathGuard[], facts?: Fact[]): ExpressionInfo {
     let current = source;
     for (let i = 0; i < parts.length; i++) {
       if (current.sources) {
@@ -234,7 +254,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
         const projected = sources.map(source => {
           const input = keepInactive(current, source);
           const failure = input.inactivePath && !mode ? () => dynamic : fail;
-          return keepInactive(input, project(input, tail, failure, guards));
+          return keepInactive(input, project(input, tail, failure, guards, facts));
         });
         return projectedType(projected);
       }
@@ -266,6 +286,10 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     if (!inactivePath) collectPath?.(path);
     // Ограничения конкретной ветви не должны попадать в общий кеш пути.
     if (current.guards?.length) guards = guards?.length ? [...guards, ...current.guards] : current.guards;
+    if (facts?.length) {
+      const inferred = discriminatorGuards(selector, binding, facts);
+      if (inferred.length) guards = [...guards ?? [], ...inferred];
+    }
     if (guards?.length) {
       return { path, selector, outcome, event, guards, binding, inactivePath,
         ...read(path, inactivePath, selector, outcome, guards, event) };
@@ -298,7 +322,8 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     // Явные индексы и поля по-прежнему проверяются через project.
     if (source.noArray) return dynamic;
     if (source.sources) {
-      const item = projectedType(collectionSources(source).map(element));
+      const sources = collectionSources(source);
+      const item = projectedType((discriminatorPaths ? sources.filter(value => value.items?.length !== 0) : sources).map(element));
       return keepInactive(source, source.joined && item.sources ? { ...item, joined: true } : item);
     }
     return source.path ? wildcard(source) : keepInactive(source, source.element ?? dynamic);
@@ -324,7 +349,15 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       }
     }
     switch (op) {
-      case 'if': case 'reduce': return common([body, last]);
+      case 'if':
+        // Пустая ветвь не создаёт элементов для проверки forEach.
+        if (discriminatorPaths && body.type === 'array' && last.type === 'array' &&
+            !body.path && !last.path && !body.sources && !last.sources) {
+          if (body.items?.length === 0) return last;
+          if (last.items?.length === 0) return body;
+        }
+        return common([body, last]);
+      case 'reduce': return common([body, last]);
       case 'at': {
         const index = body.constant;
         return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? project(source, [String(index)], fail) : project(element(source));

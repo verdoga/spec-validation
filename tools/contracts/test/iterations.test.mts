@@ -300,6 +300,104 @@ test('forEach проверяет обязательный путь и тип э�
   });
 });
 
+test('forEach уточняет вариант объединения в обеих ветвях if через let и обход элементов', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Answer { id:string; rank:int32; }
+    model Step { task:Answer; }
+    union Content {
+      direct: { mode:"direct", answers:Answer[] },
+      steps: { mode:"steps", steps:Step[] },
+    }
+    model Submission { content:Content; }
+    op save(id:string):void;
+    const mode = #{eq: #[#{literal:"direct"}, #{path:"kind"}]};
+    const direct = #{map: #[#{path:"arg.submission.content.answers"}, #{path:"item.id"}]};
+    const steps = #{map: #[#{path:"content.steps"}, #{path:"item.task.id"}]};
+    const byMode = #{let: #["content", #{path:"arg.submission.content"},
+      #{let: #["kind", #{path:"content.mode"}, #{\`if\`: #[mode, direct, steps]}]}]};
+    const byItem = #{flatMap: #[#{path:"arg.submissions"}, "row",
+      #{let: #["selected", #{\`if\`: #[#{eq: #[#{path:"row.content.mode"}, "direct"]},
+        #{path:"row.content.answers"}, #[]]},
+        #{map: #[#{path:"selected"}, "answer", #{path:"answer.id"}]}]}]};
+    @call(S.save,save,{forEach:typeof byMode,parameter:save::parameters.id})
+    op run(submission:Submission, other:Submission):void;
+    @call(S.save,save,{forEach:typeof byItem,parameter:save::parameters.id})
+    op scan(submissions:Submission[]):void;
+    const directOnly = #{\`if\`: #[#{eq: #[#{path:"arg.submission.content.mode"}, "direct"]}, direct, #[]]};
+    @call(S.save,save,{forEach:typeof directOnly,parameter:save::parameters.id})
+    op scanDirect(submission:Submission):void;`);
+  const direct = '{"content":{"mode":"direct","answers":[{"id":"a","rank":1},{"id":"b","rank":2}]}}';
+  const steps = '{"content":{"mode":"steps","steps":[{"task":{"id":"a","rank":1}},{"task":{"id":"b","rank":2}}]}}';
+  const calls = ['a', 'b'].map(id => `And I call App.save(id="${id}") as ${id} at p.App.S.save`).join('\n');
+  for (const start of [`App.run(submission=${direct},other=${steps})`, `App.run(submission=${steps},other=${direct})`,
+    `App.scan(submissions=[${steps},${direct}])`, `App.scanDirect(submission=${direct})`]) {
+    const body = `When I call ${start} as p\n${calls}`;
+    const { graph } = run(ir, body);
+    assert.deepEqual(graph.filterEdges((_, edge) => edge.site === 'App.S.save')
+      .map(edge => graph.getEdgeAttribute(edge, 'iteration')), [0, 1]);
+    run(ir, body.replace('id="a"', 'id="b"'), 'CALL_ELEMENT');
+  }
+  run(ir, `When I call App.scanDirect(submission=${steps}) as p`);
+  assert.ok(analyzeImpact(ir, { targets: ['App.run::parameters.submission'] }).operations.includes('App.save'));
+
+  const path = (value: string) => ({ path: value });
+  const runRule = ir.rules.find(r => r.kind === 'call' && r.owner === 'App.run')!;
+  const [, , branch] = runRule.args[2].forEach.let[2].let;
+  const [mode, yes, no] = branch.if;
+  const original = branch.if;
+  const check = (changed: unknown[], code: string, address?: string) => {
+    branch.if = changed;
+    const { diagnostics } = analyzeSpec(ir);
+    assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), [[code, runRule.id, runRule.source]]);
+    if (address) assert.match(diagnostics[0].message, new RegExp(address));
+  };
+  check([mode, no, yes], 'call.collection', 'content.steps');
+  check([true, yes, no], 'call.collection', 'content.answers');
+  check([{ eq: [path('arg.other.content.mode'), 'direct'] }, yes, no], 'call.collection', 'content.answers');
+  check([mode, { map: [yes.map[0], path('item')] }, no], 'call.element');
+  branch.if = original;
+
+  const directRule = ir.rules.find(r => r.kind === 'call' && r.owner === 'App.scanDirect')!;
+  const directOptions = directRule.args[2], expression = directOptions.forEach;
+  const [directMode, directMap, empty] = expression.if;
+  directOptions.forEach = { if: [directMode, { map: [directMap.map[0], path('item.rank')] }, empty] };
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => [d.code, d.rule]), [['call.element', directRule.id]]);
+  directOptions.forEach = expression;
+
+  const scanRule = ir.rules.find(r => r.kind === 'call' && r.owner === 'App.scan')!;
+  scanRule.args[2].forEach.flatMap[2].let[1].if[1] = {
+    flatMap: [path('arg.submissions'), 'row', path('row.content.answers')],
+  };
+  const { diagnostics } = analyzeSpec(ir);
+  assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), [['call.collection', scanRule.id, scanRule.source]]);
+  assert.match(diagnostics[0].message, /answers/);
+});
+
+test('forEach сохраняет проверку объявленных путей в исключённой ветви дискриминатора', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Fixed { mode:"fixed"; ids:string[]; }
+    model Other { mode:"other"; ids:string[]; }
+    op save(id:string):void;
+    const fixed = #{\`if\`: #[#{eq: #[#{path:"arg.value.mode"}, "fixed"]}, #[], #{path:"arg.value.ids"}]};
+    const uncommon = #{\`if\`: #[#{eq: #[#{path:"arg.value.mode"}, "uncommon"]}, #{path:"arg.value.ids"}, #[]]};
+    @call(S.save,save,{forEach:typeof fixed,parameter:save::parameters.id})
+    op fixedOnly(value:Fixed):void;
+    @call(S.save,save,{forEach:typeof uncommon,parameter:save::parameters.id})
+    op supported(value:Fixed | Other):void;`);
+  for (const [owner, mode] of [['fixedOnly', 'fixed'], ['supported', 'other']]) {
+    run(ir, `When I call App.${owner}(value={"mode":"${mode}","ids":["a"]}) as p`);
+  }
+  for (const rule of ir.rules.filter(r => r.kind === 'call')) {
+    const branches = rule.args[2].forEach.if;
+    branches[rule.owner === 'App.fixedOnly' ? 2 : 1] = { path: 'arg.value.typo' };
+  }
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => [d.owner, d.code]), [
+    ['App.fixedOnly', 'call.collection'], ['App.supported', 'call.collection'],
+  ]);
+});
+
 test('forEach читает снимок до операции по пути и в выражении, сохраняет граф и влияние', async t => {
   const ir = await fixture(t, `
     enum S { save }

@@ -10,9 +10,10 @@ import { checkTransitionGroup } from './transition-guards.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
 import { pathAnalysis } from './analysis-paths.mjs';
-import { checkParentFlow, parentFlow } from './parent-flow.mjs';
+import { checkParentFlow, dynamicReturnIndex, parentFlow } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
 import { behavioralRule } from './formalization.mjs';
+import { acceptsOutcome } from './call-outcomes.mjs';
 
 import type { ExpressionOptions, SkipPath } from './expression-model.mjs';
 import type { Constraints, Diagnostic, Operation, ReportRule, Rule, Spec, SpecType,
@@ -573,7 +574,8 @@ export function analyzeSpec(ir: Spec): Analysis {
       if (c?.sequence === undefined && (c?.forEach !== undefined || c?.parameter !== undefined)) iteration(r);
       if (count !== undefined && !isPositive(count)) report(r, 'call.count', 'count должен быть целым положительным числом');
       if (always !== undefined && typeof always !== 'boolean') report(r, 'rule.option', 'always должен быть логическим');
-      if (on !== undefined && typeof on !== 'string') report(r, 'call.on', 'В on нужен исход шага');
+      const outcome = typeof on === 'string' || typeof on === 'boolean';
+      if (on !== undefined && !outcome) report(r, 'call.on', 'В on нужен исход шага');
       else if (on !== undefined && (always || !after)) report(r, 'call.on', 'on требует after и несовместим с always');
       if (after !== undefined) {
         if (typeof after !== 'string') {
@@ -583,7 +585,9 @@ export function analyzeSpec(ir: Spec): Analysis {
         const before = calls.get(key(owner, after));
         if (!before) report(r, 'call.after', 'Неизвестный предшествующий шаг ' + after);
         else {
-          if (typeof on === 'string' && !ops.get(before.args[1])?.returns.includes(on)) report(r, 'call.on', 'Нет исхода ' + on + ' у ' + after);
+          if (outcome && !ops.get(before.args[1])?.returns.some(type => acceptsOutcome(on, type))) {
+            report(r, 'call.on', 'Нет исхода ' + on + ' у ' + after);
+          }
           orderEdge(r, after, a, 'call.cycle');
           connect(behavior, key(owner, after), 'precedes', key(owner, a), r, { on, always });
         }
@@ -596,7 +600,7 @@ export function analyzeSpec(ir: Spec): Analysis {
         link(name, details) {
           const site = key(owner, name), input = kind === 'inputFlow';
           const fromSite = input ? owner : site, toSite = input ? site : owner;
-          connect(behavior, fromSite, kind, toSite, r);
+          connect(behavior, fromSite, kind, toSite, r, dynamicReturnIndex(details.index) ? { index: details.index } : {});
           if (input) connect(data, site, 'supplies', details.target, r);
           else connect(data, details.origin, 'produces', site, r);
           connect(data, input ? details.origin : site, kind, input ? site : details.target, r,
@@ -681,7 +685,8 @@ export function analyzeSpec(ir: Spec): Analysis {
       report(r, 'flow.parameter', 'Параметр ' + target + ' не принадлежит операции ' + consumer.args[1]);
       continue;
     }
-    if (consumer.args[2]?.after === from && consumer.args[2]?.on !== undefined && consumer.args[2].on !== result) {
+    if (consumer.args[2]?.after === from && consumer.args[2]?.on !== undefined &&
+        !acceptsOutcome(consumer.args[2].on, result)) {
       report(r, 'flow.outcome', 'Исход потока не соответствует условию запуска ' + to);
     }
     orderEdge(r, from, to, 'flow.order');

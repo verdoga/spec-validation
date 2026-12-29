@@ -63,6 +63,9 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
     index: TypeIndex, checkValue: VerifyValue, stop: Stop) {
   const pending = new Map<string, Call>(), waiting = new Set<string>(), parents = new Map<string, string>();
   let ancestor: ReturnType<typeof ancestorLookup> | undefined;
+  // Несколько Then между двумя вызовами имеют одинаковое calls.length.
+  // Для доступности результата при подмене важен их собственный порядок.
+  let outcomeOrder = 0;
   for (const step of item.steps) {
     if (step.action === 'result') waiting.add(step.alias);
     // Снимок before может появиться раньше самого шага и его родителя.
@@ -89,6 +92,7 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
     if (call.entry) call.entry.result = value;
     call.context.metadata.result.origin = origin;
     call.returnAt = calls.length;
+    call.outcomeOrder = outcomeOrder++;
     if (call.parent) {
       const site = call.parent.sites!.get(call.step.site!)!;
       site.availableAt = calls.length;
@@ -114,7 +118,10 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
     confirm(step: ResultStep) {
       waiting.delete(step.alias);
       const owner = names.get(step.alias);
-      if (owner) owner.confirmedAt = calls.length;
+      if (owner) {
+        owner.confirmedAt = calls.length;
+        owner.outcomeOrder = outcomeOrder++;
+      }
       const call = pending.get(step.alias);
       if (call) {
         if (call.step.expected?.ref !== step.ref) stop('INVALID_REFERENCE', 'Ожидалась прямая ссылка', step);
@@ -128,12 +135,13 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
 }
 
 export function returnEdges(calls: readonly Call[], confirmed: boolean, edge: AddEdge, key: NodeKey) {
-  for (const { step, returnRules } of calls) {
+  for (const { step, returnRules, returnCount } of calls) {
     const expected = step.expected;
     if (!expected?.ref) continue;
     const [name, ...field] = expected.ref.split('.');
     edge(key(name), 'dataFlow', key(step.alias), { field: field.join('.'), parameter: 'result',
       result: expected.type, source: expected.source,
-      ...(confirmed && returnRules && { rule: returnRules[0], rules: returnRules }) });
+      ...(confirmed && returnRules && { rule: returnRules[0], rules: returnRules }),
+      ...(confirmed && returnCount !== undefined && { returnCount }) });
   }
 }

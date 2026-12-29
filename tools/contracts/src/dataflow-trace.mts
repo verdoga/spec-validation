@@ -1,21 +1,47 @@
 import { contractGraph } from './contract-graph.mjs';
-import { inputElements, parameterName } from './parent-flow.mjs';
+import { dynamicReturnIndex, inputElements, parameterName, returnPosition } from './parent-flow.mjs';
+import { stopOutcomes } from './iterations.mjs';
 import { createSimulator } from './trace.mjs';
+import { matchesOutcome } from './call-outcomes.mjs';
 import type { DataFlowFinding } from './dataflow.mjs';
 import type { DataFlowIndex, Site } from './dataflow-links.mjs';
 import type { Rule, SourceLocation, Spec } from './model.mjs';
 import type { AddEdge, Scenario, ScenarioGraph } from './scenario-model.mjs';
 
 type Edge = NonNullable<Parameters<AddEdge>[3]>;
+interface Series { count: number; first: Map<string, number>; stop?: number }
 interface Invocation {
   id: string;
   operation: string;
   outcome?: string;
+  outcomeValue?: boolean;
   source?: SourceLocation;
   parent: string;
   site?: Site;
   iteration?: number;
   planIndex?: number;
+  returnSites?: Map<Site, Series>;
+}
+
+function matchesReturnIndex(index: number | string | undefined, edge: Edge, from: Invocation, to: Invocation) {
+  const position = from.iteration ?? 0;
+  if (!dynamicReturnIndex(index)) return position === (index ?? 0);
+  const series = from.site && to.returnSites?.get(from.site), count = edge.returnCount;
+  if (!series || count === undefined || !Number.isSafeInteger(count) || count < 1 || count > series.count) return false;
+  if (series.stop === undefined) {
+    series.stop = Infinity;
+    for (const outcome of stopOutcomes(from.site!.rule.args[2])) {
+      series.stop = Math.min(series.stop, series.first.get(outcome) ?? Infinity);
+    }
+  }
+  const first = from.outcome === undefined ? undefined : series.first.get(from.outcome);
+  return count <= series.stop + 1 && position === returnPosition(index, count, first);
+}
+
+function matchesGuard(site: Site | undefined, from: Invocation) {
+  const { after, on } = site?.rule.args[2] ?? {};
+  if (on === undefined || from.site?.rule.args[0] !== after) return true;
+  return matchesOutcome(on, from.outcome, from.outcomeValue);
 }
 
 function matches(index: DataFlowIndex, rule: Rule | undefined, edge: Edge, from: Invocation, to: Invocation) {
@@ -49,15 +75,16 @@ function matches(index: DataFlowIndex, rule: Rule | undefined, edge: Edge, from:
   if (kind === 'returnFlow') {
     return from.parent === to.id && to.operation === owner && source === a && from.outcome === b &&
       to.outcome === c && parameter === 'result' && (edge.result ?? c) === c &&
-      field === (d?.field ?? '') && (from.iteration ?? 0) === (d?.index ?? 0);
+      field === (d?.field ?? '') && matchesReturnIndex(d?.index, edge, from, to);
   }
   if (from.parent !== to.parent || owner !== from.site?.rule.owner || owner !== to.site?.rule.owner) return false;
   const producer = source === a && from.outcome === b;
   const consumer = target === c && d === to.operation + '::parameters.' + parameter;
-  if (kind === 'flow') return producer && consumer && field === (via?.field ?? '');
+  if (kind === 'flow') return producer && consumer && field === (via?.field ?? '') && matchesGuard(to.site, from);
   if (kind !== 'derive') return false;
   if (producer && target !== a && target !== c && to.operation === via) {
-    return to.site.signature.inputs.has(parameter) && field === (options?.field ?? '');
+    return to.site.signature.inputs.has(parameter) && field === (options?.field ?? '') &&
+      matchesGuard(to.site, from) && matchesGuard(index.scopes.get(owner)?.sites.get(c), from);
   }
   const expected = to.site.signature.parameters.get(d);
   return consumer && source !== a && source !== c && from.operation === via && field === '' &&
@@ -83,6 +110,7 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
   // Сценарии могут быть подмножеством общего графа. Статус negative
   // не подтверждает даже рёбра из успешно выполненной части префикса.
   const selected = scenarios && new Set<string>();
+  const expectedReturns = scenarios && new Map<string, string>();
   let expectedCalls = 0, expectedEdges = 0;
   for (const scenario of scenarios ?? []) {
     if (scenario.status && scenario.status !== 'passed' && scenario.status !== 'parsed') continue;
@@ -94,7 +122,10 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
     selected!.add(scenario.id);
     for (const step of scenario.steps) if (step.action === 'call') {
       expectedCalls++;
-      if (step.expected?.ref) expectedEdges++;
+      if (step.expected?.ref) {
+        expectedEdges++;
+        expectedReturns!.set(scenario.id + '/' + step.alias, scenario.id + '/' + step.expected.ref);
+      }
       for (const parameter of step.parameters) if (parameter.ref) expectedEdges++;
     }
   }
@@ -111,9 +142,20 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
       incomplete = true;
       return;
     }
-    calls.set(id, { id, operation: node.operation, outcome: node.outcome, source: node.source,
+    calls.set(id, { id, operation: node.operation, outcome: node.outcome, outcomeValue: node.outcomeValue, source: node.source,
       parent, site, iteration: edge.iteration, planIndex: edge.planIndex });
   });
+  for (const call of calls.values()) {
+    const { site, outcome, iteration: position } = call;
+    if (!site?.dynamicReturn || outcome === undefined || position === undefined || !Number.isSafeInteger(position) || position < 0) continue;
+    const parent = calls.get(call.parent);
+    if (!parent) continue;
+    const sites = parent.returnSites ??= new Map<Site, Series>();
+    if (!sites.has(site)) sites.set(site, { count: 0, first: new Map() });
+    const series = sites.get(site)!;
+    series.count++;
+    series.first.set(outcome, Math.min(position, series.first.get(outcome) ?? Infinity));
+  }
 
   let seenEdges = 0;
   graph.forEachEdge((_, edge, source, target, node) => {
@@ -124,13 +166,20 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
     if (node.kind === 'given') return;
     if (!from || scenarioId(source) !== scenarioId(target)) { incomplete = true; return; }
     if (!from.site && !to.site) return;
-    total++;
-    const verified = (id: string) => matches(index, index.rules.get(id), edge, from, to);
-    if (edge.rule && verified(edge.rule) || edge.rules?.some(verified)) { linked++; return; }
-
     // У возврата (в том числе вложенного) место вызова находится у
     // источника. Параметр дочерней операции тоже может называться result.
     const returning = from.parent === target;
+    let observed = true;
+    if (returning && expectedReturns) {
+      const reference = source + (edge.field ? '.' + edge.field : '');
+      observed = expectedReturns.get(target) === reference;
+      if (observed) expectedReturns.delete(target);
+      else incomplete = true;
+    }
+    total++;
+    const verified = (id: string) => observed && matches(index, index.rules.get(id), edge, from, to);
+    if (edge.rule && verified(edge.rule) || edge.rules?.some(verified)) { linked++; return; }
+
     const site = returning ? from.site! : (to.site ?? from.site)!;
     const { owner, id: rule, args: [name, operation] } = site.rule;
     const { parameter, argument, field } = edge;
@@ -139,6 +188,6 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
       ...(field && { field }), source: edge.source ?? to.source ?? site.rule.source,
       message: owner + ' — нет правила для передачи ' + source + ' → ' + target + ' (' + name + ', ' + parameter + ')' });
   });
-  if (selected && (expectedCalls !== calls.size || expectedEdges !== seenEdges)) incomplete = true;
+  if (selected && (expectedCalls !== calls.size || expectedEdges !== seenEdges || expectedReturns!.size)) incomplete = true;
   return { total, linked, incomplete };
 }

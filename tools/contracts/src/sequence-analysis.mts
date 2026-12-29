@@ -1,5 +1,8 @@
 import { validPath } from './expression-values.mjs';
-import { repeating, sequencePath, stopOutcomes, type CallOptions } from './iterations.mjs';
+import { acceptsOutcome, type CallOutcome } from './call-outcomes.mjs';
+import { predicate } from './coverage.mjs';
+import { inspect } from './expression-check.mjs';
+import { collectionExpr, repeating, sequencePath, stopOutcomes, type CallOptions } from './iterations.mjs';
 import type { Operation, Parameter, ReportRule, Rule } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
@@ -24,7 +27,7 @@ interface Branch {
 
 // Обходим путь один раз для всей группы. Ни один вариант объединения
 // не должен допускать пропуск обязательного поля или иной вид коллекции.
-function rows(index: TypeIndex, roots: string[], fields: string[]) {
+function rows(index: TypeIndex, roots: string[], fields: string[], observed = false) {
   function leaves(ids: Iterable<string>) {
     const pending = new Set(ids), result = [];
     for (const id of pending) {
@@ -38,11 +41,16 @@ function rows(index: TypeIndex, roots: string[], fields: string[]) {
     return result;
   }
   let ids = leaves(roots);
-  for (const name of fields) {
+  let optional: number | undefined;
+  for (const [position, name] of fields.entries()) {
     const next = new Set<string>();
     for (const id of ids) {
       const property = index.properties(id).get(name);
-      if (!property || property.optional) return;
+      if (!property) return { missing: position };
+      if (property.optional) {
+        if (!observed || position === fields.length - 1) return { required: position };
+        optional ??= position;
+      }
       next.add(property.type);
     }
     ids = leaves(next);
@@ -50,10 +58,69 @@ function rows(index: TypeIndex, roots: string[], fields: string[]) {
   const elements = new Set<string>();
   for (const id of ids) {
     const type = index.types.get(id);
-    if (type?.kind !== 'Array') return;
+    if (type?.kind !== 'Array') return {};
     elements.add(type.element);
   }
-  return leaves(elements);
+  return { variants: leaves(elements), optional };
+}
+
+function activationGuard({ lookup, ops }: Context) {
+  // Строка хранит имя плана, пустота которого может отключить место.
+  // Два разных плана дают защиту для любой проверяемой группы.
+  const known = new Map<Rule, boolean | string>(), emptyIterations = new Map<Rule, boolean>();
+  function emptyIteration(rule: Rule, { count, forEach }: CallOptions) {
+    if (count !== undefined || forEach === undefined) return false;
+    if (!emptyIterations.has(rule)) {
+      const { diagnostics, info } = inspect(collectionExpr(forEach));
+      emptyIterations.set(rule, !diagnostics.length && !info.items?.length);
+    }
+    return emptyIterations.get(rule);
+  }
+  return (start: Rule) => {
+    // У места один предшественник. Кешируем проверенную цепочку целиком,
+    // чтобы несколько ключей и групп не обходили общий хвост повторно.
+    const pending = new Map<Rule, string | undefined>();
+    let evidence: boolean | string = false;
+    for (let rule: Rule | undefined = start; rule && !pending.has(rule);) {
+      const cached = known.get(rule);
+      if (cached !== undefined) {
+        evidence = cached;
+        break;
+      }
+      let guarded = false;
+      const condition = predicate(rule);
+      if (condition !== undefined) {
+        const { diagnostics, info } = inspect(condition, undefined, true);
+        if (!diagnostics.length && (!info.fixed?.certain || info.fixed.value !== true)) guarded = true;
+      }
+      const options: CallOptions = rule.args[2] ?? {};
+      const { on, always } = options;
+      const previous: Rule | undefined = typeof options.after === 'string' ? lookup(options.after) : undefined;
+      const preceding: CallOptions = previous?.args[2] ?? {};
+      if (!guarded && previous && !always && (typeof on === 'string' || typeof on === 'boolean')) {
+        const outcomes = ops.get(previous.args[1])?.returns;
+        if (outcomes?.some(type => acceptsOutcome(on, type)) &&
+            outcomes.some(type => !acceptsOutcome(on, type) || type === 'boolean' && typeof on === 'boolean')) {
+          guarded = true;
+        }
+      }
+      if (guarded || previous && emptyIteration(previous, preceding)) {
+        known.set(rule, evidence = true);
+        break;
+      }
+      const sequence = preceding.count === undefined && typeof preceding.sequence === 'string' ? preceding.sequence : undefined;
+      pending.set(rule, sequence);
+      rule = previous;
+    }
+    for (const [rule, sequence] of [...pending].reverse()) {
+      if (sequence !== undefined && evidence !== true) {
+        if (evidence === false) evidence = sequence;
+        else if (evidence !== sequence) evidence = true;
+      }
+      known.set(rule, evidence);
+    }
+    return evidence === true || evidence !== false && evidence !== start.args[2].sequence;
+  };
 }
 
 // Открытое строковое поле проверяется также на исполнении. У литералов
@@ -138,8 +205,8 @@ function checkRows(context: Context, group: Group, variants: string[] | undefine
     for (const name of keys.values) {
       const rule = sites.get(name);
       if (!rule) return fail(first, 'нет шага с ключом ' + JSON.stringify(name));
-      if (branch && rule.args[2].after === branch.source && rule.args[2].on &&
-          rule.args[2].on !== branch.outcome) {
+      const { after, on }: CallOptions = rule.args[2];
+      if (branch && after === branch.source && on !== undefined && !acceptsOutcome(on, branch.outcome)) {
         return fail(rule, 'ключ ' + JSON.stringify(name) + ' недоступен при исходе ' + branch.outcome);
       }
       if (!keys.open && !check(rule)) return false;
@@ -166,7 +233,7 @@ function checkRows(context: Context, group: Group, variants: string[] | undefine
   return true;
 }
 
-function checkGroup(group: Group, context: Context) {
+function checkGroup(group: Group, context: Context, guarded: (rule: Rule) => boolean) {
   const { first, sites } = group, { index, ops, lookup, report, snapshot, link } = context;
   const parent = ops.get(first.owner);
   if (!parent || group.invalid) return;
@@ -189,9 +256,9 @@ function checkGroup(group: Group, context: Context) {
       return report(first, 'call.sequence', 'План должен поступать от отдельного одиночного шага ' + path.name);
     }
     results = source.returns;
-    const byOutcome = Map.groupBy(sites.values(), rule => {
+    const byOutcome = Map.groupBy<CallOutcome | undefined, Rule>(sites.values(), rule => {
       const { after, on }: CallOptions = rule.args[2];
-      return after === path.name && typeof on === 'string' ? on : undefined;
+      return after === path.name ? on : undefined;
     });
     const common = byOutcome.get(undefined) ?? [];
     if (common.length !== sites.size) {
@@ -199,10 +266,15 @@ function checkGroup(group: Group, context: Context) {
       // Общему шагу достаточно встретиться хотя бы в одном из них.
       sources = new Map();
       for (const outcome of results) {
-        const selected = byOutcome.get(outcome) ?? [];
+        let selected = byOutcome.get(outcome) ?? [];
+        if (outcome === 'boolean' || outcome === 'true' || outcome === 'false') {
+          selected = [...selected,
+            ...(acceptsOutcome(true, outcome) ? byOutcome.get(true) ?? [] : []),
+            ...(acceptsOutcome(false, outcome) ? byOutcome.get(false) ?? [] : [])];
+        }
         if (!common.length && !selected.length) continue;
         const branch = { source: path.name, outcome, common, selected, sources };
-        if (!checkRows(context, group, rows(index, [outcome], path.fields), false, branch)) return;
+        if (!checkRows(context, group, rows(index, [outcome], path.fields).variants, false, branch)) return;
       }
       for (const [name, rule] of sites) if (!sources.has(rule)) {
         return report(rule, 'call.sequence', 'В ' + sequence + ' нет доступного варианта с ключом ' + JSON.stringify(name));
@@ -212,12 +284,27 @@ function checkGroup(group: Group, context: Context) {
     const input = parent.parameters.find(p => p.name === path.parameter);
     results = input && !input.optional ? [input.type] : [];
   }
-  if (!sources && !checkRows(context, group, rows(index, results, path.fields), false)) return;
+  if (!sources && !checkRows(context, group, rows(index, results, path.fields).variants, false)) return;
   if (observed !== undefined) {
     if (!snapshot || !validPath(observed) || !observed.startsWith('new.data.')) {
       return report(first, 'call.observed', 'В observed нужен путь new.data.<поле> объявленного снимка');
     }
-    if (!checkRows(context, group, rows(index, [snapshot.args[0]], observed.split('.').slice(2)), true)) return;
+    const fields = observed.split('.').slice(2);
+    const journalPath = (position: number) => 'new.data.' + fields.slice(0, position + 1).join('.');
+    const { variants, optional, missing, required } = rows(index, [snapshot.args[0]], fields, true);
+    if (missing !== undefined) {
+      return report(first, 'call.observed', 'В снимке не объявлен путь ' + journalPath(missing));
+    }
+    if (required !== undefined) {
+      return report(first, 'call.observed', 'Объявите обязательный массив журнала ' + journalPath(required));
+    }
+    if (!checkRows(context, group, variants, true)) return;
+    if (optional !== undefined) {
+      const unguarded = [...sites.values()].find(rule => !guarded(rule));
+      if (unguarded) return report(unguarded, 'call.observed',
+        'Путь ' + journalPath(optional) + ' необязателен. Сделайте его обязательным или ограничьте активацию ' +
+        unguarded.args[0] + ' условием when либо after с выбором исхода on или с предшественником, который может не выполниться');
+    }
   }
   for (const rule of sites.values()) {
     link(rule, ops.get(rule.args[1])!, path, sources?.get(rule) ?? results);
@@ -262,5 +349,6 @@ export function checkSequences(rules: Rule[], context: Context) {
       }
     }
   }
-  for (const group of groups.values()) checkGroup(group, context);
+  const guarded = activationGuard(context);
+  for (const group of groups.values()) checkGroup(group, context, guarded);
 }
