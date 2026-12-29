@@ -1,9 +1,9 @@
 """Явная загрузка входных данных. Проверяемый проект не определяет команды запуска."""
 import json
 import os
-import subprocess
 from pathlib import Path
 
+from . import timeouts
 from .checks.files import local_file
 from .runtime import TOOLKIT
 
@@ -17,20 +17,20 @@ def unique(pairs):
     return result
 
 
-def node(script, payload, timeout):
+def node(script, payload, *, deadline, default):
     module = Path(__file__).parent / "checks" / script
     env = dict(os.environ, NODE_PATH=str(TOOLKIT / "node_modules"))
-    result = subprocess.run(
+    result = deadline.run(
         # Непарные суррогаты в отрицательных примерах передаются как JSON-экранирование.
         ["node", str(module)], input=json.dumps(payload), text=True, encoding="utf-8",
-        capture_output=True, timeout=timeout, env=env,
+        capture_output=True, default=default, env=env,
     )
     if result.returncode:
         raise ValueError(result.stderr.strip() or f"Node.js завершился с кодом {result.returncode}")
     return result.stdout
 
 
-def load(path):
+def load(path, *, schema_timeout=None):
     records = []
 
     def read(kind, file):
@@ -44,7 +44,16 @@ def load(path):
         return data
 
     config = read("suite", path)
-    node("schema.mjs", records, 15)
+    # Лимит нужен уже при первом вызове Ajv. Не используем непроверенные
+    # значения даже тогда, когда CLI переопределяет их для этого запуска.
+    if isinstance(config, dict) and "timeouts" in config:
+        try:
+            timeouts.validate(config["timeouts"])
+        except ValueError as exc:
+            raise ValueError(f"{path} — {exc}") from exc
+        if schema_timeout is None:
+            schema_timeout = config["timeouts"].get("schema")
+    node("schema.mjs", records, deadline=timeouts.Deadline("schema", schema_timeout), default=15)
     records.clear()
     options = config.get("typespec", {})
     dependencies = [rule["entry"] for rule in options.get("dependencies", [])]
@@ -58,5 +67,5 @@ def load(path):
             for name in options["examples"]
         ]
     if records:
-        node("schema.mjs", records, 30)
+        node("schema.mjs", records, deadline=timeouts.Deadline("schema", schema_timeout), default=30)
     return config

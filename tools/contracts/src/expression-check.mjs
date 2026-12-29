@@ -68,7 +68,8 @@ export function inspect(expr, options = {}, predicate = false, visitor) {
       // У независимой локальной константы тип не зависит от этой схемы.
       if (scope.unreachable && (info.path || info.sources ||
           scope.unreachable.some(g => g.variable === variable && g.path === value))) {
-        return { ...info, type: 'dynamic', kinds: undefined, checked: undefined, excluded: undefined };
+        const noArray = info.noArray || !(info.kinds ?? [info.type]).some(kind => allowed('array', kind));
+        return { ...info, type: 'dynamic', kinds: undefined, checked: undefined, excluded: undefined, noArray };
       }
       const guard = scope.guards?.findLast(g => g.variable === variable && g.path === value);
       if (!guard) return info;
@@ -106,7 +107,8 @@ export function inspect(expr, options = {}, predicate = false, visitor) {
       nested.functions.set(name, fn);
       // Сначала проверяем даже неиспользуемое тело. При вызове уточняем
       // параметры по аргументам. Рекурсивное ребро статически не разворачиваем.
-      fn.apply = (inputs, repeat) => {
+      // Имена берём из места объявления, достижимость — из места вызова.
+      fn.apply = (inputs, repeat, unreachable = nested.unreachable) => {
         if (fn.active) {
           fn.recursive = true;
           if (fn.inputs && !suppressed) {
@@ -128,7 +130,7 @@ export function inspect(expr, options = {}, predicate = false, visitor) {
         let type;
         do {
           fn.changed = false;
-          type = check(body, path + '.define[0].body', depth + 1, { ...nested, vars }, false, expanded || repeat);
+          type = check(body, path + '.define[0].body', depth + 1, { ...nested, vars, unreachable }, false, expanded || repeat);
         } while (fn.changed && diagnostics.length === before);
         fn.inputs = undefined;
         fn.active = false;
@@ -146,7 +148,7 @@ export function inspect(expr, options = {}, predicate = false, visitor) {
       if (!fn) return fail('Неизвестная функция', 'condition.operator');
       if (value.length !== fn.params.length + 1) return arity();
       const inputs = value.slice(1).map((arg, i) => child(arg, '.call[' + (i + 1) + ']'));
-      return diagnostics.length !== before ? dynamic : fn.apply(inputs, true);
+      return diagnostics.length !== before ? dynamic : fn.apply(inputs, true, scope.unreachable);
     }
 
     const parsed = operands(op, value, fail);

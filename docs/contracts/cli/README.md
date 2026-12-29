@@ -14,12 +14,15 @@ TypeSpec может загружать JS-модули через импорты
 
 ## Выбор проверки
 
-Выберите [один из 21 этапа](stages.md) через `--stage` или оставьте стандартное
-значение `all`. Чтобы потребовать полное покрытие объявленных обязательств
+Выберите [один из 21 этапа](stages.md) через `--stage`. Для него подходят
+и `npm run --silent contracts --`, и [общий CLI](validator.md)
+`python3 tools/validators/validate.py`. По умолчанию модуль `contracts`
+выполняет `all`. Чтобы потребовать полное покрытие объявленных обязательств
 при наличии сценариев, используйте [`--strong`](strong.md). За наличие
 правил у операций отвечает [`--require-formalization`](formalization.md).
-Команда `--list-stages` выводит встроенный каталог с примерами и зависимостями.
-Краткая форма `--list` доступна в Node.js. Для машинного списка добавьте `--format json`.
+Команда `--list-stages` выводит каталог с примерами и входами этапов.
+В Node.js `--list` даёт тот же список, в Python — проверки верхнего уровня.
+Для машинного списка добавьте `--format json`.
 
 ```sh
 npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage check --entry main.tsp
@@ -40,10 +43,16 @@ npm run --silent contracts -- --root tools/contracts/examples/bulletin --stage m
   предполагает, что объявления в них совместимы.
 - `--graphs` включает в отчёт данные построенных графов. `--format json` выводит
   один JSON в stdout. Для текстового отчёта используйте `--format text`.
+- `--prepare FILE` сохраняет [модель и графы](cache.md) после успешного
+  `check`. С `--prepared FILE` их можно повторно использовать на отдельных
+  этапах или в полном запуске. [Очистка](cache-validity.md) выполняется
+  отдельной командой `--root DIR --clear-cache FILE`.
 - `--spec-only` отключает чтение Gherkin на этапах `all`, `impact`, `boundaries`,
   `reachability` и `counterexamples`. С ним нельзя указывать `--feature`.
 - `--require-formalization` требует [поведенческое правило](formalization.md)
   или обоснованное исключение у каждой конкретной операции.
+- `--timeout NAME=SECONDS` ограничивает [время одной фазы](timeouts.md).
+  Повторите параметр с разными именами, например `--timeout compile=45 --timeout check=30`.
 - `--target имя` выбирает [цель анализа](../design/impact.md) в `impact` или `all`.
   Повторите параметр для разных целей. По умолчанию анализируются все объявления проекта.
 - `--depth N` и `--exploration-budget N` ограничивают длину пути и число попыток

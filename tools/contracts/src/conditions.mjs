@@ -13,33 +13,46 @@ export function analyzeCondition(expr, options) {
   if (diagnostics.length) return diagnostics;
   const impossible = reason => [issue('condition.contradiction', '$', reason)];
   if (evaluateCondition(expr) === false) return impossible('Условие заведомо ложно');
-  const clauses = [], positive = new Set(), negative = new Set(), limits = new Map();
-  function flatten(part) {
-    if (part?.and) part.and.forEach(flatten);
-    else clauses.push(part);
+  const clauses = [], required = new Set(), negative = [], limits = new Map();
+  function flatten(part, target) {
+    if (own(part, 'and')) for (const child of part.and) flatten(child, target);
+    else target.push(part);
   }
-  flatten(expr);
+  flatten(expr, clauses);
   const meter = budget();
+  const signature = part => meter.key(part, { preserveOrder: true });
+  const unwrap = x => own(x, 'literal') && primitive(x.literal) ? x.literal : x;
   for (const part of clauses) {
-    const inverse = own(part, 'not');
-    const key = meter.key(inverse ? part.not : part);
+    // Для not(and(...)) нужны все части отрицаемой группы. Не раскрываем
+    // альтернативы и не строим ключ заново для каждого уровня вложенных and.
+    if (own(part, 'not')) {
+      const group = [];
+      flatten(part.not, group);
+      negative.push(group.map(signature));
+    }
+    const key = signature(part);
     if (key === unknown) continue;
-    (inverse ? negative : positive).add(key);
-    if (positive.has(key) && negative.has(key)) return impossible('Встретились условие и его отрицание');
+    required.add(key);
     if (!record(part)) continue;
     let [op] = Object.keys(part);
     if (!['eq', 'ne', 'gt', 'ge', 'lt', 'le'].includes(op)) continue;
-    let [a, b] = part[op];
-    if (primitive(a) && b?.path) {
+    let [a, b] = part[op].map(unwrap);
+    if (primitive(a) && record(b)) {
       [a, b] = [b, a];
       op = { eq: 'eq', ne: 'ne', gt: 'lt', lt: 'gt', ge: 'le', le: 'ge' }[op];
     }
-    if (!a?.path || !primitive(b)) continue;
-    if (!limits.has(a.path)) limits.set(a.path, []);
-    limits.get(a.path).push({ op, b });
+    if (!record(a) || !primitive(b)) continue;
+    // Сравниваем целые выражения в одном контексте, не их отдельные пути.
+    const subject = a.path ?? signature(a);
+    if (subject === unknown) continue;
+    if (!limits.has(subject)) limits.set(subject, { label: a.path ?? 'выражения', rules: [] });
+    limits.get(subject).rules.push({ op, b });
   }
-  for (const [path, rules] of limits) {
-    const fail = () => impossible('Нет совместного значения для ' + path);
+  if (negative.some(group => group.every(key => required.has(key)))) {
+    return impossible('Встретились условие и его отрицание');
+  }
+  for (const { label, rules } of limits.values()) {
+    const fail = () => impossible('Нет совместного значения для ' + label);
     let value, lower, upper, strictMin = false, strictMax = false;
     const excluded = new Set();
     for (const { op, b } of rules) {

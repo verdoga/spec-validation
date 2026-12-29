@@ -99,6 +99,105 @@ test('уточнение типа в if не скрывает ошибки пу�
   check('Batch', size, true, 'condition.type', { is: [path('arg.value.ids'), 'array'] });
 });
 
+test('у недостижимого обхода записи нет пути элемента, а у варианта-массива он есть', async t => {
+  const ir = await compileBranches(t, `
+    model Note { label: string; }
+    const x = #{path:"x"};
+    const list = #{\`is\`:#[x,"array"]};
+    const known = #{eq:#[#{path:"x.label"},"ok"]};
+    const found = #{anyOf:#[x,#{eq:#[#{path:"item"},"ok"]}]};
+    @invariant(#{let:#["x",#{path:"self.note"},#{\`if\`:#[list,found,known]}]})
+    model Envelope { note: Note; }
+    op send(envelope: Envelope):void;
+    const visit = #{name:"visit", params:#["x"], body:#{\`if\`:#[list,
+      #{anyOf:#[x,#{call:#["visit",#{path:"item"}]}]},known]}};
+    const valid = #{define:#[visit,#{call:#["visit",#{path:"arg.data"}]}]};
+    @ensures(valid) op single(data:Note):void;
+    @ensures(valid) op mixed(data:Note | Note[]):void;`);
+  checkBranch(ir, 'send(envelope={"note":{"label":"ok"}})', 'void');
+  checkBranch(ir, 'single(data={"label":"ok"})', 'void');
+  checkBranch(ir, 'mixed(data=[{"label":"ok"}])', 'void');
+  checkBranch(ir, 'mixed(data=[{"label":"other"}])', 'void', 'POSTCONDITION_FAILED');
+});
+
+test('в исключённой ветви проверяются явные пути, настоящие массивы и форма тела', () => {
+  const data = path('arg.data'), x = path('x'), item = path('item');
+  const guard = { is: [x, 'array'] };
+  const any = source => ({ anyOf: [source, { exists: item }] });
+  const check = (body, expected, address, type = 'Box') => {
+    const expr = { let: ['x', data, { if: [guard, body, true] }] };
+    const { diagnostics } = analyzeSpec({
+      types: [
+        { id: 'Box', kind: 'Model', properties: [{ name: 'rows', type: 'List' }, { name: 'byId', type: 'Index' }] },
+        { id: 'Index', kind: 'Record', element: 'Box' },
+        { id: 'List', kind: 'Array', element: 'Box' },
+        { id: 'Either', kind: 'Union', variants: ['Box', 'List'] },
+      ],
+      operations: [{ id: 'read', parameters: [{ name: 'data', type }], returns: ['void'] }],
+      rules: [{ id: 'r', owner: 'read', kind: 'ensures', args: [expr] }],
+    });
+    assert.deepEqual(diagnostics.map(d => d.code), expected ? [expected] : [], JSON.stringify(body));
+    if (address) assert.ok(diagnostics[0].message.endsWith(address), diagnostics[0].message);
+  };
+  check({ forAll: [x, any(item)] });
+  check(any({ filter: [x, true] }));
+  check({ anyOf: [x, { eq: [item, path('x.typo')] }] }, 'condition.path', 'arg.data.typo');
+  check({ exists: path('x.0') }, 'condition.path', 'arg.data.0');
+  check({ exists: { at: [x, 0] } }, 'condition.path', 'arg.data.0');
+  check({ anyOf: [x, { badOperator: item }] }, 'condition.operator');
+  check({ anyOf: [x, { eq: [item] }] }, 'condition.arity');
+  const typo = { exists: path('item.typo') };
+  check({ anyOf: [path('x.rows'), typo] }, 'condition.path', 'arg.data.rows.0.typo');
+  check({ anyOf: [{ entries: path('x.byId') }, { exists: path('item.value.typo') }] },
+    'condition.path', 'arg.data.byId.0.typo');
+  check({ anyOf: [x, typo] }, 'condition.path', 'arg.data.0.typo', 'Either');
+});
+
+test('функция внутри исключённой ветви не запрашивает элемент ни у одного источника', () => {
+  const value = path('v'), a = path('arg.a'), b = path('arg.b'), flag = path('arg.flag');
+  const fn = { name: 'lookup', params: ['rows'], body: { anyOf: [path('rows'), { exists: path('item.name') }] } };
+  const test = data => ({ let: ['v', data, { if: [{ is: [value, 'array'] }, { call: ['lookup', value] }, true] }] });
+  const expr = { define: [fn, { and: [test(a), test({ if: [flag, a, b] })] }] };
+  const seen = [];
+  const schema = { resolvePath(name) { seen.push(name); return name === flag.path ? 'boolean' : 'object'; } };
+  assert.deepEqual(validateCondition(expr, schema), []);
+  assert.deepEqual(seen, ['arg.a', 'arg.flag', 'arg.b']);
+  assert.ok(conditionPaths(expr).includes('arg.a.0.name'));
+});
+
+test('после is элемент массива и значение словаря проверяются по своим вариантам', async t => {
+  const ir = await compileBranches(t, `
+    model Row { id: string; rows: Row[]; }
+    model Tag { label: string; rows: Tag[]; }
+    const x = #{path:"arg.data"};
+    const list = #{\`is\`:#[x,"array"]};
+    const valid = #{\`if\`:#[list,#{anyOf:#[x,#{exists:#{path:"item.id"}}]},true]};
+    @ensures(valid) op keyed(data:Row[] | Record<Tag>):void;
+    @ensures(valid) op plain(data:Row[] | Tag):void;
+    @ensures(valid) op text(data:Row[] | Record<string>):void;
+    @ensures(valid) op choose(data:Row[] | Record<Tag>, other:string | Record<Tag>, pick:boolean):void;`);
+  const data = path('arg.data'), list = { is: [data, 'array'] };
+  const each = (source, field) => ({ anyOf: [source, { exists: path('item.' + field) }] });
+  const check = (op, yes, no, code) => checkExpression({
+    ...ir, rules: ir.rules.filter(rule => rule.owner === 'App.' + op),
+  }, { if: [list, yes, no] }, code);
+  for (const op of ['keyed', 'plain']) {
+    checkBranch(ir, op + '(data=[{"id":"a","rows":[]}])', 'void');
+    check(op, each(data, 'label'), true, 'condition.path');
+  }
+  const nested = field => ({ forAll: [{ filter: [data, true] }, 'row',
+    { let: ['v', path('row'), each(path('v.rows'), field)] }] });
+  check('keyed', nested('id'), each({ entries: data }, 'value.label'));
+  check('keyed', nested('label'), true, 'condition.path');
+  check('keyed', true, each({ entries: data }, 'value.id'), 'condition.path');
+  check('text', { anyOf: [data, { gt: [{ length: path('item') }, 0] }] }, true, 'condition.type');
+  const selected = { if: [path('arg.pick'), data, path('arg.other')] };
+  const v = path('v'), choice = { ...ir, rules: ir.rules.filter(rule => rule.owner === 'App.choose') };
+  const read = field => ({ let: ['v', selected, { if: [{ is: [v, 'array'] }, each(v, field), true] }] });
+  checkExpression(choice, read('id'));
+  checkExpression(choice, read('label'), 'condition.path');
+});
+
 test('ветви if не меняют тип соседнего выражения и одноимённой внутренней переменной', () => {
   const value = path('arg.value'), x = path('x');
   const count = v => ({ gt: [{ count: v }, 0] });

@@ -121,16 +121,20 @@ export function typeIndex(ir) {
 
   // Встречающиеся в нескольких ветвях объединения подтипы рассматриваем
   // один раз. В том числе при кольце ссылок на само объединение.
-  function union(type) {
-    if (!unions.has(type)) {
-      const leaves = [], pending = new Set([type]);
-      for (const id of pending) {
-        const item = types.get(id);
-        if (item?.kind === 'Union') for (const child of item.variants) pending.add(child);
-        else leaves.push(id);
+  function expand(ids, requireVariants = false) {
+    const leaves = [], pending = new Set(ids);
+    for (const id of pending) {
+      const item = types.get(id);
+      if (item?.kind !== 'Union') leaves.push(id);
+      else {
+        if (requireVariants && !item.variants.length) return { leaves: [], pending };
+        for (const child of item.variants) pending.add(child);
       }
-      unions.set(type, { leaves, pending });
     }
+    return { leaves, pending };
+  }
+  function union(type) {
+    if (!unions.has(type)) unions.set(type, expand([type]));
     return unions.get(type);
   }
   const variants = type => union(type).leaves;
@@ -315,34 +319,85 @@ export function typeIndex(ir) {
     return normalize(...args).error;
   }
 
-  // Даже для результата без фикстуры у ссылки есть объявленный тип и происхождение.
-  function project(binding, fields) {
+  // В каждой позиции раскрываем сразу все оставшиеся типы. Общий подтип
+  // обходим один раз, но отсутствие поля в любой ветви отвергает весь путь.
+  function walk(binding, fields, mode) {
     let { type, value, origin } = binding;
-    if (fields.length > 64) return { error: 'Слишком глубокая ссылка на ' + origin };
-    type = fixtureType(value) ?? type;
+    let ids = [fixtureType(value) ?? type], optional, throughUnion = false;
     for (const field of fields) {
-      if (['constructor', 'prototype', '__proto__'].includes(field)) return { error: 'Запрещённое поле ' + field };
-      const def = types.get(type);
-      let property;
-      if (def?.kind === 'Record') property = properties(type).get(field) ?? { type: def.element, optional: true };
-      else if (def?.kind === 'Tuple' || def?.kind === 'Array' || arrayType(type)) {
-        const tuple = def?.elements;
-        if (!/^(?:0|[1-9]\d*)$/.test(field) || Number(field) >= (tuple?.length ?? 0xffffffff)) {
-          return { error: 'Недопустимый индекс ' + type + '.' + field };
-        }
-        property = { type: tuple?.[field] ?? def?.element ?? arrayType(type), optional: !tuple };
-      } else property = properties(type).get(field);
-      if (!property) return { error: 'Неизвестное поле ' + type + '.' + field };
-      if (value !== undefined && (value === null || !Object.hasOwn(value, field))) {
-        return { error: 'У значения отсутствует поле ' + field };
+      if (mode === 'reference' && ['constructor', 'prototype', '__proto__'].includes(field)) {
+        return { error: 'Запрещённое поле ' + field };
       }
-      if (value === undefined && property.optional) return { error: 'Нужна фикстура для ' + field };
-      value = value?.[field];
-      type = fixtureType(value) ?? property.type;
-      origin += '.' + field;
+      const { leaves, pending } = expand(ids, true), next = new Set();
+      throughUnion ||= pending.size !== leaves.length;
+      for (const id of leaves) {
+        const def = types.get(id);
+        let property = properties(id).get(field);
+        if (mode !== 'flow' && !property) {
+          if (def?.kind === 'Record') property = { type: def.element, optional: true };
+          else if (def?.kind === 'Tuple' || def?.kind === 'Array' || mode === 'reference' && arrayType(id)) {
+            const tuple = def?.elements;
+            if (!/^(?:0|[1-9]\d*)$/.test(field) || Number(field) >= (tuple?.length ?? 0xffffffff)) {
+              return { error: 'Недопустимый индекс ' + id + '.' + field };
+            }
+            property = { type: tuple?.[field] ?? def?.element ?? arrayType(id), optional: !tuple };
+          }
+        }
+        if (!property?.type) return { error: 'Неизвестное поле ' + id + '.' + field };
+        if (property.optional) optional ??= field;
+        next.add(property.type);
+      }
+      if (!next.size) return { error: 'Нет вариантов для поля ' + field };
+      if (mode === 'reference') {
+        if (value !== undefined && (value === null || !Object.hasOwn(value, field))) {
+          return { error: 'У значения отсутствует поле ' + field };
+        }
+        if (value === undefined && optional) return { error: 'Нужна фикстура для ' + field };
+        value = value?.[field];
+        origin += '.' + field;
+      }
+      const actual = fixtureType(value);
+      ids = actual ? [actual] : [...next];
+    }
+    return { ids, value, origin, optional, throughUnion };
+  }
+
+  function flowTypes(type, field, { parent, each, optional } = {}) {
+    let sources = [type];
+    if (field !== undefined) {
+      if (typeof field !== 'string' || !field.length) return;
+      const path = walk({ type }, field.split('.'), parent ? 'parent' : 'flow');
+      // Только чтение внутри объединения требует обязательного пути.
+      // Объединение на конце раскрываем для проверки совместимости.
+      if (!path.ids || path.throughUnion && (optional || path.optional)) return;
+      sources = expand(path.ids, true).leaves;
+      if (!sources.length) return;
+    }
+    if (!each) return sources;
+    const arrays = sources.map(id => types.get(id));
+    if (!arrays.every(t => t?.kind === 'Array')) return [];
+    return expand(arrays.map(t => t.element), true).leaves;
+  }
+
+  // Без фикстуры или однозначного варианта не выбираем тип первой ветви.
+  // Для ссылки с несколькими возможными типами проверим их у получателя.
+  function project(binding, fields) {
+    if (fields.length > 64) return { error: 'Слишком глубокая ссылка на ' + binding.origin };
+    const { ids, value, origin, error } = walk(binding, fields, 'reference');
+    if (error) return { error };
+    const type = ids.length === 1 ? ids[0] : 'unknown';
+    if (fields.length && (ids.length > 1 || types.get(type)?.kind === 'Union')) {
+      const { leaves } = expand(ids, true);
+      if (!leaves.length) return { error: 'Нет вариантов для ' + origin };
+      return { type, value, origin, alternatives: leaves };
     }
     return { type, value, origin };
   }
 
-  return { known, accepts, normalize, mismatch, project, assignable, types, variants, properties };
+  function referenceType(expected, record) {
+    if (accepts(expected, record.type)) return record.type;
+    if (record.alternatives?.every(id => accepts(expected, id))) return expected;
+  }
+
+  return { known, accepts, normalize, mismatch, project, flowTypes, referenceType, assignable, types, variants, properties };
 }

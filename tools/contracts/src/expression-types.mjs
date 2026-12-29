@@ -142,9 +142,16 @@ export const projectionKey = (selector, outcome) => outcome === undefined ? sele
 // схемы отдельно передаём шаблон, где * отличает любой элемент от первого.
 export function typeResolver(resolvePath, paths, skipPath, variantPath) {
   const cache = new Map();
-  const extend = (source, tail, selector = tail) => ({
+  // Уточнения is относятся к префиксам исходного пути даже после let,
+  // вызова функции или добавления неявного индекса элемента.
+  function pathGuards(source, tail) {
+    let guards = source.guards?.filter(g => g.kinds).map(g => ({ ...g, tail: g.tail + tail }));
+    if (source.checked) (guards ??= []).push({ tail, kinds: source.checked });
+    return guards;
+  }
+  const extend = (source, tail, count, selector = tail) => ({
     path: source.path + '.' + tail, selector: (source.selector ?? source.path) + '.' + selector,
-    outcome: source.outcome, ...(source.unchecked && { unchecked: true }),
+    outcome: source.outcome, guards: pathGuards(source, count), ...(source.unchecked && { unchecked: true }),
   });
   function project(source, parts = [], fail, guards) {
     let current = source;
@@ -160,7 +167,7 @@ export function typeResolver(resolvePath, paths, skipPath, variantPath) {
           for (const item of sources) {
             if (!item.path || item.unchecked) continue;
             const ids = resolvePath?.(item.path, 'probe', item.selector, item.outcome,
-              test ? [{ field: test.field, value: test.value, equal: true, tail: 0 }] : undefined);
+              test ? [...item.guards ?? [], { field: test.field, value: test.value, equal: true, tail: 0 }] : item.guards);
             if (test && Array.isArray(ids) && ids.length) applicable.push(item);
             if (Array.isArray(ids)) for (const id of ids) models.add(id);
           }
@@ -170,15 +177,7 @@ export function typeResolver(resolvePath, paths, skipPath, variantPath) {
         return common(sources.map(x => project(x, parts.slice(i), fail, guards)));
       }
       if (current.path) {
-        // После let или передачи аргумента к исходному пути обращаются
-        // под другим именем. Ограничение относится к прежнему префиксу.
-        const tail = parts.length - i;
-        if (current.checked) guards = [...guards ?? [], { tail, kinds: current.checked }];
-        if (current.guards?.length) {
-          const parents = current.guards.filter(g => g.kinds).map(g => ({ ...g, tail: g.tail + tail }));
-          if (parents.length) guards = [...guards ?? [], ...parents];
-        }
-        current = extend(current, parts.slice(i).join('.'));
+        current = extend(current, parts.slice(i).join('.'), parts.length - i);
         break;
       }
       const name = parts[i], index = /^(0|[1-9]\d*)$/.test(name);
@@ -202,6 +201,7 @@ export function typeResolver(resolvePath, paths, skipPath, variantPath) {
     // уже есть уточнённый тип. Общая схема пути шире него.
     if (current.checked) return current;
     // Ограничения конкретной ветви не должны попадать в общий кеш пути.
+    if (current.guards?.length) guards = guards?.length ? [...guards, ...current.guards] : current.guards;
     if (guards?.length) {
       paths.add(path);
       return { path, selector, outcome, guards, binding, ...resolved(resolvePath?.(path, undefined, selector, outcome, guards)) };
@@ -215,18 +215,33 @@ export function typeResolver(resolvePath, paths, skipPath, variantPath) {
     return binding ? { ...value, binding } : value;
   }
 
+  const wildcard = source => ({ ...extend(source, '0', 1, '*'), type: 'dynamic' });
+
+  // Если is проверяет результат выбора, применяем его к каждому
+  // возможному источнику коллекции, не возвращая исключённые варианты.
+  function collectionSources(source) {
+    const values = [...source.sources];
+    if (!source.checked || source.type === 'dynamic') return values;
+    return values.filter(x => (x.kinds ?? [x.type]).some(t => t === source.type || t === 'dynamic'))
+      .map(x => ({ ...x, checked: source.checked }));
+  }
+
   function element(source) {
+    // Если в исключённой ветви is схема не допускает массив, у обхода нет пути к элементу.
+    // Явные индексы и поля по-прежнему проверяются через project.
+    if (source.noArray) return dynamic;
     if (source.sources) {
-      const item = common([...source.sources].map(element));
+      const item = common(collectionSources(source).map(element));
       return source.joined && item.sources ? { ...item, joined: true } : item;
     }
-    return source.path ? { ...extend(source, '0', '*'), type: 'dynamic' } : source.element ?? dynamic;
+    return source.path ? wildcard(source) : source.element ?? dynamic;
   }
 
   function recordValue(source) {
-    if (source.sources) return common([...source.sources].map(recordValue));
-    if (source.path && !source.unchecked && resolvePath?.(source.path, 'record', source.selector, source.outcome) === true) {
-      return project(element(source));
+    if (source.sources) return common(collectionSources(source).map(recordValue));
+    if (source.path && !source.unchecked &&
+        resolvePath?.(source.path, 'record', source.selector, source.outcome, pathGuards(source, 0)) === true) {
+      return project(wildcard(source));
     }
     return dynamic;
   }

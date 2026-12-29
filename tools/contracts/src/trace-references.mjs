@@ -68,8 +68,9 @@ export function returnReferences(item, calls, names, values, index, checkValue, 
     if (!source || waiting.has(name)) stop('INVALID_REFERENCE', 'Результат ещё недоступен ' + name, expected);
     const record = index.project(source, path);
     if (record.error) stop('INVALID_REFERENCE', record.error, expected);
-    if (call.type === 'void' || record.type === 'void' || !index.accepts(call.type, record.type)) {
-      stop('TYPE_MISMATCH', 'Возврат ' + record.type + ' несовместим с ' + call.type, expected);
+    if (call.type === 'void' || record.type === 'void' || !index.referenceType(call.type, record)) {
+      const actual = record.alternatives?.join(' | ') ?? record.type;
+      stop('TYPE_MISMATCH', 'Возврат ' + actual + ' несовместим с ' + call.type, expected);
     }
     const { value, origin } = record;
     checkValue(value, call.type, 'result', expected);

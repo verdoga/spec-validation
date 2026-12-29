@@ -134,7 +134,10 @@ function structural(group, guards, required, report, limited = false) {
   const [from, , outcome] = group[0].args;
   const message = 'Ветви для ' + from + ' и ' + outcome;
   const always = guards.indexOf(true), signatures = new Map();
-  const possible = (a, b) => !analyzeCondition({ and: [...required, guards[a], guards[b]] }).length;
+  // Две допустимые охраны вместе могут превысить лимит размера условия.
+  // Исключить пару можно только при доказанном противоречии.
+  const possible = (a, b) => !analyzeCondition({ and: [...required, guards[a], guards[b]] })
+    .some(d => d.code === 'condition.contradiction');
   let direct = true, path;
   for (const [i, guard] of guards.entries()) {
     const [left, right] = guard?.eq ?? [];

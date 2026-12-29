@@ -848,7 +848,7 @@ function extract(program, root, ir) {
 }
 
 /** Компиляция точек входа одной программой, без записи файлов. */
-export async function compileSpec({root, entries}) {
+export async function compileSpec({root, entries, prepare}) {
   root = await realpath(root);
   if (!Array.isArray(entries) || !entries.length) throw new TypeError("Не заданы точки входа TypeSpec");
   const lines = [], unique = new Set();
@@ -867,7 +867,10 @@ export async function compileSpec({root, entries}) {
 
   const virtual = unix(join(root, "spec-contracts-" + randomUUID() + ".tsp"));
   const file = tsp.createSourceFile(lines.join("\n"), virtual);
-  const base = contractHost(root);
+  // Наблюдаем реальные чтения после подстановки пакета, до добавления
+  // виртуальной точки входа со случайным именем. Обычный запуск не затронут.
+  const inputs = prepare && (await import("./prepared-cache.mjs")).trackImports(tsp.NodeHost);
+  const base = contractHost(root, inputs ? inputs.host : tsp.NodeHost);
   const host = {
     ...base,
     readFile: p => p === virtual ? file : base.readFile(p),
@@ -882,6 +885,7 @@ export async function compileSpec({root, entries}) {
       code, severity, message, source: location(root, target),
     })));
     if (!program.hasError()) extract(program, root, ir);
+    if (inputs) inputs.remember(ir);
     return ir;
   } catch (error) {
     if (error instanceof TypeLimit) return empty([error.diagnostic(root)]);

@@ -1,0 +1,246 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+
+async function fixture(t, declarations) {
+  const root = await mkdtemp(join(tmpdir(), 'flow-unions-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, 'main.tsp'), `import "@spec-validation/contracts";
+    using Spec; namespace Mail;
+    enum Site { read, convert, write }
+    ${declarations}`);
+  return root;
+}
+
+function run(ir, body, error) {
+  const feature = parseFeature('Feature: Route\nScenario: Transfer\n' + body);
+  assert.deepEqual(feature.diagnostics, []);
+  const result = simulate(ir, feature.scenarios[0]);
+  assert.deepEqual(result.diagnostics.map(d => d.code), error ? [error] : [], JSON.stringify(result.diagnostics));
+  if (!error) assert.equal(result.scenario.status, 'passed');
+  return result.scenario;
+}
+
+const direct = `
+  op read(): Receipt;
+  op write(name: string): void;
+  @call(Site.read, read)
+  @call(Site.write, write, {after: Site.read, on: Receipt})
+  @flow(Site.read, Receipt, Site.write, write::parameters.name, {field: "place.label"})
+  op send(): void;`;
+
+test('общая ссылка работает с известной ветвью, при совпадении форм и без фикстуры', async t => {
+  const root = await fixture(t, `
+    model Room { label: string; }
+    model Desk { label: string; }
+    model Receipt { place: Room | Desk; }
+    ${direct}`);
+  const report = await runValidation({ root, stage: 'check', graphs: true });
+  assert.deepEqual(report.diagnostics, []);
+  assert.ok(report.ok);
+  const edge = report.graphs.data.edges.find(e => e.attributes.kind === 'flow');
+  assert.equal(edge.attributes.field, 'place.label');
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  const body = value => `When I call Mail.send() as p
+    And I call Mail.read() as r at p.Mail.Site.read
+    Then r is Mail.Receipt${value}
+    When I call Mail.write(name=$r.place.label) as w at p.Mail.Site.write
+    Then p is void`;
+  for (const value of ['', ' = {"place":{"label":"A"}}', ' = {"place":{"$type":"Mail.Desk","label":"A"}}']) {
+    assert.deepEqual(run(ir, body(value)).hits.flows, [edge.attributes.rule]);
+  }
+  run(ir, body(' = {"place":{"label":"A"}}').replace('$r.place.label', '"A"'), 'FLOW_ORIGIN');
+});
+
+test('вложенные объединения, наследование и разные совместимые типы поля у @flow и @derive', async t => {
+  const root = await fixture(t, `
+    model Area { label: "a" | "b"; }
+    model Room extends Area { }
+    scalar Name extends string;
+    model Desk { label: Name; }
+    union Place { Room, Desk }
+    model Floor { place: Place; }
+    model Wing { place: {label: "c"}; }
+    model Receipt { address: Floor | Wing; }
+    ${direct.replace('place.label', 'address.place.label')}
+    op convert(name: string): int32;
+    op store(n: int32): void;
+    @call(Site.read, read)
+    @call(Site.convert, convert)
+    @call(Site.write, store)
+    @derive(Site.read, Receipt, Site.write, store::parameters.n, convert, {field:"address.place.label"})
+    op save(): void;`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const common = `When I call Mail.save() as p
+    And I call Mail.read() as r at p.Mail.Site.read
+    Then r is Mail.Receipt
+    When I call Mail.convert(name=$r.address.place.label) as c at p.Mail.Site.convert
+    And I call Mail.store(n=$c) as w at p.Mail.Site.write
+    Then p is void`;
+  assert.equal(run(ir, common).hits.flows.length, 1);
+  run(ir, common.replace('$r.address.place.label', '"a"'), 'FLOW_ORIGIN');
+  run(ir, common.replace('Mail.Receipt', 'Mail.Receipt = {"address":{"$type":"Mail.Floor","place":{"$type":"Mail.Room","label":"b"}}}'));
+});
+
+test('отсутствие, необязательность, null в середине и несовместимый конец пути дают разные ошибки', async t => {
+  const flow = (name, field = name, operation = 'write') => `
+    @call(Site.read, read)
+    @call(Site.write, ${operation})
+    @flow(Site.read, Receipt, Site.write, ${operation}::parameters.name, {field:"${field}.label"})
+    op ${name}(): void;`;
+  const root = await fixture(t, `
+    model Desk { label: string; }
+    model Missing { position: string; }
+    model Optional { label?: string; }
+    model Wrong { label: int32; }
+    model Nullable { label: string | null; }
+    union Empty {}
+    model Receipt {
+      missing: Desk | Missing;
+      optional: Optional | Desk;
+      prefix?: Desk | {label:"a"};
+      middle: Desk | null;
+      empty: Desk | Empty;
+      mixed: Desk | Wrong;
+      nullable: Desk | Nullable;
+    }
+    op read(): Receipt;
+    op write(name: string): void;
+    op permitNull(name: string | null): void;
+    op permitBoth(name: string | int32): void;
+    op convert(name: string): string;
+    ${['missing', 'optional', 'prefix', 'middle', 'empty', 'mixed', 'nullable'].map(name => flow(name)).join('')}
+    ${flow('acceptedNull', 'nullable', 'permitNull')}
+    ${flow('acceptedBoth', 'mixed', 'permitBoth')}
+    @call(Site.read, read)
+    @call(Site.convert, convert)
+    @call(Site.write, write)
+    @derive(Site.read, Receipt, Site.write, write::parameters.name, convert, {field:"mixed.label"})
+    op map(): void;`);
+  const report = await runValidation({ root, stage: 'check' });
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.diagnostics.map(d => [d.owner, d.code]), [
+    ['Mail.missing', 'flow.field'], ['Mail.optional', 'flow.field'], ['Mail.prefix', 'flow.field'],
+    ['Mail.middle', 'flow.field'], ['Mail.empty', 'flow.field'], ['Mail.mixed', 'flow.type'],
+    ['Mail.nullable', 'flow.type'], ['Mail.map', 'flow.via'],
+  ]);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  const body = `When I call Mail.acceptedNull() as p
+    And I call Mail.read() as r at p.Mail.Site.read
+    Then r is Mail.Receipt
+    When I call Mail.permitNull(name=$r.nullable.label) as w at p.Mail.Site.write
+    Then p is void`;
+  run(ir, body);
+  run(ir, body.replace('acceptedNull', 'nullable').replace('permitNull', 'write'), 'TYPE_MISMATCH');
+  run(ir, body.replace('acceptedNull', 'optional').replace('nullable', 'optional').replace('permitNull', 'write'), 'INVALID_REFERENCE');
+});
+
+test('правило общего поля действует и при передаче аргумента родителя и возврате', async t => {
+  const root = await fixture(t, `
+    model Room { label: "a"; }
+    model Desk { label: "b"; }
+    model Receipt { place: Room | Desk; }
+    op read(name: string): Receipt;
+    @call(Site.read, read)
+    @inputFlow(send::parameters.place, Site.read, read::parameters.name, {field: "label"})
+    @returnFlow(Site.read, Receipt, string, {field: "place.label"})
+    op send(place: Room | Desk): string;`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const body = `When I call Mail.send(place={"label":"b"}) as p
+    And I call Mail.read(name=$p::arg.place.label) as r at p.Mail.Site.read
+    Then r is Mail.Receipt
+    And p is string = $r.place.label`;
+  assert.equal(run(ir, body).hits.flows.length, 2);
+  const field = ir.types.find(t => t.id === 'Mail.Room').properties[0];
+  for (const [change, code] of [[{ type: 'int32' }, 'flow.type'], [{ optional: true }, 'flow.field']]) {
+    Object.assign(field, { type: '"a"', ...change });
+    assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), [code, code]);
+  }
+});
+
+test('при each совместимость нужна для всех типов элементов общего массива', async t => {
+  const root = await fixture(t, `
+    model Room { labels: string[]; }
+    model Desk { labels: ("a" | "b")[]; }
+    op write(name: string): void;
+    @call(Site.write, write, {count:2})
+    @inputFlow(send::parameters.place, Site.write, write::parameters.name, {field: "labels", each:true})
+    op send(place: Room | Desk): void;`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  run(ir, `When I call Mail.send(place={"labels":["a","b"]}) as p
+    And I call Mail.write(name=$p::arg.place.labels.0) as x at p.Mail.Site.write
+    And I call Mail.write(name=$p::arg.place.labels.1) as y at p.Mail.Site.write
+    Then p is void`);
+  ir.types.find(t => t.kind === 'Union' && t.variants.includes('"a"')).variants.push('int32');
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['flow.type']);
+});
+
+test('прежний путь без объединения допускает необязательное поле только с фикстурой в трассе', async t => {
+  const root = await fixture(t, `
+    model Receipt { place: { label?: string; }; }
+    ${direct}`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const body = `When I call Mail.send() as p
+    And I call Mail.read() as r at p.Mail.Site.read
+    Then r is Mail.Receipt
+    When I call Mail.write(name=$r.place.label) as w at p.Mail.Site.write
+    Then p is void`;
+  run(ir, body, 'INVALID_REFERENCE');
+  run(ir, body.replace('Mail.Receipt', 'Mail.Receipt = {"place":{"label":"A"}}'));
+});
+
+test('необязательное поле с конечным типом string | null можно передать целиком', async t => {
+  const root = await fixture(t, `
+    model Receipt { title?: string | null; }
+    ${direct.replace('place.label', 'title').replace('name: string', 'name: string | null')}`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const body = value => `When I call Mail.send() as p
+    And I call Mail.read() as r at p.Mail.Site.read
+    Then r is Mail.Receipt${value}
+    When I call Mail.write(name=$r.title) as w at p.Mail.Site.write
+    Then p is void`;
+  run(ir, body(' = {"title":"A"}'));
+  run(ir, body(' = {"title":null}'));
+  run(ir, body(' = {}'), 'INVALID_REFERENCE');
+  run(ir, body(''), 'INVALID_REFERENCE');
+  ir.operations.find(op => op.id === 'Mail.write').parameters[0].type = 'string';
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['flow.type']);
+});
+
+test('общие поддеревья и цикл объединений не размножают обход и не скрывают ошибку', () => {
+  const types = [{ id: 'Receipt', kind: 'Model', properties: [{ name: 'place', type: 'U0' }] },
+    { id: 'Desk', kind: 'Model', properties: [{ name: 'label', type: 'string' }] }];
+  for (let i = 0; i < 1000; i++) {
+    const child = 'U' + (i + 1);
+    types.push({ id: 'U' + i, kind: 'Union', variants: [child, child] });
+  }
+  const last = { id: 'U1000', kind: 'Union', variants: ['U0', 'Desk'] };
+  types.push(last);
+  const ir = { types, operations: [
+    { id: 'read', parameters: [], returns: ['Receipt'] },
+    { id: 'write', parameters: [{ name: 'name', type: 'string' }], returns: ['void'] },
+    { id: 'send', parameters: [], returns: ['void'] },
+  ], rules: [
+    { id: 'r', owner: 'send', kind: 'call', args: ['R', 'read'] },
+    { id: 'w', owner: 'send', kind: 'call', args: ['W', 'write'] },
+    { id: 'f', owner: 'send', kind: 'flow', args: ['R', 'Receipt', 'W', 'write::parameters.name', { field: 'place.label' }] },
+  ] };
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  last.variants.push('null');
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['flow.field']);
+  last.variants = ['U0'];
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['flow.field']);
+});

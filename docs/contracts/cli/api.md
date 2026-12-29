@@ -11,6 +11,7 @@ import { MultiDirectedGraph } from "graphology";
 const report = await runValidation({
   root: "tools/contracts/examples/dispatch",
   stage: "all",
+  timeouts: { compile: 45, scenarios: 30 },
   thresholds: { operations: 100, sensitivity: 100 },
   graphs: true
 });
@@ -19,9 +20,26 @@ const data = MultiDirectedGraph.from(report.graphs.data);
 console.log(data.order, data.size);
 ```
 
-Параметры — `root` и поля [раздела contracts](suite.md). Возвращается
-[отчёт](report.md) как объект. Некорректные настройки дают исключение
-`InputError`. Для отдельных этапов используйте компоненты пакета.
+Передайте `root`, параметры [раздела contracts](suite.md) и по желанию
+`timeouts` с [именами фаз](timeouts.md) и лимитами в секундах. Возвращается
+[отчёт](report.md) как объект, в том числе при `TIMEOUT`. Некорректные
+настройки дают исключение `InputError`.
+
+## Повторный анализ
+
+Для [работы с кешем](cache.md) передайте в `runValidation` одно из трёх
+полей. В примере `file` — путь к отдельному файлу от текущего каталога.
+
+| Вызов | Действие |
+|---|---|
+| `await runValidation({root, prepare: file})` | Выполнить `check`. При успехе проверить `cache.status === "created"` |
+| `await runValidation({root, prepared: file, stage: "complexity"})` | Использовать модель и граф поведения, ожидается `reused` |
+| `await runValidation({root, clearCache: file})` | Удалить файл этого проекта, ожидается `cleared`. Допустимо добавить только `timeouts` |
+
+Если при подготовке передали `entries`, повторите выбор при анализе.
+Для проверки всех требований используйте `{root, prepared: file, strong: true}`.
+
+## Компоненты пакета
 
 | Функция | Что возвращает |
 |---|---|

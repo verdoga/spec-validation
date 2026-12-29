@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "timeouts": {"typespec": 360},
   "typespec": {
     "entries": ["catalog.tsp"],
     "allSources": true,

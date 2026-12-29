@@ -312,7 +312,7 @@ function search(ir, protocols, boundaries, scenarios, strong, depth, budget) {
 
 /** Проверяет топологию и ищет кратчайшие наблюдения в ограниченной области. */
 export function exploreBehavior(ir, { boundaries, scenarios = [], strong = false, stage,
-    depth = strong ? 12 : 6, budget = strong ? 5000 : 500 } = {}) {
+    depth = strong ? 12 : 6, budget = strong ? 5000 : 500 } = {}, onSearch) {
   for (const n of [depth, budget]) {
     if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('Некорректная глубина или бюджет поиска');
   }
@@ -327,6 +327,7 @@ export function exploreBehavior(ir, { boundaries, scenarios = [], strong = false
     }));
     return { termination, reachability: off, counterexamples: off, diagnostics };
   }
+  onSearch?.();
   // При прямом вызове вход мог не пройти analyzeSpec. Каждая ошибка
   // оставляет возможные непроверенные поддеревья. Не используем их
   // при обходе зависимостей времени, сборе подсказок и исполнении проб.

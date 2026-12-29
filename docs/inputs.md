@@ -40,8 +40,16 @@ python3 tools/validators/validate.py --root tools/validators/examples/inventory 
 `typespec`, `contracts`, `structurizr` или `links`. Пропущенный раздел отключён.
 Пустой объект раздела TypeSpec или Structurizr включает стандартную проверку.
 
+Необязательный объект [`timeouts`](timeouts.md) в корне набора задаёт
+время проверок и [фаз контрактов](contracts/cli/timeouts.md) в секундах.
+В [примере](examples/timeouts/suite.json) общий лимит и лимиты отдельных
+фаз действуют одновременно.
+
 Раздел [contracts](contracts/cli/suite.md) добавляет проверку связей TypeSpec,
 сценариев Gherkin, покрытия и [мутаций](contracts/mutations/README.md).
+В [общем CLI](contracts/cli/validator.md) можно выбрать один этап набора
+и использовать [подготовленную модель](contracts/cli/cache.md).
+Путь кеша передаётся при запуске.
 Виды и лимит повторов задаются необязательными `mutationKinds` и `mutationBudget`.
 Дополнительные параметры анализа `targets`, `depth`, `explorationBudget`,
 `specOnly`, `strong` описаны в [справке набора](contracts/cli/suite.md).

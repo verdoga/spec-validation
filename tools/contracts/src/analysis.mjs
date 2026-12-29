@@ -155,7 +155,7 @@ export function analyzeSpec(ir) {
   const diagnostics = [], protocols = new Map(), protocolMetrics = new Map(), calls = new Map();
   const transitions = new Map(), rulesByOwner = new Map(), precedences = new Map(), signatures = new Set();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
-  const { types, accepts, known, mismatch, properties } = typeIndex(ir);
+  const { types, accepts, known, mismatch, properties, flowTypes } = typeIndex(ir);
   const report = (r, code, message, severity = 'error', details = {}) => diagnostics.push({
     ...details, severity, code, message: r.owner + ' — ' + message, owner: r.owner, rule: r.id, source: r.source,
   });
@@ -575,7 +575,7 @@ export function analyzeSpec(ir) {
     }
     if (parentFlow(kind)) {
       checkParentFlow(r, {
-        ops, lookup: name => calls.get(key(owner, name)), types, properties, accepts, report,
+        ops, lookup: name => calls.get(key(owner, name)), flowTypes, accepts, report,
         link(name, details) {
           const site = key(owner, name), input = kind === 'inputFlow';
           const fromSite = input ? owner : site, toSite = input ? site : owner;
@@ -664,17 +664,10 @@ export function analyzeSpec(ir) {
       report(r, 'flow.outcome', 'Исход потока не соответствует условию запуска ' + to);
     }
     orderEdge(r, from, to, 'flow.order');
-    let provided = result;
-    if (field !== undefined) {
-      if (typeof field !== 'string' || !field.length) provided = undefined;
-      else for (const name of field.split('.')) {
-        provided = properties(provided).get(name)?.type;
-        if (!provided) break;
-      }
-      if (!provided) {
-        report(r, 'flow.field', 'Неизвестный путь результата ' + result + '.' + field);
-        continue;
-      }
+    const provided = flowTypes(result, field);
+    if (!provided) {
+      report(r, 'flow.field', 'Неизвестный или необязательный путь результата ' + result + '.' + field);
+      continue;
     }
     if (via) {
       const mapper = ops.get(via);
@@ -685,12 +678,12 @@ export function analyzeSpec(ir) {
         orderEdge(r, sites[0], to, 'flow.order');
       }
       const required = mapper?.parameters.filter(p => !p.optional);
-      if (required?.length !== 1 || !accepts(required[0].type, provided) ||
+      if (required?.length !== 1 || !provided.every(id => accepts(required[0].type, id)) ||
           !mapper.returns.some(t => t !== 'void' && accepts(param.type, t))) {
-        report(r, 'flow.via', 'Операция ' + via + ' не связывает ' + provided + ' и ' + param.type);
+        report(r, 'flow.via', 'Операция ' + via + ' не связывает ' + provided.join(' | ') + ' и ' + param.type);
       }
-    } else if (!accepts(param.type, provided)) {
-      report(r, 'flow.type', 'Нельзя передать ' + provided + ' в ' + target + ' типа ' + param.type);
+    } else if (!provided.every(id => accepts(param.type, id))) {
+      report(r, 'flow.type', 'Нельзя передать ' + provided.join(' | ') + ' в ' + target + ' типа ' + param.type);
     }
     const origin = sourceOp.id + '::result:' + result;
     connect(data, origin, 'produces', key(owner, from), r);

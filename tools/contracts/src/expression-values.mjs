@@ -66,9 +66,10 @@ export function budget() {
     return result;
   }
 
-  // Однозначная запись с сортировкой ключей. Порядок в массивах сохраняется.
+  // При сравнении данных сортируем ключи. В синтаксисе выражений порядок
+  // полей литерала может влиять на результат keys и entries.
   // Числа получают общий ключ для обычного и точного представления.
-  function key(x) {
+  function key(x, options) {
     const tokens = [];
     function append(v, depth) {
       if (!spend() || depth > 64 || unavailable(v)) return false;
@@ -96,7 +97,7 @@ export function budget() {
         const fields = Object.keys(v);
         if (fields.length > left || !fields.every(text)) return false;
         tokens.push('{');
-        for (const field of fields.sort()) {
+        for (const field of options?.preserveOrder ? fields : fields.sort()) {
           tokens.push(JSON.stringify(field), ':');
           if (!append(v[field], depth + 1)) return false;
           tokens.push(',');

@@ -4,16 +4,20 @@ import re
 from fnmatch import fnmatch
 from pathlib import Path
 
+from ..timeouts import checked
+
 SKIP = {".git", ".hg", ".svn", ".venv", "__pycache__", "node_modules", ".tools"}
 
 
-def files(root: Path, suffix: str):
+def files(root: Path, suffix: str, *, deadline=None):
     def children(path):
         with os.scandir(path) as items:
-            return sorted(items, key=lambda item: item.name, reverse=True)
+            return sorted(checked(items, deadline), key=lambda item: item.name, reverse=True)
 
     pending = children(root)
     while pending:
+        if deadline:
+            deadline.remaining()
         item = pending.pop()
         if item.name in SKIP or item.is_symlink():
             continue
@@ -51,27 +55,27 @@ def matches(parts, pattern):
     return j == len(pattern)
 
 
-def workspace(path):
+def workspace(path, *, deadline=None):
     with path.open(encoding="utf-8-sig") as source:
-        return any(re.match(r"^\s*workspace\b", line) for line in source)
+        return any(re.match(r"^\s*workspace\b", line) for line in checked(source, deadline))
 
 
-def entries(root, suffix, patterns=(), *, sources=None):
+def entries(root, suffix, patterns=(), *, sources=None, deadline=None):
     """Явные пути и маски отсчитываются от проверяемого корня."""
     if sources is None:
-        sources = list(files(root, suffix))
+        sources = list(files(root, suffix, deadline=deadline))
     if not sources:
         raise ValueError(f"В {root} нет файлов {suffix}")
     if not patterns:
         if suffix == ".dsl":
-            workspaces = [p for p in sources if workspace(p)]
+            workspaces = [p for p in checked(sources, deadline) if workspace(p, deadline=deadline)]
             if not workspaces:
                 raise ValueError("Не найдено объявление workspace. Укажите --entry.")
             return workspaces
         return [p for p in sources if p.name == "main.tsp"] or sources
     found = set()
     available = set(sources)
-    for pattern in patterns:
+    for pattern in checked(patterns, deadline):
         relative = Path(pattern)
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError(f"Ожидается относительный путь внутри проекта — {pattern}")
@@ -80,7 +84,7 @@ def entries(root, suffix, patterns=(), *, sources=None):
         if str(pattern).endswith((os.sep, os.altsep or os.sep)):
             matched = set()
         elif any(c in str(pattern) for c in "*?["):
-            matched = {p for p in sources if matches(p.relative_to(root).parts, relative.parts)}
+            matched = {p for p in checked(sources, deadline) if matches(p.relative_to(root).parts, relative.parts)}
         else:
             matched = available.intersection((root / relative,))
         if not matched:

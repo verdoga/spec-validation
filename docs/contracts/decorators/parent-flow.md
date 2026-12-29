@@ -3,7 +3,9 @@
 `@inputFlow(source, site, parameter[, rule])` требует прямой ссылки на
 аргумент родителя. `@returnFlow(site, result, outcome[, rule])` требует
 вернуть результат дочернего шага, когда родитель выбирает исход `outcome`.
-Модель опций принимает путь `field` и условие `when`.
+Модель опций принимает путь `field` и условие `when`. Для пути через
+объединение действуют те же [правила общего обязательного поля](calls.md),
+что и для `@flow`.
 
 ```typespec
 import "@spec-validation/contracts";

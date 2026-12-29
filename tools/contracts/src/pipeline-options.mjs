@@ -1,5 +1,5 @@
 import { readdir, realpath, stat } from "node:fs/promises";
-import { basename, isAbsolute, join, matchesGlob } from "node:path";
+import { basename, isAbsolute, join, matchesGlob, resolve } from "node:path";
 import { mutationKinds } from "./mutations.mjs";
 import { metrics as coverageMetrics } from "./coverage.mjs";
 import { analysisStages, graphStages } from "./stages.mjs";
@@ -9,10 +9,12 @@ export class InputError extends Error {}
 export const discoveryStages = ["termination", "reachability", "counterexamples"];
 export const fullStages = ["all", "strong"];
 export const scoringStages = ["coverage", "mutations", "minimize", ...fullStages];
+const cacheFlags = {prepare:"--prepare", prepared:"--prepared", clearCache:"--clear-cache"};
 const known = ["root", "entries", "features", "stage", "thresholds", "graphs", "mutationKinds",
-  "mutationBudget", "targets", "depth", "explorationBudget", "strong", "specOnly", "requireFormalization"];
+  "mutationBudget", "targets", "depth", "explorationBudget", "strong", "specOnly", "requireFormalization", "timeouts",
+  ...Object.keys(cacheFlags)];
 const skip = new Set([".git", ".hg", ".svn", ".venv", "__pycache__", "node_modules", ".tools"]);
-async function sources(root) {
+export async function sources(root) {
   const found = [], pending = [""];
   while (pending.length) {
     const relative = pending.pop();
@@ -72,9 +74,33 @@ function distinctList(list, valid) {
   return true;
 }
 
+export function defaultStage(options) {
+  if (options.clearCache !== undefined) return "clear-cache";
+  return options.prepare !== undefined ? "check" : "all";
+}
+
+function cacheOptions(options) {
+  const modes = Object.keys(cacheFlags).filter(key => options[key] !== undefined);
+  if (!modes.length) return {};
+  if (modes.length > 1) throw new InputError("Выберите только один из --prepare, --prepared, --clear-cache");
+  const [key] = modes, file = options[key];
+  if (typeof file !== "string" || !file.trim() || file.includes("\0")) {
+    throw new InputError("Укажите путь к файлу кеша для " + cacheFlags[key]);
+  }
+  if (key === "prepare" && (options.strong || (options.stage !== undefined && options.stage !== "check"))) {
+    throw new InputError("С --prepare допустим только этап check без strong");
+  }
+  if (key === "clearCache" && Object.keys(options).some(name =>
+    options[name] !== undefined && !["root", "timeouts", "clearCache"].includes(name))) {
+    throw new InputError("С --clear-cache можно указать только --root, --format и --timeout");
+  }
+  return {[key]:resolve(file)};
+}
+
 function checkOptions(options, stage, thresholds) {
   const unknown = Object.keys(options).find(key => !known.includes(key));
   if (unknown !== undefined) throw new InputError("Неизвестный параметр " + unknown);
+  if (options.clearCache !== undefined) return;
   const analysis = analysisStages.find(item => item.id === stage);
   if (!analysis) throw new InputError("Неизвестный этап " + stage);
   const { entries, features, graphs = false, strong = false, targets, depth,
@@ -130,21 +156,23 @@ function checkOptions(options, stage, thresholds) {
     if (!fullStages.includes(stage) || targets !== undefined || mutationBudget !== undefined ||
         (kinds && kinds.length !== mutationKinds.length) || depth !== undefined || explorationBudget !== undefined ||
         Object.values(thresholds).some(limit => limit !== 100)) {
-      throw new InputError("Для strong используйте полную проверку без фильтров анализа, лимитов и порогов ниже 100%");
+      throw new InputError("Для strong используйте полную проверку без фильтров анализа, явной глубины, бюджетов и порогов ниже 100%");
     }
   }
 }
 
 export async function input(options) {
-  const { root, entries, features, thresholds = {}, stage = "all", graphs = false,
+  const { root, entries, features, thresholds = {}, stage = defaultStage(options), graphs = false,
     mutationKinds: kinds, mutationBudget: budget, targets, depth, explorationBudget } = options;
+  const cache = cacheOptions(options);
   checkOptions(options, stage, thresholds);
-  const analysis = analysisStages.find(item => item.id === stage);
-  const strong = options.strong || stage === "strong";
   if (typeof root !== "string" || !root || !(await stat(root).catch(() => null))?.isDirectory()) {
     throw new InputError("Укажите существующий корень проекта (--root)");
   }
   const project = await realpath(root);
+  if (cache.clearCache) return {root:project, stage, strong:false, entries:[], features:[], ...cache};
+  const analysis = analysisStages.find(item => item.id === stage);
+  const strong = options.strong || stage === "strong";
   const files = (await sources(project)).sort();
   const tsp = stage === "gherkin" ? [] : select(files, ".tsp", entries);
   const scenarios = options.specOnly || analysis.features === "none" ? [] : select(files, ".feature", features);
@@ -152,7 +180,7 @@ export async function input(options) {
   if (analysis.features === "required" && !scenarios.length) {
     throw new InputError("Для этапа " + stage + " нужен хотя бы один файл .feature");
   }
-  return {root: project, stage: strong ? "strong" : stage, strong, thresholds,
+  return {root: project, stage: strong ? "strong" : stage, strong, thresholds, ...cache,
     graphs: stage === "graphs" || graphStages.includes(stage) || graphs,
     entries: tsp, features: scenarios, targets, depth, explorationBudget, specOnly: options.specOnly,
     requireFormalization: options.requireFormalization ?? false,

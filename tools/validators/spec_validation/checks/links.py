@@ -1,8 +1,11 @@
 """Check repository-relative inline links and Markdown heading fragments."""
 import re
+import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from ..runtime import PROJECT
+from ..timeouts import Deadline
 from .files import files
 
 
@@ -43,7 +46,14 @@ def anchors(path):
     return names
 
 
-def check(root):
+def check(root, *, timeout=None):
+    if timeout:
+        # Отдельный процесс позволяет прервать и чтение, и поиск по строке на любой ОС.
+        command = [sys.executable, "-B", "-E", "-X", "utf8", "-m", __name__, str(root.resolve())]
+        result = Deadline("links", timeout).run(command, cwd=PROJECT, capture_output=True, encoding="utf-8")
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or f"Python завершился с кодом {result.returncode}")
+        return result.stdout.strip()
     count = 0
     cache = {}
     found = False
@@ -71,3 +81,10 @@ def check(root):
     if not found:
         raise ValueError("Нет документов Markdown")
     return f"{count} ссылок"
+
+
+if __name__ == "__main__":
+    try:
+        print(check(Path(sys.argv[1])))
+    except Exception as exc:
+        sys.exit(str(exc) or type(exc).__name__)

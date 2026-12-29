@@ -16,6 +16,7 @@ npm ci --ignore-scripts --no-audit --no-fund
 npm run --silent contracts -- --root tools/contracts/examples/dispatch
 npm run --silent contracts -- --list-stages
 npm run --silent contracts -- --root tools/contracts/examples/approval --strong
+python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --stage impact --target Parcel.Label.id
 npm run validate -- --root tools/validators/examples/inventory --suite suite.json --check typespec
 ```
 
@@ -29,6 +30,9 @@ npm run validate -- --root tools/validators/examples/inventory --suite suite.jso
 В [руководстве по проектированию](docs/contracts/design/README.md) собраны семь видов
 анализа модели. Каждый доступен [отдельно](docs/contracts/cli/stages.md) и в составе
 [строгой проверки](docs/contracts/cli/strong.md).
+В [общем CLI](docs/contracts/cli/validator.md) и Node.js можно один раз
+[подготовить модель и графы](docs/contracts/cli/cache.md) через `--prepare FILE`,
+затем запускать отдельные этапы с `--prepared FILE --stage NAME`.
 
 В [примере магазина](tools/validators/examples/inventory/suite.json) количество ограничено
 диапазоном от 1 до 99. Если поднять верхнюю границу до 100, компиляция пройдёт.
@@ -43,7 +47,7 @@ python3 tools/validators/validate.py --root /path/to/project --entry src/catalog
 python3 tools/validators/validate.py --root /path/to/project --suite testdata/suite.json --format json
 ```
 
-Без набора запускается стандартная проверка найденных TypeSpec и Structurizr DSL.
+Без набора и явного выбора проверяются найденные TypeSpec и Structurizr DSL.
 Путь к дополнительным проверкам передаётся явно. Ссылки Markdown проверяются
 по запросу `--check links` или через `"links": true` в наборе.
 
@@ -56,6 +60,7 @@ python3 tools/validators/validate.py --root /path/to/project --suite testdata/su
 | Архитектуру | Узлы, ограничения связей, состав компонентов и допустимость циклов |
 
 - [Формат данных](docs/inputs.md) описывает все поля, примеры и ограничения.
+- [Тайм-ауты](docs/timeouts.md) ограничивают время отдельных проверок и фаз контрактов.
 - [Запуск и установка](tools/validators/README.md) описывает CLI, Structurizr, коды завершения и тесты.
 - [AGENTS.md](AGENTS.md) задаёт порядок согласования работ.
 

@@ -2,19 +2,21 @@
 import graphlib
 import json
 import re
-import subprocess
 import tempfile
 from pathlib import Path
 
 from ..runtime import structurizr_war
+from ..timeouts import Deadline, checked
 from .files import entries, files, local_file
 
 
-def sources(root, workspace, relationships=None):
+def sources(root, workspace, relationships=None, *, deadline=None):
     seen = set()
     allowed = local_file(root, relationships) if relationships else None
     pending = [(workspace, False)]
     while pending:
+        if deadline:
+            deadline.remaining()
         path, include = pending.pop()
         if include:
             path = path.resolve()
@@ -32,7 +34,7 @@ def sources(root, workspace, relationships=None):
         # Закрываем файл до обработки дочернего, сохраняя порядок подключений и ошибок.
         children = []
         with path.open(encoding="utf-8-sig") as source:
-            for number, line in enumerate(source, 1):
+            for number, line in enumerate(checked(source, deadline), 1):
                 line = line.strip()
                 if line.startswith(("//", "#")):
                     continue
@@ -46,12 +48,13 @@ def sources(root, workspace, relationships=None):
     return seen
 
 
-def export(root, workspace):
+def export(root, workspace, *, deadline=None):
+    deadline = deadline or Deadline("structurizr")
     war = structurizr_war()
     with tempfile.TemporaryDirectory() as temp:
         for args in (["validate"], ["export", "-f", "json", "-o", temp]):
             command = ["java", "-jar", str(war), *args, "-w", str(workspace)]
-            run = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=120)
+            run = deadline.run(command, cwd=root, capture_output=True, text=True, default=120)
             if run.returncode:
                 raise ValueError(f"Structurizr {args[0]} — {workspace}\n{run.stdout}{run.stderr}")
         outputs = list(Path(temp).glob("*.json"))
@@ -81,10 +84,10 @@ def elements(model):
         stack.append(children(entry[1]))
 
 
-def inspect(model, rules):
+def inspect(model, rules, *, deadline=None):
     ids, actual = {}, set()
     count = 0
-    for kind, item in elements(model):
+    for kind, item in checked(elements(model), deadline):
         name = item.get("properties", {}).get("structurizr.dsl.identifier", item["id"])
         ids[item["id"]] = name
         if kind == "containers":
@@ -102,19 +105,19 @@ def inspect(model, rules):
         if diff:
             raise ValueError("Расхождение компонентов — " + ", ".join(sorted(diff)))
     nodes = rules.get("nodes", {})
-    for _, item in elements(model):
+    for _, item in checked(elements(model), deadline):
         source = ids[item["id"]]
         rule = nodes.get(source, {})
         if "group" in rule and item.get("group") != rule["group"]:
             raise ValueError(f"{source} вне группы {rule['group']}")
-        for rel in item.get("relationships", []):
+        for rel in checked(item.get("relationships", []), deadline):
             target = ids[rel["destinationId"]]
             if not graph[source]:
                 graph[source] = set()
             graph[source].add(target)
             if "technology" in rule and rel.get("technology") != rule["technology"]:
                 raise ValueError(f"{source} -> {target} — требуется {rule['technology']}")
-    for source, rule in nodes.items():
+    for source, rule in checked(nodes.items(), deadline):
         required = {source, *rule.get("only", []), *rule.get("forbid", [])}
         missing = {name for name in required if name not in graph}
         if missing:
@@ -132,17 +135,20 @@ def inspect(model, rules):
     return sum(map(len, graph.values()))
 
 
-def check(root, options):
-    paths = list(files(root, ".dsl"))
-    points = entries(root, ".dsl", options.get("entries"), sources=paths)
+def check(root, options, *, timeout=None):
+    deadline = Deadline("structurizr", timeout)
+    paths = list(files(root, ".dsl", deadline=deadline))
+    points = entries(root, ".dsl", options.get("entries"), sources=paths, deadline=deadline)
     loaded = set()
     edges = 0
     for workspace in points:
         if options.get("allSources") or options.get("relationshipsIn"):
-            loaded.update(sources(root, workspace, options.get("relationshipsIn")))
-        edges += inspect(export(root, workspace), options)
+            loaded.update(sources(root, workspace, options.get("relationshipsIn"), deadline=deadline))
+        model = export(root, workspace, deadline=deadline)
+        edges += inspect(model, options, deadline=deadline)
     if options.get("allSources"):
         missing = set(paths) - loaded
         if missing:
             raise ValueError(f"Не подключён {min(missing)}")
+    deadline.remaining()
     return f"моделей {len(points)}, связей {edges}" + (f", DSL-файлов {len(loaded)}" if loaded else "")

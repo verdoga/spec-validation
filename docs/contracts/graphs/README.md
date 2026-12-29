@@ -20,7 +20,8 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch --stag
 Все три графа спецификации — ориентированные мультиграфы Graphology. Операции в них
 связаны по одному и тому же полному имени. Один узел может иметь несколько рёбер
 к одной цели с разными условиями и исходами. Графы в JSON получены через `export()`.
-Загрузить их обратно можно через `MultiDirectedGraph.from`.
+Загрузить их в Graphology можно через `MultiDirectedGraph.from`.
+Для повторного запуска валидатора сохраните [модель вместе с графами](../cli/cache.md).
 
 ```js
 import { MultiDirectedGraph } from "graphology";

@@ -55,7 +55,7 @@ echo '495443517dc2186087c32c2eb6d762a9a265c8deabe509b072d49bea8d3049a4  .tools/s
 ```
 
 Docker не нужен при проверке. Для каждой точки входа инструмент запускает
-`validate` и `export -f json`. Для каждой команды Java действует тайм-аут 120 секунд.
+`validate` и `export -f json`. По умолчанию на каждую команду Java отводится 120 секунд.
 
 ## Параметры CLI
 
@@ -63,19 +63,27 @@ Docker не нужен при проверке. Для каждой точки �
 |---|---|
 | `--root DIR` | Корень проверяемого проекта, обязателен при запуске проверок. Относительный путь отсчитывается от текущего каталога. |
 | `--suite PATH` | [JSON-набор](../../docs/inputs.md) относительно `--root` или по абсолютному пути. |
-| `--entry PATH` | Относительный путь к точке входа `.tsp` или `.dsl` без набора. Можно повторять. |
-| `--check NAME` | Выбор `typespec`, `contracts`, `structurizr`, `links`. Можно повторять. При использовании набора выбирает только его разделы. |
+| `--entry PATH` | Путь к точке входа `.tsp` или `.dsl` от корня. Можно повторять. Совместим с набором для отдельного этапа или подготовки. |
+| `--check NAME` | Выбор проверок верхнего уровня `typespec`, `contracts`, `structurizr`, `links`. Можно повторять. |
+| `--stage NAME` | [Один этап контрактов](../../docs/contracts/cli/validator.md) и его зависимости. |
+| `--feature PATTERN` | Выбор сценариев Gherkin от корня. Маску можно повторять для разных файлов. |
+| `--prepare FILE` | Сохранение [модели и трёх графов](../../docs/contracts/cli/cache.md) после успешного `check`. |
+| `--prepared FILE` | Повторный анализ на подготовленной модели. |
+| `--clear-cache FILE` | [Удаление одного файла кеша](../../docs/contracts/cli/cache-validity.md) для указанного `--root`. |
+| `--timeout NAME=SECONDS` | [Время проверки или фазы](../../docs/timeouts.md) в секундах. Можно повторять с разными именами. |
 | `--format json` | Структурированный отчёт в stdout. По умолчанию успехи идут в stdout, ошибки в stderr. |
 | `--list` | Список проверок без обращения к проекту. |
 | `--list-stages` | Доступные [этапы контрактов](../../docs/contracts/cli/stages.md) и примеры команд. |
+| `--vocabulary` | [Словарь шагов Gherkin](../../docs/contracts/gherkin/vocabulary.md) без запуска анализа. |
 | `--strong` | [Строгий режим](../../docs/contracts/cli/strong.md) и все проверки переданного набора. |
 | `--require-formalization` | [Требование правил поведения](../../docs/contracts/cli/formalization.md) у операций. Совместимо с `--strong`. |
 | `--spec-only` | Проверка контрактов без Gherkin на этапах с необязательными сценариями, кроме `strong`. |
 | `--help` | Справка. |
 
-Без `--suite` и `--entry` инструмент обнаруживает `main.tsp` в произвольных каталогах.
-Если таких файлов нет, он компилирует каждый `.tsp` отдельно. Для DSL ищет строки
-с объявлением `workspace`. Для неоднозначной структуры укажите точки входа явно.
+Без явного выбора входов инструмент ищет `main.tsp` в произвольных каталогах.
+Если таких файлов нет, он выбирает все `.tsp`. Проверка `typespec` компилирует
+каждый вход отдельно, `contracts` использует общую модель. Для DSL инструмент
+ищет строки с объявлением `workspace`. Для неоднозначной структуры укажите точки входа явно.
 При обходе пропускаются символические ссылки, `.git`, `.hg`, `.svn`, `.venv`,
 `__pycache__`, `node_modules` и `.tools`.
 
@@ -83,16 +91,16 @@ Docker не нужен при проверке. Для каждой точки �
 python3 tools/validators/validate.py --root tools/validators/examples/inventory --suite suite.json
 python3 tools/validators/validate.py --root tools/validators/examples/inventory --entry store.dsl
 python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --suite suite.json
+python3 tools/validators/validate.py --root tools/contracts/examples/dispatch --stage graphs --format json
 python3 tools/validators/validate.py --root . --check links --format json
 ```
 
-Проверка `contracts` запускается по `--check contracts`, `--strong`,
-`--require-formalization`, `--spec-only` или через
-[раздел набора](../../docs/contracts/cli/suite.md). Для неё в JSON-результате
-есть поле `report` с графами при запросе, диагностикой, покрытием
-и [сводкой мутаций](../../docs/contracts/mutations/README.md).
-Вызов без набора и без явного выбора сохраняет стандартный порядок.
-Для отдельных стадий есть [CLI Node.js](../../docs/contracts/cli/README.md).
+Для `contracts` доступны [параметры анализа](../../docs/contracts/cli/README.md)
+`--graphs`, `--target`, `--depth`, `--exploration-budget`, `--threshold`,
+`--mutation-kind` и `--mutation-budget`. [Правила выбора с набором](../../docs/contracts/cli/validator.md)
+показывают, как выполнить один этап или усилить весь набор через `--strong`.
+Параметры `--require-formalization` и `--spec-only` также включают `contracts`.
+Без набора и без явного выбора сохраняется стандартный порядок.
 
 ## Результат
 
@@ -103,7 +111,10 @@ python3 tools/validators/validate.py --root . --check links --format json
 | `2` | Некорректные аргументы, корень проекта или входные данные. |
 
 В отчёте `ok` даёт общий результат. Каждый элемент `results` содержит `id`, `ok`
-и `message`. При ошибке загрузки набора возвращаются `ok: false` и `error`.
+и `message`. У `contracts` в поле [`report`](../../docs/contracts/cli/report.md)
+есть диагностика, покрытие, [сводка мутаций](../../docs/contracts/mutations/README.md)
+и по запросу графы. При неверном наборе возвращаются `ok: false` и `error`. Если истекло время
+проверки схемы, в `results` будет [ошибка `TIMEOUT`](../../docs/timeouts.md) с `id: "schema"`.
 Синтаксические ошибки аргументов выводит стандартный парсер CLI в stderr.
 Прямой запуск Python удобен для машинного чтения. При запуске через npm
 используйте `npm run --silent validate -- …`.
@@ -127,6 +138,7 @@ python3 tools/validators/validate.py --root . --check links --format json
 используют временные копии [примера](examples/inventory/).
 
 - [cli.py](spec_validation/cli.py) выбирает проверки и собирает отчёт.
+- [contract_options.py](spec_validation/contract_options.py) объединяет настройки этапа из CLI и набора.
 - [suite.py](spec_validation/suite.py) читает набор и загружает связанные файлы.
 - [schemas/](spec_validation/schemas/) содержит схемы версии 1.
 - [checks/](spec_validation/checks/) содержит проверки и адаптеры компиляторов.

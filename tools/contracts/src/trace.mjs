@@ -40,11 +40,12 @@ function params(step, { fields, required }, { values, index, unavailable, cache 
     if (item.ref) {
       const record = argumentReference(item.ref, parent, values, index, stop, unavailable);
       if (record.error) stop('INVALID_REFERENCE', record.error);
-      if (!index.accepts(field.type, record.type)) {
-        stop('TYPE_MISMATCH', key + ' ожидает ' + field.type + ', передано ' + record.type);
+      const type = index.referenceType(field.type, record);
+      if (!type) {
+        stop('TYPE_MISMATCH', key + ' ожидает ' + field.type + ', передано ' + (record.alternatives?.join(' | ') ?? record.type));
       }
       value = record.value;
-      metadata[key] = { type: record.type, origin: record.origin };
+      metadata[key] = { type, origin: record.origin };
     } else metadata[key] = { type: field.type };
     if (value !== undefined) {
       // Повторные ссылки на одни данные в рамках сценария. Ограничения

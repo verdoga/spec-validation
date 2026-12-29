@@ -12,23 +12,7 @@ export function inputElements(rule, call) {
     collectionExpr(forEach)?.path === 'arg.' + parameterName(source) + projection(options);
 }
 
-function projectedType(type, field, types, properties) {
-  if (field === undefined) return type;
-  if (!validPath(field)) return;
-  const path = field.split('.');
-  if (path.length > 64) return;
-  for (const name of path) {
-    const def = types.get(type);
-    if (def?.kind === 'Array' || def?.kind === 'Tuple') {
-      if (!/^(0|[1-9]\d*)$/.test(name) || Number(name) >= 0xffffffff) return;
-      type = def.elements?.[name] ?? def.element;
-    } else type = properties(type).get(name)?.type ?? (def?.kind === 'Record' ? def.element : undefined);
-    if (!type) return;
-  }
-  return type;
-}
-
-export function checkParentFlow(rule, { ops, lookup, types, properties, accepts, report, link }) {
+export function checkParentFlow(rule, { ops, lookup, flowTypes, accepts, report, link }) {
   const { kind, owner, args } = rule;
   const [a, b, c, options = {}] = args;
   const input = kind === 'inputFlow', name = input ? b : a;
@@ -37,11 +21,12 @@ export function checkParentFlow(rule, { ops, lookup, types, properties, accepts,
   const fail = (code, message) => report(rule, 'flow.' + code, message);
   if (!parent || !child) return fail('site', 'Неизвестный шаг ' + name);
   const parameter = (op, key) => op.parameters.find(p => op.id + '::parameters.' + p.name === key);
-  let provided, expected, each = false;
+  let provided, expected, optional, each = false;
   if (input) {
     const source = parameter(parent, a), target = parameter(child, c);
     if (!source || !target) return fail('parameter', 'Проверьте параметры родителя и шага ' + name);
     provided = source.type;
+    optional = source.optional;
     expected = target.type;
     each = inputElements(rule, call);
     if (options.each !== undefined && typeof options.each !== 'boolean') {
@@ -64,14 +49,15 @@ export function checkParentFlow(rule, { ops, lookup, types, properties, accepts,
     expected = c;
   }
   const field = options.field;
-  provided = projectedType(provided, field, types, properties);
-  if (!provided) return fail('field', 'Неизвестный путь ' + field);
-  if (each) {
-    const array = types.get(provided);
-    if (array?.kind !== 'Array') return fail('type', 'Для each нужен массив');
-    provided = array.element;
+  if (field !== undefined && (!validPath(field) || field.split('.').length > 64)) {
+    return fail('field', 'Неизвестный путь ' + field);
   }
-  if (!accepts(expected, provided)) return fail('type', 'Нельзя передать ' + provided + ' в ' + expected);
+  const sources = flowTypes(provided, field, { parent: true, each, optional });
+  if (!sources) return fail('field', 'Неизвестный или необязательный путь ' + field);
+  if (!sources.length) return fail('type', 'Для each нужен массив');
+  if (!sources.every(id => accepts(expected, id))) {
+    return fail('type', 'Нельзя передать ' + sources.join(' | ') + ' в ' + expected);
+  }
   link(name, input
     ? { origin: a, target: c, producer: owner, consumer: child.id, field, each }
     : { origin: child.id + '::result:' + b, target: owner + '::result:' + c, producer: child.id,

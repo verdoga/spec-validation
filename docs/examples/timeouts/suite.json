@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "contracts": {
+    "strong": true,
+    "requireFormalization": true
+  },
+  "timeouts": {
+    "contracts": 600,
+    "compile": 45,
+    "mutations": 120,
+    "exploration": 180
+  }
+}

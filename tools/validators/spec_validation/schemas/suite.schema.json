@@ -4,9 +4,23 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["version"],
-  "minProperties": 2,
+  "anyOf": [
+    {"required": ["typespec"]}, {"required": ["contracts"]},
+    {"required": ["structurizr"]}, {"required": ["links"]}
+  ],
   "properties": {
     "version": { "const": 1 },
+    "timeouts": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": {"enum": [
+        "schema", "typespec", "structurizr", "links", "contracts",
+        "input", "cache", "compile", "check", "graphs", "formalization", "scenarios", "sensitivity",
+        "mutations", "boundaries", "termination", "exploration", "impact", "complexity",
+        "minimize", "quality", "gherkin", "coverage", "reachability", "counterexamples",
+        "structural", "data", "behavior"
+      ]},
+      "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 2147483}
+    },
     "links": { "const": true },
     "contracts": {
       "type": "object",
