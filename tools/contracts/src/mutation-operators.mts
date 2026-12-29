@@ -1,7 +1,7 @@
 import { predicate } from './coverage.mjs';
 import { validateCondition } from './conditions.mjs';
 import { replayChange } from './trace-relations.mjs';
-import { collectionSources, repeating } from './iterations.mjs';
+import { collectionSources, repeating, sequencePath, type CallOptions } from './iterations.mjs';
 import { inputElements, parameterName, parentFlow } from './parent-flow.mjs';
 import type { Operation, Parameter, Rule, Spec } from './model.mjs';
 import type { Replay } from './scenario-model.mjs';
@@ -27,7 +27,6 @@ export interface MutationPlan extends Replay, Omit<Modification, 'args'> {
 
 type Operations = ReadonlyMap<string, Operation>;
 type Edge = [from: string, to: string];
-interface CallOptions { forEach?: unknown; count?: number; after?: string; on?: string }
 interface CallRule extends Rule {
   kind: 'call';
   args: [site: string, operation: string, options?: CallOptions, when?: unknown];
@@ -78,7 +77,7 @@ function dependencies(group: Rule[]): Dependencies {
     if (!byOperation.has(op)) byOperation.set(op, []);
     byOperation.get(op)!.push(name);
   }
-  const parallel: Edge[] = [];
+  const parallel: Edge[] = [], choices: Rule[] = [];
   function add(from: string, to: string, rule?: Rule) {
     links.get(from)?.push({ to, rule });
   }
@@ -90,6 +89,10 @@ function dependencies(group: Rule[]): Dependencies {
         // Обращение after не меняет источник массива.
         for (const site of collectionSources(options.forEach, key => links.has(key))) add(site, name);
       }
+      if (options?.sequence !== undefined) {
+        const source = sequencePath(options.sequence, key => links.has(key));
+        if (source?.name) add(source.name, name);
+      }
       continue;
     }
     const [a, b, c] = rule.args;
@@ -98,26 +101,46 @@ function dependencies(group: Rule[]): Dependencies {
     add(a, c, rule);
     if (rule.kind !== 'derive') continue;
     const possible = byOperation.get(rule.args[4]) ?? [];
-    if (possible.length > 3) continue; // Исключаем не более двух мест.
-    const via = possible.filter(name => name !== a && name !== c);
-    if (via.length === 1) {
+    // Два места могут быть концами потока. Не копируем весь список
+    // вызовов преобразователя для каждого правила с несколькими вариантами.
+    const via = possible.length > 3 ? possible : possible.filter(name => name !== a && name !== c);
+    if (via.length > 1) choices.push(rule);
+    else if (via.length === 1) {
       add(a, via[0], rule);
       add(via[0], c, rule);
     }
   }
 
+  // Для всех кандидатов одного @derive достаточно двух обходов, даже
+  // если для преобразователя объявлены тысячи мест вызова.
+  const incoming: typeof links = new Map();
+  if (choices.length) for (const [from, outgoing] of links) for (const { to, rule } of outgoing) {
+    if (!incoming.has(to)) incoming.set(to, []);
+    incoming.get(to)!.push({ to: from, rule });
+  }
   function allows(excluded: Rule, edges: Edge[]) {
-    const reaches = (start: string, end: string) => {
+    const reachable = (start: string, reverse: boolean, end?: string) => {
+      const graph = reverse ? incoming : links;
       const seen = new Set([start]);
       for (const current of seen) {
-        if (current === end) return true;
-        for (const { to, rule } of links.get(current) ?? []) if (rule !== excluded) seen.add(to);
-        for (const [from, to] of edges) if (from === current) seen.add(to);
+        if (current === end) break;
+        for (const { to, rule } of graph.get(current) ?? []) if (rule !== excluded) seen.add(to);
+        for (const [from, to] of edges) if ((reverse ? to : from) === current) seen.add(reverse ? from : to);
       }
-      return false;
+      return seen;
     };
-    return !edges.some(([a, b]) => reaches(b, a)) &&
-      !parallel.some(([a, b]) => reaches(a, b) || reaches(b, a));
+    const reaches = (start: string, end: string) => reachable(start, false, end).has(end);
+    if (edges.some(([a, b]) => reaches(b, a)) ||
+        parallel.some(([a, b]) => reaches(a, b) || reaches(b, a))) return false;
+    // Как и в analyzeSpec, достаточно одного места между концами @derive.
+    // Для заменяемого потока вызывающий код уже выбрал конкретное место.
+    for (const rule of choices) {
+      if (rule === excluded) continue;
+      const [from, , to, , via] = rule.args;
+      const before = reachable(from, true), after = reachable(to, false);
+      if (!byOperation.get(via)!.some(site => !before.has(site) && !after.has(site))) return false;
+    }
+    return true;
   }
   return { calls, allows, sites, byOperation };
 }
@@ -165,7 +188,8 @@ function substituteParent(rule: Rule, order: Dependencies, ops: Operations): Mod
     for (const { args: [site, operation, repeat] } of order.calls) {
       if (site === before || !ops.get(operation)?.returns.includes(outcome)) continue;
       if (options?.index === undefined && repeating(repeat)) continue;
-      if (repeat?.forEach === undefined && (options?.index ?? 0) >= (repeat?.count ?? 1)) continue;
+      if (repeat?.forEach === undefined && repeat?.sequence === undefined &&
+          (options?.index ?? 0) >= (repeat?.count ?? 1)) continue;
       return change(site);
     }
   }
@@ -220,7 +244,9 @@ function change(kind: MutationKind, rule: Rule, ops: Operations, alternatives: A
     default: {
       if (!isCall(rule)) break;
       const [site, , options = {}] = rule.args;
-      const before = options.forEach ? { length: options.forEach } : options.count ?? 1;
+      const { sequence, key, forEach, stopOn } = options;
+      const before = sequence !== undefined ? { sequence, key }
+        : forEach ? { length: forEach, ...(stopOn !== undefined && { stopOn }) } : options.count ?? 1;
       if (kind === 'removeCall') return { metric: 'calls', before, after: 0 };
       if (kind === 'changeCount') {
         if (before === Number.MAX_SAFE_INTEGER) {

@@ -1,22 +1,28 @@
 import { isDeepStrictEqual as equal } from 'node:util';
 import { evaluateExpression } from './conditions.mjs';
 import { budget, read, unknown } from './expression-values.mjs';
-import { collectionSources, repeating } from './iterations.mjs';
+import { collectionExpr, collectionSources, repeating, stopOutcomes, type CallOptions } from './iterations.mjs';
 import { sameFixtureTypes } from './fixture-values.mjs';
 
 import type { Rule } from './model.mjs';
 import type { Call, Hit, Site, Stop } from './scenario-model.mjs';
 
-interface CallOptions {
-  forEach?: unknown;
-  count?: number;
-  parameter?: string;
-  after?: string;
-  on?: string;
-}
-
 const optionsOf = (site?: Site): CallOptions => site?.rule.args[2] ?? {};
 const selected = (site?: Site, on?: string) => (on === undefined ? site?.all : site?.outcomes.get(on)) ?? [];
+
+export function firstStop(site: Site) {
+  let first: Call | undefined;
+  for (const outcome of stopOutcomes(optionsOf(site))) {
+    const candidate = site.outcomes.get(outcome)?.[0];
+    if (candidate && (!first || candidate.context.index < first.context.index)) first = candidate;
+  }
+  return first;
+}
+
+export function sameElement(value: unknown, item: unknown) {
+  const meter = budget(), data = meter.equal(value, item);
+  return data === true ? sameFixtureTypes(value, item, meter.spend) ?? unknown : data;
+}
 
 // Если последующий шаг проходит тот же массив, отбор по исходу оставляет
 // исходные позиции элементов. Правила могут быть объявлены в любом порядке.
@@ -26,7 +32,7 @@ export function positions(sites: ReadonlyMap<string, Site>, site: Site) {
     seen.add(site);
     const { forEach, after } = optionsOf(site);
     const before = after !== undefined ? sites.get(after) : undefined;
-    if (!before || !equal(forEach, optionsOf(before).forEach)) break;
+    if (!before || !equal(collectionExpr(forEach), collectionExpr(optionsOf(before).forEach))) break;
     stack.push(site);
     site = before;
   }
@@ -34,7 +40,9 @@ export function positions(sites: ReadonlyMap<string, Site>, site: Site) {
     const before = site;
     site = stack.pop()!;
     const { on } = optionsOf(site);
-    site.positions = on === undefined ? before.positions : selected(before, on).map(c => {
+    // Даже без on после stopOn остаются только достигнутые позиции.
+    const inherit = on === undefined && optionsOf(before).stopOn === undefined;
+    site.positions = inherit ? before.positions : selected(before, on).map(c => {
       const index = c.context.iteration!.index;
       return before.positions ? before.positions[index] : index;
     });
@@ -69,27 +77,31 @@ function collection(call: Call, site: Site, stop: Stop): unknown[] {
   return indices ? indices.map(i => items[i]) : items;
 }
 
-export function checkCall(rule: Rule, call: Call, enabled: boolean, hit: Hit, stop: Stop,
-    emptyIterations: Set<string>, change?: string) {
+export function activeCall(rule: Rule, call: Call, enabled: boolean, stop: Stop) {
+  const name: string = rule.args[0], { after, on }: CallOptions = rule.args[2] ?? {};
+  if (after) enabled &&= selected(call.sites!.get(after), on).length !== 0;
+  const first = call.sites!.get(name)!.all[0];
+  if (!enabled && first) stop('CALL_FORBIDDEN', 'Условие вызова не выполнено ' + name, first.step, rule);
+  return enabled;
+}
+
+export function checkCall(rule: Rule, call: Call, hit: Hit, stop: Stop,
+    emptyIterations: Set<string>, change?: string, sequenceCount?: number) {
   const name: string = rule.args[0], options: CallOptions = rule.args[2] ?? {};
   const sites = call.sites!, site = sites.get(name)!, instances = site.all;
   const before = options.after !== undefined ? sites.get(options.after) : undefined;
   const predecessors = selected(before, options.on);
-  if (options.after) enabled &&= predecessors.length !== 0;
-  if (!enabled) {
-    if (instances.length) stop('CALL_FORBIDDEN', 'Условие вызова не выполнено ' + name, instances[0].step, rule);
-    return;
-  }
   const items = options.forEach === undefined ? undefined : collection(call, site, stop);
   const parameter = options.parameter?.split('::parameters.').at(-1);
   if (change === 'removeCall' && instances.length) {
     stop('CALL_FORBIDDEN', 'Шаг исключён из выполнения ' + name, instances[0].step, rule);
   }
-  const count = change === 'removeCall' ? 0
-    : (items?.length ?? options.count ?? 1) + (change === 'changeCount' ? 1 : 0);
+  const last = items && options.stopOn !== undefined ? firstStop(site)?.context.iteration : undefined;
+  const required = sequenceCount ?? (items ? Math.min(items.length, last ? last.index + 1 : Infinity) : options.count ?? 1);
+  const count = change === 'removeCall' ? 0 : required + (change === 'changeCount' ? 1 : 0);
   if (instances.length !== count) stop('CALL_COUNT',
     'Шаг ' + name + ' ожидался ' + count + ' раз, встретился ' + instances.length, call.step, rule);
-  if (items?.length === 0) emptyIterations.add(rule.id);
+  if (required === 0) emptyIterations.add(rule.id);
   const paired = repeating(options) && repeating(optionsOf(before));
   const reverse = change === 'reverseOrder';
   for (const [i, step] of instances.entries()) {
@@ -97,10 +109,8 @@ export function checkCall(rule: Rule, call: Call, enabled: boolean, hit: Hit, st
       if (parameter === undefined || !Object.hasOwn(step.context.arg, parameter)) {
         stop('CALL_ELEMENT', 'Не передан параметр ' + parameter, step.step, rule);
       }
-      const value = step.context.arg[parameter], meter = budget();
-      const data = meter.equal(value, items[i]);
-      const same = data === true ? sameFixtureTypes(value, items[i], meter.spend) : data;
-      if (same === unknown || same === undefined) {
+      const same = sameElement(step.context.arg[parameter], items[i]);
+      if (same === unknown) {
         stop('CONDITION_UNKNOWN', 'Недостаточно данных или превышен лимит сравнения ' + parameter, step.step, rule);
       }
       if (!same) stop('CALL_ELEMENT', 'Шаг ' + name + ' ожидает элемент ' + i, step.step, rule);

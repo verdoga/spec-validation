@@ -42,8 +42,8 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage i
 - Автопоиск выбирает все `main.tsp`, при их отсутствии все `.tsp`, и все
   `.feature`. Обход пропускает символические ссылки, `.git`, `.hg`, `.svn`,
   `.venv`, `__pycache__`, `node_modules` и `.tools`.
-- `--spec-only` доступен на этапах `all`, `impact`, `boundaries`,
-  `reachability` и `counterexamples` без `--feature`. Для строгой проверки
+- `--spec-only` доступен на этапах `all`, `impact`, `dataflow`, `resources`, `system`,
+  `completeness`, `boundaries`, `reachability` и `counterexamples` без `--feature`. Для строгой проверки
   без сценариев используйте `--skip gherkin`.
 - `--graphs` добавляет [экспорты графов](../graphs/README.md). В `spec-contracts`
   этот флаг и графовые этапы выбирают JSON. Формат можно задать явно

@@ -66,6 +66,7 @@ op run(quantity: int32): void;
 | Проверить изменение данных или их сохранность при отказе | [`@snapshot`, `@atomic`](snapshots.md) |
 | Проверить значение модели, свойства или параметра | [`@invariant`](invariants.md), [наследование и выбор полей](owners.md), [пересечения](intersections.md) |
 | Указать, кто, кого и когда вызывает | [`@call`, `@forbids`](calls.md), [кратность и `forEach`](iterations.md) |
+| Проверить порядок разных действий, остановку, паузу и журнал | [Общий план `sequence`](sequence.md) |
 | Проследить происхождение данных | [`@flow`, `@derive`](calls.md), [`@inputFlow`, `@returnFlow`](parent-flow.md) |
 | Описать ресурсы, события, сроки и параллельность | [Дополнительные связи](effects.md) |
 | Обосновать исключение из оценки | [`@formalizationException`](formalization.md) |

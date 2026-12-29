@@ -58,7 +58,10 @@ function projection(roots: Node[], direct: boolean): Projection {
         if (!direct) for (const rule of node.context) mark(rules, rule, part);
       }
       if (direct) continue;
-      if (node.rule) mark(rules, node.rule, part);
+      if (node.rule) {
+        mark(rules, node.rule, part);
+        for (const item of node.observations) mark(scenarios, item, part);
+      }
       for (const arc of node.edges!) if (arc.rule) mark(rules, arc.rule, part);
     }
     parents.push([...previous]);

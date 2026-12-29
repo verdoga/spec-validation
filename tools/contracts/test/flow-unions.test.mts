@@ -166,6 +166,68 @@ test('правило общего поля действует и при пере
   }
 });
 
+test('@inputFlow без field проверяет все варианты аргумента, в том числе при цикле', async t => {
+  const transfer = (name: string, type: string) => `
+    @call(Site.write, write)
+    @inputFlow(${name}::parameters.key, Site.write, write::parameters.name)
+    op ${name}(key:${type}):void;`;
+  const root = await fixture(t, `
+    union Codes { Codes, "a", "b" }
+    union Empty {}
+    union Cycle { Cycle }
+    op write(name:string):void;
+    ${transfer('send', '"a" | "b"')}
+    ${transfer('recursive', 'Codes')}
+    ${transfer('mixed', '"a" | int32')}
+    ${transfer('nullable', '"a" | null')}
+    ${transfer('empty', 'Empty')}
+    ${transfer('cycle', 'Cycle')}`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  const { diagnostics } = analyzeSpec(ir);
+  assert.deepEqual(diagnostics.map(d => [d.code, d.owner]), ['mixed', 'nullable', 'empty', 'cycle']
+    .map(name => ['flow.type', 'Mail.' + name]));
+  for (const d of diagnostics) {
+    const rule = ir.rules.find(r => r.owner === d.owner && r.kind === 'inputFlow')!;
+    assert.deepEqual([d.rule, d.source], [rule.id, rule.source]);
+  }
+  const body = (op: string, value: string) => `When I call Mail.${op}(key="${value}") as p
+    And I call Mail.write(name=$p::arg.key) as w at p.Mail.Site.write
+    Then p is void`;
+  for (const op of ['send', 'recursive']) for (const value of ['a', 'b']) {
+    assert.equal(run(ir, body(op, value)).hits.flows.length, 1);
+  }
+  run(ir, body('send', 'a').replace('$p::arg.key', '"a"'), 'FLOW_ORIGIN');
+  for (const op of ['mixed', 'nullable']) run(ir, body(op, 'a'), 'TYPE_MISMATCH');
+});
+
+test('each и forEach без field проверяют элементы всех массивов объединения', async t => {
+  const root = await fixture(t, `
+    alias Batch = "a"[] | "b"[];
+    op write(name:string):void;
+    @call(Site.write, write, {count:2})
+    @inputFlow(send::parameters.keys, Site.write, write::parameters.name, {each:true})
+    op send(keys:Batch):void;
+    @call(Site.write, write, {forEach:"arg.keys", parameter:write::parameters.name})
+    @inputFlow(copy::parameters.keys, Site.write, write::parameters.name)
+    op copy(keys:Batch):void;
+    @call(Site.write, write, {count:2})
+    @inputFlow(bad::parameters.keys, Site.write, write::parameters.name, {each:true})
+    op bad(keys:"a"[] | int32[]):void;`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => [d.code, d.owner]), [['flow.type', 'Mail.bad']]);
+  const body = (op: string) => `When I call Mail.${op}(keys=["a","a"]) as p
+    And I call Mail.write(name=$p::arg.keys.0) as x at p.Mail.Site.write
+    And I call Mail.write(name=$p::arg.keys.1) as y at p.Mail.Site.write
+    Then p is void`;
+  for (const op of ['send', 'copy']) {
+    assert.equal(run(ir, body(op)).hits.flows.length, 2);
+    run(ir, body(op).replace('keys.1', 'keys.0'), 'FLOW_ORIGIN');
+  }
+  run(ir, body('bad'), 'TYPE_MISMATCH');
+});
+
 test('при each совместимость нужна для всех типов элементов общего массива', async t => {
   const root = await fixture(t, `
     model Room { labels: string[]; }

@@ -1,8 +1,10 @@
 import { metrics } from "./coverage.mjs";
+import { strictTraceStages, traceAnalysisStages } from "./stages.mjs";
 import type { ProjectOptions } from "./pipeline-options.mjs";
 import type { ValidationReport } from "./validation-report.mjs";
 
-export const designFields = ["impact", "complexity", "boundaries", "termination", "reachability", "counterexamples", "minimize"] as const;
+export const designFields = [...traceAnalysisStages, "impact", "complexity", "boundaries", "termination",
+  "reachability", "counterexamples", "minimize"] as const;
 
 type Score = "sensitivity" | "mutations" | "boundaries";
 
@@ -29,11 +31,13 @@ export function qualityChecks(result: ValidationReport, {thresholds, strong}: Pi
   if (!strong) return;
   const warnings = diagnostics.filter(d => d.severity === "warning");
   if (warnings.length) error("STRONG_WARNING", "Предупреждений в строгом режиме — "+warnings.length);
-  for (const key of ["termination", "reachability", "counterexamples", "complexity", "impact"] as const) {
+  // Информационная оценка completeness не меняет результат строгой проверки.
+  for (const key of [...strictTraceStages, "termination", "reachability", "counterexamples", "complexity", "impact"] as const) {
     const section = result[key];
     if (!section) continue;
     const reason = "reason" in section ? section.reason : undefined;
-    if ((section.status === "partial" && reason !== "no-terminal") || ("truncated" in section && section.truncated)) {
+    if ((section.status === "partial" && reason !== "no-terminal") || ("truncated" in section && section.truncated) ||
+        (reason === "limit" && strictTraceStages.some(name => name === key))) {
       error("STRONG_INCOMPLETE", "Анализ завершён частично — "+key+" ("+(reason ?? "partial")+")");
     }
   }

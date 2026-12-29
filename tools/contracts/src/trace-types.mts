@@ -153,15 +153,19 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   // один раз. В том числе при кольце ссылок на само объединение.
   function expand(ids: string[], requireVariants = false) {
     const leaves: string[] = [], pending = new Set(ids);
+    let empty = false;
     for (const id of pending) {
       const item = types.get(id);
       if (item?.kind !== 'Union') leaves.push(id);
       else {
-        if (requireVariants && !item.variants.length) return { leaves: [], pending };
+        if (!item.variants.length) {
+          empty = true;
+          if (requireVariants) return { leaves: [], pending, empty };
+        }
         for (const child of item.variants) pending.add(child);
       }
     }
-    return { leaves, pending };
+    return { leaves, pending, empty };
   }
   function union(type: string) {
     if (!unions.has(type)) unions.set(type, expand([type]));
@@ -169,7 +173,19 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   }
   const variants = (type: string) => union(type).leaves;
 
+  // Передать объединение целиком можно только при совместимости всех
+  // вариантов. Пустое объединение или цикл без листьев не даёт значения.
+  function sourceTypes(type: string) {
+    if (types.get(type)?.kind !== 'Union') return [type];
+    const { leaves, empty } = union(type);
+    return empty ? [] : leaves;
+  }
+
   function accepts(expected: string, actual: string): boolean {
+    if (types.get(actual)?.kind === 'Union') {
+      const leaves = sourceTypes(actual);
+      return leaves.length > 0 && leaves.every(id => accepts(expected, id));
+    }
     if (expected === actual || expected === 'unknown') return true;
     const def = types.get(expected);
     if (def?.kind === 'Union') {
@@ -406,16 +422,17 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   }
 
   function flowTypes(type: string, field?: unknown, { parent, each, optional }: FlowOptions = {}) {
-    let sources = [type];
-    if (field !== undefined) {
+    let sources: string[];
+    if (field === undefined) sources = sourceTypes(type);
+    else {
       if (typeof field !== 'string' || !field.length) return;
       const path = walk({ type, origin: '' }, field.split('.'), parent ? 'parent' : 'flow');
       // Только чтение внутри объединения требует обязательного пути.
       // Объединение на конце раскрываем для проверки совместимости.
       if (!path.ids || path.throughUnion && (optional || path.optional)) return;
       sources = expand(path.ids, true).leaves;
-      if (!sources.length) return;
     }
+    if (!sources.length) return;
     if (!each) return sources;
     const arrays = sources.map(id => types.get(id));
     if (!arrays.every(t => t?.kind === 'Array')) return [];
@@ -439,7 +456,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
 
   function referenceType(expected: string, record: Pick<Binding, 'type' | 'alternatives'>) {
     if (accepts(expected, record.type)) return record.type;
-    if (record.alternatives?.every(id => accepts(expected, id))) return expected;
+    if (record.alternatives?.length && record.alternatives.every(id => accepts(expected, id))) return expected;
   }
 
   return { known, accepts, normalize, mismatch, project, flowTypes, referenceType, assignable, types, variants, properties };

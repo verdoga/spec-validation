@@ -1,6 +1,7 @@
 import { inspect } from './expression-check.mjs';
 import { projectionKey } from './expression-types.mjs';
 import { collectionExpr, repeating, sitePath } from './iterations.mjs';
+import { iterationPresence } from './iteration-presence.mjs';
 
 import type { ExpressionFailure, ExpressionInfo, ExpressionOptions, SkipPath } from './expression-model.mjs';
 import type { Operation, ReportRule, Rule } from './model.mjs';
@@ -33,6 +34,7 @@ export function checkIteration(rule: Rule, context: Context) {
   const input = target?.parameters.find(p => operation + '::parameters.' + p.name === parameter);
   if (!input) report(rule, 'call.parameter', 'В forEach нужен параметр вызываемой операции');
   const origins = new Map<string, Origin>(), cache = new Map<string, Schema | undefined>();
+  const presenceCache = new Map<string, Schema | undefined>();
   let bad: string | undefined, work = 100000;
 
   // Раскрываем объединения один раз на позицию пути, включая последнюю.
@@ -70,12 +72,12 @@ export function checkIteration(rule: Rule, context: Context) {
     return { ...item, outcome };
   }
 
-  function resolve(path: string, selector: string, outcome?: string): Schema | undefined {
+  function resolve(path: string, selector: string, outcome?: string, presence = false): Schema | undefined {
     const [root, first, ...tail] = selector.split('.');
     let ids: string[] | undefined, parts: string[];
     if (root === 'arg') {
       const field = ops.get(rule.owner)?.parameters.find(p => p.name === first);
-      if (!field || field.optional) return;
+      if (!field || field.optional && !presence) return;
       const origin = rule.owner + '::parameters.' + first;
       origins.set(origin, { origin });
       ids = [field.type];
@@ -109,7 +111,7 @@ export function checkIteration(rule: Rule, context: Context) {
       const member = parts.shift();
       if (member === 'arg' && history) {
         const name = parts.shift(), field = op.parameters.find(p => p.name === name);
-        if (!field || field.optional) return;
+        if (!field || field.optional && !presence) return;
         ids = [field.type];
       } else if (member === 'type' && history) ids = ['string'];
       else if (member === 'result') {
@@ -131,7 +133,7 @@ export function checkIteration(rule: Rule, context: Context) {
         } else if (index(part) && t?.kind === 'Tuple' && Number(part) < t.elements.length) next.add(t.elements[Number(part)]);
         else {
           const field = properties(id).get(part);
-          if (!field || field.optional) return;
+          if (!field || field.optional && !presence) return;
           next.add(field.type);
         }
       }
@@ -141,10 +143,11 @@ export function checkIteration(rule: Rule, context: Context) {
     const kinds = new Set(ids.map(base));
     return { type: kinds.size === 1 ? base(ids[0]) : 'dynamic', ids };
   }
-  function schema(path: string, selector = path, outcome?: string) {
+  function schema(path: string, selector = path, outcome?: string, presence = false) {
     const key = projectionKey(selector, outcome);
-    if (!cache.has(key)) cache.set(key, resolve(path, selector, outcome));
-    const result = cache.get(key);
+    const entries = presence ? presenceCache : cache;
+    if (!entries.has(key)) entries.set(key, resolve(path, selector, outcome, presence));
+    const result = entries.get(key);
     if (!result) bad ??= path;
     return result;
   }
@@ -154,6 +157,8 @@ export function checkIteration(rule: Rule, context: Context) {
     // Результат ещё не доступен в forEach. Проверяем его даже без родителя.
     skipPath: skipPath && ((path, selector) => selector.startsWith('arg.') && skipPath(path, selector)),
     resolvePath: (path, mode, selector, outcome) => mode === 'record' ? false : schema(path, selector, outcome)?.type,
+    resolvePresence: (path, _, selector, outcome) => schema(path, selector, outcome, true)?.type,
+    presentInBranch: iterationPresence(ops, rule, typeof after === 'string' ? lookup(after) : undefined),
     validState: () => false, validEvent: () => false,
   };
   const { info, diagnostics }: {info: ExpressionInfo; diagnostics: {message: string}[]} =
@@ -173,7 +178,7 @@ export function checkIteration(rule: Rule, context: Context) {
     const matches = (item: ExpressionInfo | undefined, type = expected) => compatible(item, type, depth + 1);
     if (value.sources) return [...value.sources].every(x => matches(x));
     if (value.unchecked) return true;
-    if (value.path) return !!schema(value.path, value.selector, value.outcome)?.ids?.every(id => accepts(expected, id));
+    if (value.path) return !!schema(value.path, value.selector, value.outcome, value.present)?.ids?.every(id => accepts(expected, id));
     if (expected === 'unknown') return true;
     if (value.constant !== undefined) return !mismatch(value.constant, expected);
     const def = types.get(expected);
@@ -200,7 +205,7 @@ export function checkIteration(rule: Rule, context: Context) {
   let valid = true;
   for (const array of arrays) {
     if (array.path) {
-      const ids = schema(array.path, array.selector, array.outcome)?.ids;
+      const ids = schema(array.path, array.selector, array.outcome, array.present)?.ids;
       if (!ids?.length) return collection('нужен путь к массиву');
       for (const id of ids) {
         const type = types.get(id);

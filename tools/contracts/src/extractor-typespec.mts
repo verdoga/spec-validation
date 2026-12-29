@@ -143,6 +143,7 @@ export function typeNames(program: tsp.Program, source: SourceOf, parameterTypes
   // анонимной модели. У двух разных форм не должно быть общего узла.
   const names = new Map<tsp.Type, string>(), pendingNames = new Set<tsp.Type>();
   const includesUnion = new Set<tsp.Type>(), shortened = new Set<tsp.Type>();
+  const interfaceNames = new Map<string, string>();
 
   // В выражении внутри псевдонима mapper.args включает промежуточные
   // подстановки других шаблонов. Для имени и ссылок нужны только аргументы
@@ -200,6 +201,27 @@ export function typeNames(program: tsp.Program, source: SourceOf, parameterTypes
     return (type.kind === "Union" && !type.name ? "union:" : "type:") + hash.digest("hex");
   }
 
+  // В старых адресах методов TypeSpec печатает анонимные аргументы
+  // целиком, но опускает ? и ограничения. Сохраняем такой адрес только
+  // при единственной специализации, до регистрации первого метода.
+  function nameInterfaces(roots: Iterable<tsp.Interface>) {
+    const interfaces = new Set(roots), candidates = new Map<string, string | null>();
+    for (const type of interfaces) {
+      for (const base of type.sourceInterfaces) interfaces.add(base);
+      if (!type.templateMapper) continue;
+      const id = reference(type);
+      if (shortened.has(type)) continue;
+      const original = typeName(type);
+      if (original.length > maxName) continue;
+      const known = candidates.get(original);
+      candidates.set(original, known === undefined || known === id ? id : null);
+    }
+    for (const [original, id] of candidates) {
+      if (id !== null && id !== original) interfaceNames.set(id, original);
+    }
+    if (interfaceNames.size) names.clear();
+  }
+
   function buildName(type: tsp.Type): string {
     const child = (part: tsp.Type) => {
       const id = reference(part, declarationNode(type));
@@ -245,16 +267,10 @@ export function typeNames(program: tsp.Program, source: SourceOf, parameterTypes
     if (args.length && type.name) {
       // Не раскрываем аргументы ещё раз внутри getTypeName.
       const name = specialize(typeName({ ...type, templateMapper: undefined }).split("<", 1)[0]);
-      // В уже допустимых адресах методов TypeSpec печатает анонимные
-      // аргументы интерфейса целиком. Сокращённый аргумент не раскрываем.
-      if (type.kind === "Interface" && !shortened.has(type)) {
-        const original = typeName(type);
-        if (original.length <= maxName) return original;
-      }
-      return name;
+      return type.kind === "Interface" ? interfaceNames.get(name) ?? name : name;
     }
     return typeName(type);
   }
 
-  return { names, reference, joined, typeArguments };
+  return { names, reference, joined, typeArguments, nameInterfaces };
 }

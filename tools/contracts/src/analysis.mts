@@ -1,12 +1,14 @@
 import { DirectedGraph, type MultiDirectedGraph } from 'graphology';
 import { contractGraph, prepareGraph, traversalGraph } from './contract-graph.mjs';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { analyzeCondition, conditionPaths, evaluateCondition, validateCondition, validateExpression } from './conditions.mjs';
+import { analyzeCondition, conditionPaths, validateExpression } from './conditions.mjs';
+import { prepareCondition } from './expression-run.mjs';
 import { predicate } from './coverage.mjs';
 import { typeIndex } from './trace-types.mjs';
 import { componentsOf, reachable, strongComponents } from './termination.mjs';
 import { checkTransitionGroup } from './transition-guards.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
+import { checkSequences } from './sequence-analysis.mjs';
 import { pathAnalysis } from './analysis-paths.mjs';
 import { checkParentFlow, parentFlow } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
@@ -56,7 +58,8 @@ type Attributes = Record<string, unknown>;
 const annotation = ['requires', 'ensures', 'invariant'];
 const optionSchema = new Map<string, [number, ...string[]]>([
   ['protocol', [2, 'terminal', 'instances']], ['transition', [3, 'when']],
-  ['call', [2, 'after', 'on', 'count', 'always', 'when', 'forEach', 'parameter']],
+  ['call', [2, 'after', 'on', 'count', 'always', 'when', 'forEach', 'parameter',
+    'sequence', 'key', 'stopOn', 'pauseOn', 'observed']],
   ['inputFlow', [3, 'field', 'each', 'when']], ['returnFlow', [3, 'field', 'index', 'when']],
   ['flow', [4, 'field', 'when']], ['derive', [5, 'field', 'when']],
 ]);
@@ -172,19 +175,39 @@ function snapshot(member: string) {
 }
 
 // Не делаем предположений о других протоколах этой же операции.
-function contradictsState(rule: Rule, conditions: Rule[]) {
-  const [from, to] = rule.args;
-  const old = snapshot(from), after = snapshot(to);
-  for (const r of [...conditions, rule]) {
-    const expr = predicate(r);
-    if (expr === undefined || validateCondition(expr).length) continue;
-    const paths: string[] = conditionPaths(expr);
-    if (!paths.some(p => p === 'state.' + parent(from))) continue;
-    if (paths.some(p => /^(old|new|state)(\.|$)/.test(p) && p.slice(p.indexOf('.') + 1) !== parent(from))) continue;
-    if (r.kind !== 'ensures' && evaluateCondition(expr, { old, state: old }) === false) return r;
-    if ((r.kind === 'ensures' || r.kind === 'invariant') &&
-      evaluateCondition(expr, { old, new: after, state: after }) === false) return r;
-  }
+function stateCondition(rule: Rule) {
+  const expr = predicate(rule);
+  if (expr === undefined) return;
+  const condition = prepareCondition(expr);
+  const protocol = condition?.paths.find(p => p.startsWith('state.'))?.slice('state.'.length);
+  if (!condition || !protocol || condition.paths.some(p =>
+    /^(old|new|state)(\.|$)/.test(p) && p.slice(p.indexOf('.') + 1) !== protocol)) return;
+  return { rule, protocol, test: condition.test };
+}
+
+function stateConflicts(annotations: ReadonlyMap<string, Rule[]>) {
+  type Condition = NonNullable<ReturnType<typeof stateCondition>>;
+  const index = new Map<string, Map<string, Condition[]>>();
+  return function contradictsState(rule: Rule) {
+    const [from, to] = rule.args, protocol = parent(from);
+    let byProtocol = index.get(rule.owner);
+    if (!byProtocol) {
+      index.set(rule.owner, byProtocol = new Map());
+      for (const annotation of annotations.get(rule.owner)!) {
+        const condition = stateCondition(annotation);
+        if (condition) list(byProtocol, condition.protocol, condition);
+      }
+    }
+    const old = snapshot(from), after = snapshot(to);
+    const conflicts = ({ rule: { kind }, test }: Condition) =>
+      kind !== 'ensures' && test({ old, state: old }) === false ||
+      (kind === 'ensures' || kind === 'invariant') && test({ old, new: after, state: after }) === false;
+    const first = byProtocol.get(protocol)?.find(conflicts);
+    if (first) return first.rule;
+    // Охрана принадлежит только данному переходу и проверяется последней.
+    const guard = stateCondition(rule);
+    if (guard?.protocol === protocol && conflicts(guard)) return rule;
+  };
 }
 
 export function analyzeSpec(ir: Spec): Analysis {
@@ -306,7 +329,7 @@ export function analyzeSpec(ir: Spec): Analysis {
         report(r, 'rule.option', 'instances должен быть логическим');
       }
       if (c?.instances && !b) report(r, 'protocol.scope', 'Для нескольких экземпляров нужен ключ');
-      const terminal = c?.terminal ?? [];
+      const { terminal = [] } = c ?? {};
       if (!Array.isArray(terminal) || terminal.some(x => !members.has(x)) || new Set(terminal).size !== terminal.length) {
         report(r, 'protocol.terminal', 'Некорректный список конечных состояний');
       }
@@ -400,8 +423,38 @@ export function analyzeSpec(ir: Spec): Analysis {
   }
 
   const contextByOwner = new Map<string, unknown[]>(), annotations = new Map<string, Rule[]>();
+  const contradictsState = stateConflicts(annotations);
   const impossible = new Set<string>();
   for (const [owner, rules] of rulesByOwner) {
+    const snapshot = snapshots.get(owner);
+    checkSequences(rules, {
+      index, ops, lookup: name => calls.get(key(owner, name)), snapshot, report,
+      link(rule, operation, path, results) {
+        const [site, , { sequence: plan, key: command, observed, after }] = rule.args;
+        const to = key(owner, site);
+        const from = path.name === undefined ? owner + '::parameters.' + path.parameter : key(owner, path.name);
+        if (path.name !== undefined) {
+          const source = calls.get(from)!.args[1];
+          for (const result of results) connect(data, source + '::result:' + result, 'produces', from, rule);
+          if (after !== path.name) orderEdge(rule, path.name, site, 'call.cycle');
+          connect(behavior, from, 'precedes', to, rule, { sequence: plan });
+        }
+        const details = { site, plan, key: command };
+        if (!operation.parameters.length) connect(data, from, 'sequence', to, rule, details);
+        for (const { name } of operation.parameters) {
+          const parameter = operation.id + '::parameters.' + name;
+          const field = [...path.fields, '*', 'args', name].join('.');
+          connect(data, from, 'sequence', parameter, rule, { ...details, parameter, field });
+          connect(data, to, 'supplies', parameter, rule);
+        }
+        if (observed) {
+          const target = owner + '::' + observed;
+          if (!data.hasNode(target)) put(data, target, 'Path', { path: observed, source: rule.source });
+          connect(data, snapshot!.id, 'snapshotValue', target, rule);
+          connect(data, to, 'observed', target, rule, details);
+        }
+      },
+    });
     annotations.set(owner, rules.filter(r => annotation.includes(r.kind)));
     const required = rules.filter(r => ['requires', 'invariant'].includes(r.kind));
     const clauses = [...argumentBounds(ops.get(owner), types), ...required.map(predicate)];
@@ -428,11 +481,18 @@ export function analyzeSpec(ir: Spec): Analysis {
     if (expr !== undefined || policy) {
       const before = diagnostics.length;
       const events = new Set<string>();
+      const pathOwners = new Map<string, Set<string>>();
       const options: ExpressionOptions = {
         valueOnly: !!r.subject,
         variantPath: true,
         skipPath: missingOwners.get(r),
-        resolvePath: (path, mode, selector, outcome, guards) => checkPath(r, path, mode, selector, outcome, guards),
+        resolvePath(path, mode, selector, outcome, guards, event = owner) {
+          if (mode === undefined) {
+            if (!pathOwners.has(path)) pathOwners.set(path, new Set());
+            pathOwners.get(path)!.add(event);
+          }
+          return checkPath(r, path, mode, selector, outcome, guards, event);
+        },
         validState: name => protocols.get(parent(name))?.graph.hasNode(name),
         validEvent(name) {
           if (!ops.has(name)) return false;
@@ -461,11 +521,11 @@ export function analyzeSpec(ir: Spec): Analysis {
         }
       }
       for (const name of events) connect(behavior, name, 'event', r.id, r);
-      for (const path of paths) {
-        const id = owner + '::' + (path.startsWith('arg.') ? 'parameters.' + path.slice(4) : path);
+      for (const path of paths) for (const source of pathOwners.get(path) ?? [owner]) {
+        const id = source + '::' + (path.startsWith('arg.') ? 'parameters.' + path.slice(4) : path);
         if (!data.hasNode(id)) put(data, id, 'Path', { path, source: r.source });
-        if (snapshots.has(owner) && /^(old|new)\.data(\.|$)/.test(path)) {
-          connect(data, snapshots.get(owner)!.id, 'snapshotValue', id, r);
+        if (snapshots.has(source) && /^(old|new)\.data(\.|$)/.test(path)) {
+          connect(data, snapshots.get(source)!.id, 'snapshotValue', id, r);
         }
         connect(data, id, 'operand', r.id, r);
       }
@@ -489,7 +549,7 @@ export function analyzeSpec(ir: Spec): Analysis {
         report(r, 'transition.outcome', 'Отсутствует исход ' + c);
         valid = false;
       }
-      const conflict = valid && contradictsState(r, annotations.get(owner)!);
+      const conflict = valid && contradictsState(r);
       if (conflict) {
         report(r, 'condition.contradiction', 'Переход ' + a + ' → ' + b + ' противоречит ' + conflict.id);
         valid = false;
@@ -505,15 +565,20 @@ export function analyzeSpec(ir: Spec): Analysis {
     if (kind === 'call') {
       if (!ops.has(b)) report(r, 'call.callee', 'Отсутствует операция ' + b);
       const { after, on, count, always } = c ?? {};
-      if (c?.forEach !== undefined || c?.parameter !== undefined) iteration(r);
+      if (c?.sequence === undefined && (c?.forEach !== undefined || c?.parameter !== undefined)) iteration(r);
       if (count !== undefined && !isPositive(count)) report(r, 'call.count', 'count должен быть целым положительным числом');
       if (always !== undefined && typeof always !== 'boolean') report(r, 'rule.option', 'always должен быть логическим');
-      if (on !== undefined && (always || !after)) report(r, 'call.on', 'on требует after и несовместим с always');
+      if (on !== undefined && typeof on !== 'string') report(r, 'call.on', 'В on нужен исход шага');
+      else if (on !== undefined && (always || !after)) report(r, 'call.on', 'on требует after и несовместим с always');
       if (after !== undefined) {
+        if (typeof after !== 'string') {
+          report(r, 'call.after', 'В after нужен один предшествующий шаг');
+          continue;
+        }
         const before = calls.get(key(owner, after));
         if (!before) report(r, 'call.after', 'Неизвестный предшествующий шаг ' + after);
         else {
-          if (on !== undefined && !ops.get(before.args[1])?.returns.includes(on)) report(r, 'call.on', 'Нет исхода ' + on + ' у ' + after);
+          if (typeof on === 'string' && !ops.get(before.args[1])?.returns.includes(on)) report(r, 'call.on', 'Нет исхода ' + on + ' у ' + after);
           orderEdge(r, after, a, 'call.cycle');
           connect(behavior, key(owner, after), 'precedes', key(owner, a), r, { on, always });
         }
@@ -592,6 +657,10 @@ export function analyzeSpec(ir: Spec): Analysis {
     const [from, result, to, target] = args;
     const via = kind === 'derive' ? args[4] : undefined;
     const { field } = args[via ? 5 : 4] ?? {};
+    if (field !== undefined && typeof field !== 'string') {
+      report(r, 'flow.field', 'В field нужен путь в виде строки');
+      continue;
+    }
     const producer = calls.get(key(owner, from)), consumer = calls.get(key(owner, to));
     if (!producer || !consumer || from === to) {
       report(r, 'flow.site', 'Нужны два разных шага одного вызова');

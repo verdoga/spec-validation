@@ -34,6 +34,7 @@ export interface ExpressionInfo {
   constant?: unknown;
   path?: string;
   selector?: string;
+  event?: string;
   outcome?: string;
   guards?: PathGuard[];
   binding?: object;
@@ -41,6 +42,7 @@ export interface ExpressionInfo {
   checked?: string[];
   excluded?: string[];
   unchecked?: boolean;
+  present?: boolean;
   noArray?: boolean;
   joined?: boolean;
   closed?: boolean;
@@ -55,7 +57,7 @@ export interface ExpressionInfo {
 
 export type SkipPath = (path: string, selector: string) => boolean;
 export type ResolvePath = (path: string, mode?: PathMode, selector?: string, outcome?: string,
-  guards?: PathGuard[]) => string | string[] | boolean | undefined;
+  guards?: PathGuard[], event?: string) => string | string[] | boolean | undefined;
 export type ExpressionFailure = (message: string, code?: string) => ExpressionInfo;
 
 export interface ExpressionOptions {
@@ -63,6 +65,8 @@ export interface ExpressionOptions {
   variantPath?: boolean;
   skipPath?: SkipPath;
   resolvePath?: ResolvePath;
+  resolvePresence?: ResolvePath;
+  presentInBranch?(test: unknown, yes: boolean, branch: unknown): boolean;
   validState?(name: string): boolean | undefined;
   validEvent?(name: string): boolean;
   validType?(name: string): boolean;

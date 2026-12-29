@@ -79,7 +79,15 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]):
       const fields: [string, Argument][] = [];
       for (const p of tsp.walkPropertiesInherited(model)) {
         if (p.optional) throw new Error("Параметр правила должен быть задан явно — " + p.name);
-        fields.push([text(p.name), p.name === "on" ? text(reference(p.type)) : child(p.type)]);
+        // В stopOn и pauseOn модель обозначает исход операции. Внутри
+        // выражений одноимённые свойства остаются обычными значениями.
+        const name = text(p.name);
+        if (kind === "call" && depth === 0 && name === "stopOn" && p.type.kind === "Tuple") {
+          if ((remaining -= p.type.values.length) < 0) throw new Error("Превышен размер аргумента правила");
+          fields.push([name, p.type.values.map(type => text(reference(type)))]);
+        } else if (name === "on" || kind === "call" && depth === 0 && (name === "stopOn" || name === "pauseOn")) {
+          fields.push([name, text(reference(p.type))]);
+        } else fields.push([name, child(p.type)]);
       }
       result = Object.fromEntries(fields);
     } else {

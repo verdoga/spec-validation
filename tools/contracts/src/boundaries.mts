@@ -3,8 +3,9 @@ import { evaluateCondition } from './conditions.mjs';
 import { inspect } from './expression-check.mjs';
 import { createSimulator } from './trace.mjs';
 import { arrayType, integerRange, type TypeIndex } from './trace-types.mjs';
-import { boundaryExpressions, integral, type Analysis, type Comparison } from './boundary-expressions.mjs';
+import { boundaryExpressions, countCondition, integral, type Analysis, type Comparison } from './boundary-expressions.mjs';
 import { boundaryFields } from './boundary-fields.mjs';
+import { boundaryInputs } from './boundary-types.mjs';
 import type { Bound, Field, Measure, PreparedField, SelectValues, Shape, Threshold } from './boundary-types.mjs';
 import type { Constraints, Diagnostic, Rule, SourceLocation, Spec, SpecType } from './model.mjs';
 import type { Scenario, Trace } from './scenario-model.mjs';
@@ -57,6 +58,7 @@ interface Entry {
   position: number;
   paths: string[];
   comparisons: Comparison[];
+  count?: ReturnType<typeof countCondition>;
 }
 
 type Probe = (Comparison & { entry: Entry }) | (Omit<Threshold, 'schema'> & {
@@ -78,7 +80,19 @@ function thresholdOf(schema: Constraints, key: Bound) {
   return exact === undefined ? schema[key] : parseInteger(exact);
 }
 
-// Соседние числа JSON. Для дробных порогов целого аргумента сам порог недоступен.
+// Вне безопасного диапазона numeric также принимает точные целые. У
+// float и decimal остаётся только шкала JSON-чисел, в том числе в union.
+function integerNeighbors(shape: ComparisonShape, value: Numeric) {
+  if (shape.measure !== 'value' || integral.test(shape.base ?? '')) return true;
+  if (shape.base !== 'numeric') return false;
+  if ('alternatives' in shape && !shape.alternatives.some(s => s.base === 'numeric' || integral.test(s.base ?? ''))) {
+    return false;
+  }
+  return compareNumbers(value, Number.MAX_SAFE_INTEGER) !== -1 ||
+    compareNumbers(value, Number.MIN_SAFE_INTEGER) !== 1;
+}
+
+// Для дробных порогов целого аргумента сам порог недоступен.
 function neighbor(value: Numeric, direction: number, discrete: boolean): Numeric | undefined {
   if (!direction) return value;
   if (discrete) {
@@ -165,11 +179,13 @@ function unavailable(shape: ComparisonShape, n: Numeric | undefined, index: Type
     }
     return;
   }
-  if (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > 0xffffffff) return 'outside-type';
+  if (typeof n === 'number' ? !Number.isInteger(n) || n < 0 : !n.$integer || n.n < 0n) return 'outside-type';
   if (chain[1]?.kind === 'Tuple' && n !== chain[1].elements.length) return 'outside-type';
-  if (finite) return finiteStatus(shape, index, n);
+  if (finite) return typeof n === 'number' ? finiteStatus(shape, index, n) : 'outside-type';
   const [min, max]: [Bound, Bound] = measure === 'items' ? ['minItems', 'maxItems'] : ['minLength', 'maxLength'];
-  return chain.some(t => n < (t[min] ?? 0) || n > (t[max] ?? Infinity)) ? 'outside-type' : undefined;
+  if (chain.some(t => t[min] !== undefined && compareNumbers(n, t[min]) === -1 ||
+      t[max] !== undefined && compareNumbers(n, t[max]) === 1)) return 'outside-type';
+  if (typeof n !== 'number' || n > 0xffffffff) return 'size-limit';
 }
 
 // Для каждой точки нужны только предпосылки, которым достаточно значения
@@ -194,23 +210,33 @@ function conditions(rules: Rule[], analyze: (rule: Rule, condition: unknown) => 
   }
 
   function unreachable(entry: Entry, comparison: Comparison, value: Numeric | undefined) {
-    const { reference: path, expr, measure } = comparison;
-    if (measure !== 'value' || !path) return;
-    const { rule, position, condition, paths } = entry;
+    const { reference, expr } = comparison;
+    if (!reference) return;
+    const { path, measure } = reference;
+    const { rule, position, paths } = entry;
     const parts = path.split('.');
     const leaf = parts.pop()!;
     const context = parts.reduceRight<Record<string, unknown>>((child, key) => ({ [key]: child }), { [leaf]: value });
+    function evaluate(other: Entry, observed?: Set<object>) {
+      if (measure === 'items' && other.paths.length) {
+        if (other.count === undefined) other.count = countCondition(other.condition, path);
+        if (!other.count) return null;
+        return evaluateCondition(other.count.expr, context, observed);
+      }
+      return evaluateCondition(other.condition, context, observed);
+    }
     const first = rule.kind === 'requires' || rule.kind === 'invariant';
     let rejected = Infinity;
     for (const group of [constants, required.get(path) ?? []]) for (const other of group) {
       if (other.position >= rejected || first && other.position >= position) break;
-      if (evaluateCondition(other.condition, context) === false) rejected = other.position;
+      if (evaluate(other) === false) rejected = other.position;
     }
     if (rejected < position) return 'precondition';
-    if (paths.every(p => p === path)) {
+    if (entry.condition !== expr && paths.every(p => p === path)) {
       const observed = new Set<object>();
-      const outcome = evaluateCondition(condition, context, observed);
-      if (outcome !== null && !observed.has(expr)) return 'short-circuit';
+      const outcome = evaluate(entry, observed);
+      const target = measure === 'items' ? entry.count?.copies.get(expr) : expr;
+      if (outcome !== null && target && !observed.has(target)) return 'short-circuit';
     }
     if (rejected < Infinity) return 'precondition';
   }
@@ -277,7 +303,7 @@ function emptyRange({ measure, chain, base }: Shape) {
 function comparisonShape(comparison: Comparison, index: TypeIndex, rules: Map<string, Rule[]>): ComparisonShape | undefined {
   const { alternatives, reference, measure } = comparison;
   if (!alternatives.length) return;
-  if (reference && /^(?:old|new)\.data\./.test(reference)) for (const info of alternatives) {
+  if (reference?.measure === 'value' && /^(?:old|new)\.data\./.test(reference.path)) for (const info of alternatives) {
     const { owner, name } = info.field;
     if (!owner || info.invariants) continue;
     const sources = new Set([owner]);
@@ -370,10 +396,30 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
     const emptyArray = info.measure === 'items' && info.chain.some(t => t.maxItems === 0);
     return { ...info, thresholds, domain, emptyArray };
   }
+  // Пустой сам по себе скаляр остаётся ошибкой и внутри объединения.
+  // Ограничения общего поля противоречат типу лишь при исключении всех
+  // вариантов. Для вложенных объединений проверяем листья по одному разу.
+  const emptyUnions = new WeakMap<Field, boolean>();
+  function impossible(info: PreparedField | undefined) {
+    return !!info && (emptyRange(info) || info.domain?.probe().status === 'impossible' ||
+      !!info.finite && finiteStatus(info, index) === 'outside-type');
+  }
+  function conflict(info: PreparedField) {
+    if (!impossible(info)) return;
+    const { union, field } = info;
+    if (!union) return info.chain.find(constrained);
+    const declaration = info.chain.find((t, i) => i > 0 && constrained(t));
+    if (declaration && impossible(prepare({ type: field.type }))) return declaration;
+    if (!emptyUnions.has(union)) {
+      const variants = index.variants(union.type);
+      emptyUnions.set(union, variants.every(type => impossible(prepare(narrow(union, type)))));
+    }
+    if (emptyUnions.get(union)) return field;
+  }
   const fields = boundaryFields(types, ir.operations, { constrained, prepare, narrow, index, strong });
   for (const op of ir.operations) {
     const local = rules.get(op.id) ?? [], calls = byOperation.get(op.id) ?? [];
-    const analyze = local.length ? boundaryExpressions(op, local, operations, index, field => shape(types, field)) : undefined;
+    const analyze = local.length ? boundaryExpressions(op, rules, operations, index, field => shape(types, field)) : undefined;
     const { entries, unreachable } = conditions(local, (rule, condition) => analyze && checked(rule, analyze(condition)));
     function add(path: string, shape: ComparisonShape | undefined, condition: { id: string; source?: SourceLocation },
         comparison: Probe) {
@@ -383,6 +429,10 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
       const rule = condition.id;
       const common = { operation: op.id, path, type: shape?.field.type, measure,
         rule, source: condition.source, operator, threshold };
+      if (threshold === undefined || Number.isInteger(threshold) && !Number.isSafeInteger(threshold)) {
+        unsupported.push({ ...common, reason: 'numeric-limit' });
+        return;
+      }
       if (!shape || !measure || shape.measure !== measure || expression?.shifted) {
         unsupported.push({ ...common, reason: expression?.shifted ? 'temporal-context' : 'unsupported-domain' });
         return;
@@ -390,18 +440,19 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
       const domain = 'domain' in comparison ? comparison.domain : undefined;
       const observed = 'observed' in comparison ? comparison.observed : observations(calls, 'value',
         call => call.comparisons.get(rule)?.get(comparison.expr)?.[comparison.side] ?? []);
-      const start = points.length;
-      const discrete = measure !== 'value' || integral.test(shape.base ?? '');
+      const discrete = integerNeighbors(shape, threshold);
       for (const [i, position] of (['below', 'at', 'above'] as const).entries()) {
         const value = neighbor(threshold, i - 1, discrete);
-        let reason = unavailable(shape, value, index) ||
-          (expression && unreachable(expression.entry, expression, value));
+        const unrepresentable = typeof value === 'object' && value.$rational && measure === 'value' &&
+          !integral.test(shape.base ?? '');
+        let reason = unrepresentable ? 'numeric-limit' : unavailable(shape, value, index);
         const id = rule + pointer + ':' + position;
-        if (reason === 'pattern-limit' || reason === 'type-limit') {
+        if (reason === 'numeric-limit' || reason === 'pattern-limit' || reason === 'type-limit' || reason === 'size-limit') {
           unsupported.push({ ...common, id, position, value, reason });
         }
         const key = reason ? undefined : numberKey(value);
         const evidence = key === undefined ? [] : observed.get(key) ?? [];
+        if (expression && !reason && !evidence.length) reason = unreachable(expression.entry, expression, value);
         // Фактическое типизированное значение уже доказывает допустимость длины.
         if (domain && !reason && !evidence.length && typeof value === 'number') {
           const result = domain.probe(value);
@@ -411,13 +462,10 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
             unsupported.push({ ...common, id, position, value, reason });
           }
         }
-        points.push({ ...common, id, position, value: isNumeric(value) ? value : null,
-          available: !reason, ...(reason && { reason }), evidence });
-      }
-      const triple = points.slice(start);
-      const none = !triple.some(p => p.available);
-      for (const { id, position, value, reason } of triple) {
-        if (reason === 'numeric-limit' && (none || value === null)) unsupported.push({ ...common, id, position, reason });
+        const point = { ...common, threshold, id, position, value: isNumeric(value) ? value : null,
+          available: !reason, ...(reason && { reason }), evidence };
+        if (expression?.sources) boundaryInputs.set(point, expression.sources);
+        points.push(point);
       }
     }
     fields.visit(op, (info, path, node, select) => {
@@ -428,8 +476,9 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
       const location = source(info.chain.find(constrained));
       const result = !observed.size ? domain?.probe() : undefined;
       const finite = !observed.size && info.finite ? finiteStatus(info, index) : undefined;
-      if (!observed.size && (result?.status === 'impossible' || emptyRange(info) || finite === 'outside-type')) {
-        diagnostics.push({ severity: 'error', code: 'BOUNDARY_EMPTY_DOMAIN', source: location,
+      const empty = !observed.size && conflict(info);
+      if (empty) {
+        diagnostics.push({ severity: 'error', code: 'BOUNDARY_EMPTY_DOMAIN', source: source(empty),
           message: 'Ограничения исключают все значения ' + op.id + ' ' + path + ' (' + field.type + ')' });
       }
       const before = unsupported.length;

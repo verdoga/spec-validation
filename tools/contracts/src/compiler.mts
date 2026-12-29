@@ -3,7 +3,7 @@ import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as tsp from "@typespec/compiler";
-import { SyntaxKind, visitChildren, type Node } from "@typespec/compiler/ast";
+import { SyntaxKind, visitChildren, type AliasStatementNode, type Node } from "@typespec/compiler/ast";
 import { contractGraph } from "./contract-graph.mjs";
 import { extractRules } from "./extractor-rules.mjs";
 import { constraintReader, location, TypeLimit, typeName, typeNames, unix } from "./extractor-typespec.mjs";
@@ -41,6 +41,8 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
   const groups = new Map<string, tsp.Operation[]>();
   const templates = new Map<tsp.Operation["node"], tsp.Operation>();
   const declarations: Declaration[] = [];
+  const interfaces: tsp.Interface[] = [];
+  const aliases: {id: string; node: AliasStatementNode; symbol: tsp.Type}[] = [];
   const owners = new Set<tsp.Type>();
   function reach(type?: tsp.Entity) {
     if (!type || type.entityKind !== "Type" || owners.has(type)) return false;
@@ -51,7 +53,7 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
   const source = (target: tsp.DiagnosticTarget) => location(root, target);
   const local = (type: tsp.Type) => type.node && tsp.getLocationContext(program, type).type === "project";
   const checked = constraintReader(program, source, ir.diagnostics);
-  const { names, reference, joined, typeArguments } = typeNames(program, source, parameterTypes);
+  const { names, reference, joined, typeArguments, nameInterfaces } = typeNames(program, source, parameterTypes);
 
   function node(id: string, kind: string, attrs: Partial<StructuralNode> = {}) {
     if (id) graph.mergeNode(id, {kind, ...attrs});
@@ -71,6 +73,7 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
       for (const decl of ns[section].values()) {
         if (!local(decl)) continue;
         declarations.push(decl);
+        if (decl.kind === "Interface") interfaces.push(decl);
         for (const op of decl.kind === "Interface" ? decl.operations.values() : [decl]) {
           if (op.kind !== "Operation") continue;
           // После подстановки аргументов интерфейса у метода могут
@@ -96,6 +99,32 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
     collect(ns);
     for (const child of [...ns.namespaces.values()].reverse()) namespaces.push(child);
   }
+
+  // Даже без наследника специализация из alias может быть целью @call.
+  // Учитываем её имя до привязки методов, а узлы добавляем после операций.
+  for (const script of program.sourceFiles.values()) {
+    if (program.getSourceFileLocationContext(script.file).type !== "project") continue;
+    const pending: Node[] = [script];
+    while (pending.length) {
+      const n = pending.pop()!;
+      if (n.kind === SyntaxKind.AliasStatement && !n.templateParameters.length) {
+        const symbol = program.checker.getTypeForNode(n);
+        if (!symbol?.kind) continue;
+        const id = "alias:" + n.id.sv + "@" + unix(relative(root, script.file.path)) + "#" + n.pos;
+        aliases.push({id, node: n, symbol});
+        if (symbol.kind === "Interface") interfaces.push(symbol);
+        if (symbol.kind === "Operation" && symbol.interface) interfaces.push(symbol.interface);
+      }
+      if (n === script || n.kind === SyntaxKind.NamespaceStatement) {
+        const children: Node[] = [];
+        visitChildren(n, child => {
+          if (child.kind === SyntaxKind.NamespaceStatement || child.kind === SyntaxKind.AliasStatement) children.push(child);
+        });
+        for (const child of children.reverse()) pending.push(child);
+      }
+    }
+  }
+  nameInterfaces(interfaces);
 
   // Метод может быть унаследован через несколько поверхностей. Каждую
   // ступень рассматриваем один раз, независимо от порядка объявлений.
@@ -135,11 +164,16 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
     const canonical = reference(original);
     for (const op of group) {
       owners.add(op);
-      opNames.set(reference(op), canonical);
       parameterTypes.set(op.parameters, canonical + "::parameters");
+    }
+    // Специализация промежуточного интерфейса может не иметь собственного
+    // объявления. Проходим до исходного метода, общих предков — один раз.
+    const surfaces = new Set(group);
+    for (const op of surfaces) {
+      opNames.set(reference(op), canonical);
       for (const iface of op.interface?.sourceInterfaces ?? []) {
         const baseOp = iface.operations.get(op.name);
-        if (baseOp && baseOp.node === op.node) opNames.set(reference(baseOp), canonical);
+        if (baseOp && baseOp.node === op.node) surfaces.add(baseOp);
       }
     }
   }
@@ -354,27 +388,10 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
     }
     if (op.sourceOperation) edge(id, "specializes", visit(op.sourceOperation));
   }
-  for (const script of program.sourceFiles.values()) {
-    if (program.getSourceFileLocationContext(script.file).type !== "project") continue;
-    const pending: Node[] = [script];
-    while (pending.length) {
-      const n = pending.pop()!;
-      if (n.kind === SyntaxKind.AliasStatement && !n.templateParameters.length) {
-        const symbol = program.checker.getTypeForNode(n);
-        if (!symbol?.kind) continue;
-        const id = "alias:" + n.id.sv + "@" + unix(relative(root, script.file.path)) + "#" + n.pos;
-        node(id, "Alias", {name: n.id.sv, source: source(n)});
-        edge(id, "references", visit(symbol, n));
-        reach(symbol);
-      }
-      if (n === script || n.kind === SyntaxKind.NamespaceStatement) {
-        const children: Node[] = [];
-        visitChildren(n, child => {
-          if (child.kind === SyntaxKind.NamespaceStatement || child.kind === SyntaxKind.AliasStatement) children.push(child);
-        });
-        for (const child of children.reverse()) pending.push(child);
-      }
-    }
+  for (const {id, node: n, symbol} of aliases) {
+    node(id, "Alias", {name: n.id.sv, source: source(n)});
+    edge(id, "references", visit(symbol, n));
+    reach(symbol);
   }
 
   extractRules(program, ir, {owners, reach, opNames, parameterTypes, source, visit, reference, typeArguments, edge});
@@ -387,8 +404,37 @@ export interface CompileOptions {
   prepare?: string | boolean;
 }
 
+const compilerRoot = resolve(tsp.NodeHost.getExecutionRoot()) + sep;
+const decorators = fileURLToPath(new URL("./decorators.mjs", import.meta.url));
+
+type ImportTracker = ReturnType<typeof import("./prepared-cache.mjs").trackImports>;
+
+async function compileFresh(options: CompileOptions, tracker?: ImportTracker): Promise<CompiledSpec> {
+  const {startWorker} = await import("./start-worker.mjs");
+  const {restoreTypes} = await import("./report-transfer.mjs");
+  const worker = startWorker(new URL("./compile-worker.mjs", import.meta.url), options);
+  const {model, types, inputs} = await new Promise<import("./compile-worker.mjs").Compilation>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", code => reject(new Error("Поток компиляции завершился без модели, код " + code)));
+  }).finally(() => worker.terminate());
+  restoreTypes(types);
+  const structural = contractGraph<StructuralNode, {kind:string}>().import(model.structural);
+  const ir = {...model, structural};
+  if (inputs) tracker?.remember(ir, inputs);
+  return ir;
+}
+
 /** Компиляция точек входа одной программой, без записи файлов. */
-export async function compileSpec({root, entries, prepare}: CompileOptions): Promise<CompiledSpec> {
+export function compileSpec(options: CompileOptions): Promise<CompiledSpec> {
+  return compile(options, false);
+}
+
+export function compileInWorker(options: CompileOptions): Promise<CompiledSpec> {
+  return compile(options, true);
+}
+
+async function compile({root, entries, prepare}: CompileOptions, isolated: boolean): Promise<CompiledSpec> {
   root = await realpath(root);
   if (!Array.isArray(entries) || !entries.length) throw new TypeError("Не заданы точки входа TypeSpec");
   const lines: string[] = [], unique = new Set<string>();
@@ -409,10 +455,21 @@ export async function compileSpec({root, entries, prepare}: CompileOptions): Pro
   const file = tsp.createSourceFile(lines.join("\n"), virtual);
   // Наблюдаем реальные чтения после подстановки пакета, до добавления
   // виртуальной точки входа со случайным именем. Обычный запуск не затронут.
-  const inputs = prepare && (await import("./prepared-cache.mjs")).trackImports(tsp.NodeHost);
+  const inputs = prepare ? (await import("./prepared-cache.mjs")).trackImports(tsp.NodeHost) : undefined;
   const base = contractHost(root, inputs ? inputs.host : tsp.NodeHost);
+  const isolate = Symbol();
   const host: tsp.CompilerHost = {
     ...base,
+    // TypeSpec 1.19 перехватывает ошибки getJsImport как диагностики.
+    // Прерываем загрузку раньше, до первого исполнения кода проекта.
+    getSourceFileKind(path) {
+      const kind = base.getSourceFileKind(path);
+      if (!isolated && kind === "js") {
+        const file = resolve(path);
+        if (file !== decorators && !file.startsWith(compilerRoot)) throw isolate;
+      }
+      return kind;
+    },
     readFile: p => p === virtual ? Promise.resolve(file) : base.readFile(p),
     realpath: p => p === virtual ? Promise.resolve(virtual) : base.realpath(p),
     stat: p => p === virtual ? Promise.resolve({isFile: () => true, isDirectory: () => false}) : base.stat(p),
@@ -428,6 +485,7 @@ export async function compileSpec({root, entries, prepare}: CompileOptions): Pro
     if (inputs) inputs.remember(ir);
     return ir;
   } catch (error) {
+    if (error === isolate) return compileFresh({root, entries:[...unique], prepare}, inputs);
     if (error instanceof TypeLimit) return empty([error.diagnostic(root)]);
     // При преобразовании valueof в аргумент JS TypeSpec 1.19 сам
     // прерывает компиляцию ещё до вызова нашего декоратора.

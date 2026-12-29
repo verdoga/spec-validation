@@ -230,3 +230,21 @@ test("Пропуски снимают унаследованные параме�
   assert.deepEqual(select(["--stage=all", "--skip=mutations", "--mutation-budget=0"]),
     [["contracts", { stage: "all", skip: ["mutations"], mutationBudget: "0" }]]);
 });
+
+test("--spec-only снимает настройки сценариев набора и сохраняет явные требования CLI", () => {
+  const config: Config = { contracts: {
+    stage: "all", features: ["input.feature"], mutationKinds: ["removeCall"], mutationBudget: 10,
+    targets: ["Order"], depth: 2, thresholds: { operations: 80, boundaries: 90, sensitivity: 50, mutations: 60 },
+  } };
+  const args = [...suite, "--spec-only"];
+  const only = {
+    stage: "all", specOnly: true, targets: ["Order"], depth: 2,
+    overrides: ["features", "mutationKinds", "mutationBudget", "thresholds.operations", "thresholds.boundaries",
+      "thresholds.sensitivity", "thresholds.mutations"],
+  };
+  assert.deepEqual(select(args, config), [["contracts", only]]);
+  assert.deepEqual(select([...args, "--mutation-kind=reverseOrder", "--mutation-budget=3",
+    "--threshold=operations=100", "--threshold=boundaries=100"], config), [["contracts", {
+    ...only, mutationKinds: ["reverseOrder"], mutationBudget: "3", thresholds: { operations: "100", boundaries: "100" },
+  }]]);
+});

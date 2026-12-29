@@ -96,6 +96,12 @@ console.log(data.order, data.size);
 | Экспорт | Назначение |
 |---|---|
 | `analysisStages` | Список [этапов](stages.md), входов и примеров |
+| `analyzeDataFlow(ir, {scenarios, graph})` | [Связи входов, результатов и передач данных](../design/dataflow.md), тип `DataFlowReport` |
+| `missingDataFlow(dataflow)` | Генератор статических пропусков входов и результатов. В режиме `compact` восстанавливает записи из `missingIndex`. При исчерпании поиска проверяйте [статус группы](report.md#данные-и-состояние-системы) |
+| `analyzeResources(ir, {scenarios, graph})` | [Использование ресурсов и события](../design/resources.md), тип `ResourceReport` |
+| `analyzeSystem(ir, {scenarios, graph, events, eventsPartial})` | [Журнал состояния системы](../design/system.md), тип `SystemReport`. Для событий ресурсов передайте `events` и `eventsPartial` из `analyzeResources` |
+| `systemStateAt(report, scenarioId, position)` | [Состояние системы к выбранному шагу](../design/system.md). В `report` передайте раздел `system` |
+| `analyzeCompleteness(ir, options)` | [Оценка полноты проверок](../design/completeness.md), тип `CompletenessReport`. Необязательные `CompletenessOptions` принимают `diagnostics` из `analyzeSpec`, `scenarios` и `graph` из `runScenarios`, готовые `dataflow`, `resources` и список `skip` |
 | `analyzeImpact(ir, {graphs, targets, scenarios})` | Связь между типами, потоками, вызовами и наблюдениями |
 | `expandImpact(impact, target)` | Подробная строка для цели, включая восстановление из [компактного JSON](../design/impact-compact.md) |
 | `analyzeComplexity(ir, {graphs})` | Сложность графа вызовов и протоколов |
@@ -104,3 +110,13 @@ console.log(data.order, data.size);
 | `minimizeScenarios(ir, scenarios, {boundaries, mutations, sensitivity, strong})` | Сокращённый набор, сохранённые обязательства и результат проверки |
 
 Поле `budget` поиска в общем вызове называется `explorationBudget`.
+
+В `analyzeDataFlow`, `analyzeResources` и `analyzeSystem` второй аргумент
+необязателен. Для анализа с Gherkin передайте `scenarios` и `graph` из
+одного вызова `runScenarios`. При полном запуске `runValidation` сам
+передаёт события из `resources` в `system`.
+
+В `analyzeCompleteness` параметр `specOnly: true` отключает наблюдения
+по трассам. При [допустимых ошибках статической проверки](report.md#полнота-проверок)
+передайте `checkError: true` и `diagnostics` из `analyzeSpec` той же модели.
+Для автоматического выбора режима используйте `runValidation`.

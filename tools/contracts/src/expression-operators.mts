@@ -168,8 +168,9 @@ export function checkSignature(op: string, args: unknown[], types: string[], { v
   if (['gt', 'ge', 'lt', 'le'].includes(op) && !comparable(types, inputs)) {
     fail('У ' + op + ' нужны две строки или два числа');
   }
-  if (['is', 'isAssignable'].includes(op) && validType && typeof args[1] === 'string' && !validType(args[1])) {
-    fail('Неизвестный тип ' + args[1]);
+  if (['is', 'isAssignable'].includes(op) && validType) {
+    const name = literal(args[1]);
+    if (typeof name === 'string' && !validType(name)) fail('Неизвестный тип ' + name);
   }
   if (orderOps.has(op)) {
     if (validEvent) for (const event of args.slice(0, 2)) {

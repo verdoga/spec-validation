@@ -46,6 +46,7 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch --stag
 
 - [Словарь RU / EN](vocabulary.md), [правила записи шагов](steps.md) и [параметризация](outlines.md).
 - [Типизированные значения](fixtures.md), [состояния и снимки](snapshots.md), [время и повторы](timing.md).
+- [Остановка обхода массива](../decorators/iterations.md#остановка-по-исходу), [план действий, пауза и журнал](../decorators/sequence.md).
 - [Ожидаемые нарушения](negative.md), [разбор ошибок](errors.md) и [границы симуляции](limits.md).
 - [Связь шага с правилом](mapping.md), [покрытие](coverage.md) и [проверка ожиданий](quality.md).
 

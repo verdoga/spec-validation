@@ -2,12 +2,10 @@ import type { MultiDirectedGraph } from 'graphology';
 import { contractGraph } from './contract-graph.mjs';
 import { graphMetrics } from './analysis.mjs';
 import { strongComponents, topology } from './termination.mjs';
+import type { CallOptions } from './iterations.mjs';
 import type { SourceLocation, Spec } from './model.mjs';
 
-interface Multiplicity {
-  count?: number;
-  forEach?: unknown;
-}
+type Multiplicity = Pick<CallOptions, 'count' | 'forEach' | 'stopOn' | 'sequence' | 'key' | 'pauseOn' | 'observed'>;
 interface Site extends Multiplicity {
   site: string;
   rule: string;
@@ -60,8 +58,10 @@ function projection(ir: Spec, behavior?: MultiDirectedGraph) {
   const graph = contractGraph<Record<string, never>, Site>();
   for (const operation of ir.operations) graph.addNode(operation.id);
   function add(owner: string, callee: string, site: string, options: Multiplicity | undefined, rule: string, source?: SourceLocation) {
-    const { count, forEach } = options ?? {};
-    graph.addDirectedEdge(owner, callee, { site, rule, source, ...(forEach ? {forEach} : {count: count ?? 1}) });
+    const { count, forEach, stopOn, sequence, key, pauseOn, observed } = options ?? {};
+    const repeat = sequence !== undefined ? { sequence, key, ...(pauseOn && { pauseOn }), ...(observed && { observed }) }
+      : forEach ? { forEach } : { count: count ?? 1 };
+    graph.addDirectedEdge(owner, callee, { site, rule, source, ...repeat, ...(stopOn !== undefined && { stopOn }) });
   }
   if (behavior) {
     behavior.forEachEdge((key, attrs, owner, target) => {

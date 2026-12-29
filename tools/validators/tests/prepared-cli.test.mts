@@ -73,6 +73,19 @@ function project(t: TestContext, example = "approval") {
   return { root, cache, run, json, checks, report, error, text };
 }
 
+test("сообщения JS не мешают общему CLI получить сводку и отчёт о создании кеша", t => {
+  const { root, cache, report, text } = project(t);
+  writeFileSync(join(root, "main.tsp"), 'import "./hook.mjs"; op ping():void;');
+  writeFileSync(join(root, "hook.mjs"), 'console.log("library loaded");');
+  const args = ["--check", "contracts", "--stage", "check"];
+  assert.deepEqual(report(0, ...args).diagnostics, []);
+  assert.deepEqual(report(0, ...args, ...prepare).cache, { status: "created", file: cache });
+  assert.doesNotMatch(text(0, ...args, "--timeout", "compile=30"), /library loaded/);
+  writeFileSync(join(root, "hook.mjs"), 'console.log("library loaded"); throw new Error("broken hook");');
+  const failure = report(1, ...args);
+  assert.equal(failure.diagnostics[0].code, "js-error");
+});
+
 test("маски точек входа без явного этапа, включая смешанный запуск", t => {
   const { report, error, checks } = project(t);
   const strict = report(0, "--check", "contracts", "--strong", "--skip", "require-formalization", "--entry", "main.*");
@@ -86,6 +99,19 @@ test("маски точек входа без явного этапа, вклю�
     "--entry", "main.tsp", "--entry", "missing.dsl");
   assert.deepEqual(mixed.map(item => [item.id, item.ok]), [["contracts", true], ["structurizr", false]]);
   assert.match(mixed[1].message, /\.dsl/);
+});
+
+test("отсутствующая точка входа даёт ошибку проверки TypeSpec и ошибку параметров контрактов", t => {
+  const { checks } = project(t);
+  const [typespec] = checks(1, "--entry=missing.tsp", "--check=typespec");
+  assert.equal(typespec.id, "typespec");
+  assert.equal(typespec.ok, false);
+  assert.equal(typespec.inputError, undefined);
+  assert.match(typespec.message, /missing\.tsp/);
+  const [contracts] = checks(2, "--entry=missing.tsp", "--check=contracts");
+  assert.equal(contracts.inputError, true);
+  assert.equal(contracts.report?.diagnostics[0].code, "INPUT");
+  assert.match(contracts.message, /missing\.tsp/);
 });
 
 test("текст impact показывает операции и цепочки без дополнительных строк в JSON", t => {
@@ -110,8 +136,12 @@ test("текст impact показывает операции и цепочки 
 
 test("все перечисленные этапы используют одну подготовленную модель", t => {
   const { cache, run, report, checks } = project(t);
-  const stages: { id: string; typespec: boolean }[] = JSON.parse(run(0, ["--list-stages"], "json", false));
-  assert.equal(stages.length, 21);
+  const stages: { id: string; typespec: boolean; features: string }[] = JSON.parse(run(0, ["--list-stages"], "json", false));
+  assert.equal(stages.length, 25);
+  const optional = ["dataflow", "resources", "system", "completeness"];
+  for (const name of optional) {
+    assert.equal(stages.find(row => row.id === name)?.features, "optional", name);
+  }
   const steps: object[] = JSON.parse(run(0, ["--vocabulary"], "json", false));
   assert.ok(steps.length && "ru" in steps[0] && "en" in steps[0]);
   const created = report(0, "--stage", "check", ...prepare, "--entry", "main.*", "--graphs");
@@ -120,6 +150,7 @@ test("все перечисленные этапы используют одну
   for (const { id, typespec } of stages) {
     const result = report(0, ...prepared, "--stage", id, ...(id === "strong" ? ["--skip=require-formalization"] : []));
     assert.equal(result.stage, id);
+    if (optional.includes(id)) assert.ok(Object.hasOwn(result, id));
     if (typespec) assert.deepEqual(result.cache, { status: "reused", file: cache }, id);
     else assert.ok(!("cache" in result), id);
     if (["structural", "data", "behavior"].includes(id)) {
@@ -153,6 +184,34 @@ test("текст раскрывает этап и статус кеша, уст�
   assert.ok(cleared.includes("Кеш (cleared) — " + cache));
   assert.doesNotMatch(cleared, /Покрытие/);
   assert.equal(existsSync(cache), false);
+});
+
+test("анализ данных, ресурсов, журнала и полноты доступен через набор, кеш, таймеры и отключения", t => {
+  const { root, report, error, text } = project(t);
+  const path = join(root, "suite.json");
+  const timeouts = { dataflow: 30, resources: 30, system: 30, completeness: 30 };
+  const stages = Object.keys(timeouts);
+  report(0, ...prepare);
+  for (const stage of stages) {
+    writeFileSync(path, JSON.stringify({ version: 1, contracts: { stage, specOnly: true }, timeouts }));
+    const result = report(0, ...suite, ...prepared);
+    assert.equal(result.stage, stage);
+    assert.equal(result.cache.status, "reused");
+    assert.deepEqual(result.features, []);
+    assert.equal(result.coverage.reason, "spec-only");
+    for (const name of stages) assert.equal(Object.hasOwn(result, name), name === stage);
+    const output = text(0, ...suite, ...prepared, "--feature=approval.feature", "--timeout=" + stage + "=45");
+    assert.match(output, new RegExp(stage + " — (evaluated|not-evaluated)"));
+    assert.match(output, /Изменены настройки набора — specOnly/);
+    if (stage === "completeness") {
+      assert.match(output, /completeness — evaluated, structural=.*data=.*transfers=.*behavior=/);
+      assert.match(output, /behavior operations main\.tsp:\d+:\d+ Approval\.requested/);
+    }
+  }
+  const omitted = text(0, ...prepared, "--stage=all", ...stages.map(name => "--skip=" + name));
+  for (const stage of stages) assert.ok(omitted.includes("Пропущено — " + stage + " (not-evaluated, skip:" + stage + ")"));
+  writeFileSync(path, JSON.stringify({ version: 1, contracts: { stage: "dataflow", thresholds: { flows: 90 } } }));
+  assert.match(error(...suite), /suite\.json/);
 });
 
 test("наследование точек входа для отдельного этапа и полного strong", t => {

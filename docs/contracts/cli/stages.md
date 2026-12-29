@@ -1,6 +1,6 @@
 # Независимые этапы
 
-Список 21 этапа для `--stage`, входы и команды можно получить без корня проекта.
+Список этапов для `--stage`, входы и команды можно получить без корня проекта.
 
 ```sh
 npm run --silent contracts -- --list-stages
@@ -51,6 +51,10 @@ node tools/validators/validate.mjs --list-stages --format json
 | Этап | Зависимости и результат |
 |---|---|
 | `impact` | Зависимости от изменяемого контракта до пользователей |
+| `dataflow` | [Связи входов и результатов](../design/dataflow.md) с передачами между вызовами |
+| `resources` | [Получение и освобождение ресурсов](../design/resources.md), поиск утечек |
+| `system` | [Начальное состояние системы и журнал изменений](../design/system.md) в каждом сценарии |
+| `completeness` | [Полнота проверок](../design/completeness.md) по структуре, данным и поведению. Информационная оценка без порога |
 | `boundaries` | Граничные точки и фактические наблюдения |
 | `reachability` | `boundaries` и поиск путей к состояниям |
 | `counterexamples` | `boundaries` и поиск нарушений на путях |
@@ -60,6 +64,11 @@ node tools/validators/validate.mjs --list-stages --format json
 Этапы `reachability` и `counterexamples` используют топологию протокола.
 В их отчёты раздел `termination` не входит. Чтобы проверить пути к завершению,
 выполните `--stage termination`.
+
+Этапы `dataflow`, `resources`, `system` и `completeness` входят в `all` и `strong`.
+Для отдельного `--stage system` события ресурсов вычисляются внутри этапа.
+За подробностями и диагностикой ресурсов запустите `--stage resources`.
+В обоих CLI доступна [сводка и полный отчёт JSON](report.md#данные-и-состояние-системы).
 
 Для [экспорта графов](../graphs/README.md) добавьте `--graphs`.
 Флаг `--require-formalization` добавляет проверку правил и полноты

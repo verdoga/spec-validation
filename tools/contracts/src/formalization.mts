@@ -45,7 +45,7 @@ function usesTrace(expr: unknown) {
   return false;
 }
 
-function applicable(rule: Rule) {
+export function applicable(rule: Rule, countFalseAssertion = false) {
   // Числовая запись допускает старые сценарии без проверки измерений.
   if (timingPolicy(rule.kind)) return typeof rule.args[0] !== 'number';
   const relation = relations.has(rule.kind);
@@ -54,7 +54,7 @@ function applicable(rule: Rule) {
   if (expr === undefined) return relation;
   if (validateCondition(expr, { valueOnly: !!rule.subject }).length) return false;
   const value = evaluateCondition(expr);
-  if (value !== null) return relation && value;
+  if (value !== null) return relation ? value : countFalseAssertion && !value;
   const { canPass, canFail } = possibleAnswers(expr);
   if (relation) return canPass;
   return canPass && canFail && (conditionPaths(expr).length > 0 || usesTrace(expr));
@@ -107,12 +107,13 @@ export function analyzeFormalization(ir: Spec, diagnostics: readonly Diagnostic[
   for (const rule of ir.rules) {
     const { owner, subject } = rule;
     annotated.add(owner);
+    if (!subject && behavior.has(owner)) continue;
     if (invalid.has(rule.id) || impossible.has(owner) || !applicable(rule)) continue;
     if (subject) {
       const model = subject.model ?? owner;
       if (!impossible.has(model) && !invariants.has(model)) invariants.set(model, rule.id);
       if (subject.kind === 'ModelProperty' && !fields.has(owner)) fields.set(owner, rule.id);
-    } else if (!behavior.has(owner)) behavior.set(owner, rule.id);
+    } else behavior.set(owner, rule.id);
   }
 
   const operations = section(), models = section(), properties = section();

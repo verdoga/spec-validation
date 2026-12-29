@@ -1,4 +1,5 @@
 import { predicate } from './coverage.mjs';
+import { boundaryInputs } from './boundary-types.mjs';
 import { typeIndex } from './trace-types.mjs';
 import { stringDomain } from './string-domain.mjs';
 import { scopeSamples } from './exploration-scopes.mjs';
@@ -8,6 +9,7 @@ import type { Arguments, Hints, Observations, Outcome, SampleBoundaries, SampleL
 type Field = Constraints & { type: string; name?: string; optional?: boolean };
 type Choices = [name: string, values: unknown[]][];
 type LimitInfo = Pick<SampleLimit, 'reason' | 'type' | 'size'>;
+type Position = number | '*';
 
 const literal = (name: string) => /^(?:true|false|null|-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*")$/.test(name);
 const numeric = /^(?:u?int\d+|float\d*|decimal\d*|numeric|integer|safeint)$/;
@@ -86,6 +88,7 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     observations: Observations = new Map(), details: SampleLimit[] = [], index = typeIndex(ir)) {
   const hints: Hints = new Map(), { types } = index;
   const domains = new Map<string, ReturnType<typeof stringDomain>>(), sizes = new Map<string, Set<number>>();
+  const positions = new Map<string, Set<Position>>();
   const combinations = strong ? 96 : 32, perField = strong ? 24 : 12;
   const maxDepth = strong ? 6 : 4;
   let remaining: number;
@@ -95,12 +98,29 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     if (values) values.add(value);
     else map.set(key, new Set([value]));
   }
+  // У локального элемента коллекции нет фиксированного индекса. Его
+  // варианты пробуем в нулевой позиции и как заполнение всего массива.
+  function inputPath(op: string, path: string) {
+    if (!/\.(?:\*|\d+)(?:\.|$)/.test(path)) return path;
+    const [root, ...parts] = path.split('.');
+    let address = root;
+    for (const part of parts) {
+      if (part === '*' || /^(0|[1-9]\d*)$/.test(part) && Number(part) < 0xffffffff) {
+        hint(positions, op, address, part === '*' ? '*' : Number(part));
+      }
+      address += '.' + (part === '*' ? '0' : part);
+    }
+    return address;
+  }
   for (const point of boundaries?.points ?? []) {
     if (!point.available) continue;
-    if (point.measure === 'length' || point.measure === 'items') {
-      // Размеры строк и массивов на доступных границах всегда целые JS-числа.
-      if (typeof point.value === 'number') hint(sizes, point.operation, point.path, point.value);
-    } else hint(hints, point.operation, point.path, point.value);
+    for (const source of boundaryInputs.get(point) ?? [point]) {
+      const path = inputPath(point.operation, source.path);
+      if (source.measure === 'length' || source.measure === 'items') {
+        // Размеры строк и массивов на доступных границах всегда целые JS-числа.
+        if (typeof point.value === 'number') hint(sizes, point.operation, path, point.value);
+      } else hint(hints, point.operation, path, point.value);
+    }
   }
   for (const rule of ir.rules) {
     const op = rule.owner;
@@ -108,9 +128,10 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
       if (comparisons.has(operator) && Array.isArray(args)) {
         const [left, right]: unknown[] = args;
         const first = operandPath(left);
-        const path = first ?? operandPath(right), raw = first ? right : left;
+        const input = first ?? operandPath(right), raw = first ? right : left;
         const value = raw && typeof raw === 'object' && 'literal' in raw ? raw.literal : raw;
-        if (path && (typeof value !== 'object' || value === null)) {
+        if (input && (typeof value !== 'object' || value === null)) {
+          const path = inputPath(op, input);
           hint(hints, op, path, value);
           if (typeof value === 'number') {
             hint(hints, op, path, value - 1);
@@ -250,23 +271,58 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
       candidates.push(...fields(operation, specs, path, depth + 1, schema, true).map(row => Object.values(row)));
     } else if (def?.kind === 'Array') {
       offer([]);
-      const lengths = new Set([1, 2]);
+      const requested = positions.get(key), cells = new Set<number>();
+      let required = 0;
+      for (const position of requested ?? []) {
+        const i = position === '*' ? 0 : position;
+        if (bounds.some(b => b.maxItems !== undefined && i >= b.maxItems)) continue;
+        if (1 + (i + 1) * 2 > maxSize) { fail('value-size', { reason: 'json-size', size: i + 1 }); continue; }
+        cells.add(i);
+        required = Math.max(required, i + 1);
+      }
+      const lengths = new Set<number>();
+      if (required) lengths.add(bounds.reduce((n, b) => Math.max(n, b.minItems ?? 0), required));
+      lengths.add(1);
+      lengths.add(2);
       for (const size of sizes.get(key) ?? []) lengths.add(size);
       if (key !== bound) for (const size of sizes.get(bound) ?? []) lengths.add(size);
       for (const b of bounds) {
         if (b.minItems !== undefined) lengths.add(b.minItems);
         if (b.maxItems !== undefined) lengths.add(b.maxItems);
       }
-      let elements: unknown[] | undefined;
-      for (const size of lengths) {
+      const choices = new Map<number, unknown[]>(), element = def.element;
+      function at(i: number) {
+        if (!choices.has(i)) choices.set(i, values(operation, { type: element }, path + '.' + i, depth + 1, schema + '[]'));
+        return choices.get(i)!;
+      }
+      const width = (v: unknown) => JSON.stringify(v).length + 1;
+      samples: for (const size of lengths) {
         if (!Number.isInteger(size) || size <= 0 || bounds.some(b =>
           b.minItems !== undefined && size < b.minItems || b.maxItems !== undefined && size > b.maxItems)) continue;
-        elements ??= values(operation, { type: def.element }, path + '.0', depth + 1, schema + '[]');
-        if (!elements.length) break;
-        // Проверяем размер сериализации до выделения массива для заданного порога.
-        const item = elements.find(v => 1 + size * (JSON.stringify(v).length + 1) <= maxSize);
-        if (item === undefined) { fail('value-size', { reason: 'json-size', size }); continue; }
-        if (!offer(Array(size).fill(item)) && distinct.size === perField) break;
+        // Даже однозначное число требует ещё одного символа для разделителя.
+        if (1 + size * 2 > maxSize) { fail('value-size', { reason: 'json-size', size }); continue; }
+        const selected: Choices = [];
+        for (const i of cells) if (i < size) selected.push([String(i), at(i)]);
+        const elements = selected[0]?.[1] ?? at(0);
+        if (!elements.length) continue;
+        if (!selected.length) {
+          const item = elements.find(v => 1 + size * width(v) <= maxSize);
+          if (item === undefined) { fail('value-size', { reason: 'json-size', size }); continue; }
+          if (!offer(Array(size).fill(item)) && distinct.size === perField) break;
+          continue;
+        }
+        // Меняем только запрошенные позиции. Проверяем размер всей записи
+        // до выделения массива, включая остальные одинаковые элементы.
+        const smallest = elements.reduce((a, b) => width(a) <= width(b) ? a : b);
+        for (const row of product(selected, perField, () => fail('values'))) {
+          const item = requested?.has('*') ? row[0] : smallest;
+          let length = 1 + (size - selected.length) * width(item);
+          for (const [i] of selected) length += width(row[i]);
+          if (length > maxSize) { fail('value-size', { reason: 'json-size', size }); continue; }
+          const array = Array(size).fill(item);
+          for (const [i] of selected) array[Number(i)] = row[i];
+          if (!offer(array) && distinct.size === perField) break samples;
+        }
       }
     } else {
       const parent = types.get(name.slice(0, name.lastIndexOf('.')));

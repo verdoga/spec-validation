@@ -4,7 +4,8 @@ import { inspect } from "node:util";
 export const MAX_SECONDS = 2_147_483;
 export const CONTRACT_PHASES = [
   "input", "cache", "compile", "check", "graphs", "formalization", "scenarios", "sensitivity",
-  "mutations", "boundaries", "termination", "exploration", "impact", "complexity", "minimize", "quality",
+  "mutations", "dataflow", "resources", "system", "completeness", "boundaries", "termination", "exploration",
+  "impact", "complexity", "minimize", "quality",
   "gherkin", "coverage", "reachability", "counterexamples", "structural", "data", "behavior",
 ] as const;
 export const NAMES = ["schema", "typespec", "structurizr", "links", "contracts", ...CONTRACT_PHASES] as const;

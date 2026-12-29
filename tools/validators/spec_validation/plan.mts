@@ -59,7 +59,8 @@ function selection(args: Args, root: string, config: Config) {
   if (found.has(".tsp") || found.has(".feature")) selected.add("contracts");
   if (found.has(".dsl")) selected.add("structurizr");
   if (found.has(".md")) selected.add("links");
-  return { selected, gherkin: !found.has(".tsp") && found.has(".feature") };
+  // Автоматический выбор синтаксиса Gherkin не должен отменить явный strong.
+  return { selected, gherkin: !args.strong && !found.has(".tsp") && found.has(".feature") };
 }
 
 function inputs(entries: string[], selected: Set<Check>) {

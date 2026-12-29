@@ -79,16 +79,18 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     }
     return node;
   }
-  for (const id of operations) {
-    const node = vertex(id);
-    node.operation = true;
-    node.bytes = 3 * bytes(id) + 32;
-    const cases = new Set((invocations[id] ?? []).map(item => item.scenario));
+  function observe(node: Vertex, cases: Iterable<string>) {
     for (const key of cases) {
       let item = evidence.get(key);
       if (!item) evidence.set(key, item = {id:key, seen:0, direct:0, bytes:bytes(key)});
       node.observations.push(item);
     }
+  }
+  for (const id of operations) {
+    const node = vertex(id);
+    node.operation = true;
+    node.bytes = 3 * bytes(id) + 32;
+    if (Object.hasOwn(invocations, id)) observe(node, new Set(invocations[id].map(item => item.scenario)));
   }
   const transfers = new Map(flows.map(flow => [flow.rule, chain(flow)]));
   for (const rule of rules) {
@@ -97,8 +99,11 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     const flow = transfers.get(id);
     const size = bytes(id) * (1 + Number(condition) + Number(transition) + Number(!!flow)) + (flow ? bytes(flow) : 0);
     const item = {id, condition, transition, flow, seen:0, bytes:size};
-    vertex(id).rule = item;
-    vertex(owner).context.push(item);
+    const node = vertex(id), parent = vertex(owner);
+    node.rule = item;
+    parent.context.push(item);
+    // Given проверяет инвариант значения даже без вызова операции с этим типом.
+    if (rule.kind === "invariant" && !parent.operation) observe(node, rule.evidence);
   }
   for (const edge of dependencies) {
     const from = vertex(edge.source), to = vertex(edge.target);
@@ -130,6 +135,22 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     if (rule.condition) conditions++;
     if (rule.transition) transitions++;
     if (rule.flow) chains++;
+  }
+
+  function collect(node: Vertex) {
+    for (const item of node.observations) {
+      if (item.seen !== stamp) {
+        if (!item.seen) used.scenarios.push(item.id);
+        item.seen = stamp;
+        scenarios.push(item);
+        size += item.bytes;
+      }
+      if (node.operation && node.direct === stamp && item.direct !== stamp) {
+        item.direct = stamp;
+        directScenarios.push(item);
+        size += item.bytes;
+      }
+    }
   }
 
   function directOperations(root: Vertex) {
@@ -165,7 +186,10 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
         affected.push(current);
         size += current.bytes + current.size;
       }
-      if (current.rule) touch(current.rule);
+      if (current.rule) {
+        touch(current.rule);
+        collect(current);
+      }
       for (const arc of current.edges) {
         if (arc.rule) touch(arc.rule);
         const next = arc.to;
@@ -183,19 +207,7 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     for (const op of affected) {
       // Собственные правила дают контекст, но не открывают путь к соседям.
       for (const rule of op.context) touch(rule);
-      for (const item of op.observations) {
-        if (item.seen !== stamp) {
-          if (!item.seen) used.scenarios.push(item.id);
-          item.seen = stamp;
-          scenarios.push(item);
-          size += item.bytes;
-        }
-        if (op.direct === stamp && item.direct !== stamp) {
-          item.direct = stamp;
-          directScenarios.push(item);
-          size += item.bytes;
-        }
-      }
+      collect(op);
     }
     const counts = {operations:affected.length, direct:direct.length, indirect:affected.length-direct.length,
       paths:affected.length, rules:touched.length, conditions, transitions, flows:chains, chains,

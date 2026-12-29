@@ -61,8 +61,8 @@ for (const {attributes} of report.graphs.data.edges) {
 
 В успешной трассе `attributes.rule` у ребра `step` ведёт к `@call`, у
 подтверждённого `dataFlow` к `@flow`, `@derive`, [`@inputFlow` или
-`@returnFlow`](../decorators/parent-flow.md), а у `beforeState` и
-`afterState` к `@transition`. Подстановка литерала вместо ссылки разобрана
+`@returnFlow`](../decorators/parent-flow.md) или к [`@call` с `sequence`](../decorators/sequence.md#графы-и-диагностика).
+У `beforeState` и `afterState` это ссылка на `@transition`. Подстановка литерала вместо ссылки разобрана
 [в примерах нарушений](errors.md).
 
 [К началу раздела](README.md)

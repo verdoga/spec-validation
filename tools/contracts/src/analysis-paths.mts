@@ -21,9 +21,10 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
       const t = types.get(type);
       if (['string', 'boolean', 'null'].includes(type)) return type;
       if (/^(?:numeric|integer|safeint|u?int\d+|float\d*|decimal\d*|-?\d+(?:\.\d+)?)$/.test(type)) return 'number';
+      // Идентификатор массива строковых литералов тоже начинается с кавычки.
+      if (t?.kind === 'Array' || t?.kind === 'Tuple') return 'array';
       if (type.startsWith('"')) return 'string';
       if (type === 'true' || type === 'false') return 'boolean';
-      if (t?.kind === 'Array' || t?.kind === 'Tuple') return 'array';
       if (t?.kind === 'Model' || t?.kind === 'Record') return 'object';
       type = t?.base;
     }
@@ -63,13 +64,14 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
     }
     return [...current];
   }
-  function checkPath(rule: Rule, path: string, mode: PathMode, selector = path, outcome?: string, guards?: PathGuard[]) {
+  function checkPath(rule: Rule, path: string, mode: PathMode, selector = path, outcome?: string, guards?: PathGuard[],
+      owner = rule.owner) {
     const invalid = () => {
       if (mode === 'probe') return;
       report(rule, 'condition.path', 'Неизвестный путь ' + path);
       return 'dynamic';
     };
-    let op = ops.get(rule.owner);
+    let op = ops.get(owner);
     let [root, ...parts] = selector.split('.');
     if (root === 'parent' || (root === 'self') !== !!rule.subject) return invalid();
     if (root === 'time' || root === 'index' || root === 'event') {
@@ -78,7 +80,7 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
     }
     if (root === 'iteration') return path === 'iteration.index' ? 'number' : invalid();
     if (root === 'steps' || root === 'history') {
-      const lookup = (name: string) => call(rule.owner, name);
+      const lookup = (name: string) => call(owner, name);
       const match = sitePath(selector, lookup);
       if (!match) return invalid();
       op = ops.get(lookup(match.site)!.args[1]);
@@ -92,7 +94,7 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
       if (root === 'type' && !parts.length) return 'string';
       if (root !== 'arg' && root !== 'result') return invalid();
     }
-    const dataPath = (root === 'old' || root === 'new') && parts[0] === 'data' && snapshots.get(rule.owner);
+    const dataPath = (root === 'old' || root === 'new') && parts[0] === 'data' && snapshots.get(owner);
     if (!dataPath && ['state', 'old', 'new'].includes(root) && parts.length) {
       const name = parts.join('.');
       if (protocols.has(name)) return 'string';

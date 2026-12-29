@@ -1,9 +1,10 @@
 import { analyzeSpec, type Analysis } from "./analysis.mjs";
 import { predicate } from "./coverage.mjs";
 import { contractGraph } from "./contract-graph.mjs";
+import { inspect } from "./expression-check.mjs";
 import { createSimulator } from "./trace.mjs";
 import { impactWalker } from "./impact-walk.mjs";
-import { sitePath } from "./iterations.mjs";
+import { sitePath, stopOutcomes } from "./iterations.mjs";
 import { parentFlow } from "./parent-flow.mjs";
 import { timingPolicy } from "./timing.mjs";
 import type { Diagnostic, Spec, StructuralGraph } from "./model.mjs";
@@ -51,6 +52,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
     if (kind === "declares" || kind === "inherits") link(source, target, "structural", kind);
     else link(target, source, "structural", kind, undefined, true);
   });
+  const protocols = new Set(ir.rules.filter(rule => rule.kind === "protocol").map(rule => rule.owner));
   for (const rule of ir.rules) {
     defaults.add(rule.id);
     link(rule.id, rule.owner, "behavior", "owner", rule.id);
@@ -59,10 +61,32 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
       link(step, rule.id, "behavior", "site", rule.id);
       link(rule.id, rule.owner+"#"+step, "behavior", "site", rule.id);
       if (options?.on) link(options.on, rule.id, "behavior", "on", rule.id);
+      if (options?.pauseOn) link(options.pauseOn, rule.id, "behavior", "pauseOn", rule.id);
+      for (const outcome of stopOutcomes(options)) link(outcome, rule.id, "behavior", "stopOn", rule.id);
     }
     if (rule.kind === "protocol") {
       link(rule.args[1], rule.id, "behavior", "scope", rule.id);
     }
+    if (rule.kind === "delivers") link(rule.args[0], rule.id, "behavior", "delivers", rule.id);
+    if (rule.subject) link(rule.owner, rule.id, "behavior", "invariant", rule.id, true);
+    if (!protocols.size) continue;
+    const expr = timingPolicy(rule.kind) ? rule.args[0] : predicate(rule);
+    if (!expr || typeof expr !== "object") continue;
+    // В графе данных inState(P.A) и path(state.P) имеют общий путь.
+    // Только явное чтение пути зависит от всех состояний протокола.
+    const refs = new Set<string>();
+    inspect(expr, {
+      validState(name) {
+        refs.add(name);
+        return true;
+      },
+      resolvePath(path) {
+        const name = /^(?:old|new|state)\.(.+)$/.exec(path)?.[1];
+        if (name && protocols.has(name)) refs.add(name);
+        return undefined;
+      },
+    });
+    for (const ref of refs) link(ref, rule.id, "data", "operand", rule.id);
   }
   graphs.behavior.forEachNode((key, attr) => {
     names.add(key);
@@ -72,8 +96,11 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
     }
     if (attr.kind === "Resource") link(attr.ref, key, "behavior", "resource");
   });
-  graphs.behavior.forEachEdge((_, attr, from, to) => {
+  graphs.behavior.forEachEdge((_, attr, from, to, _source, target) => {
     const { kind, rule } = attr;
+    // Ссылка на тип в @writes, @emits и других производящих эффектах
+    // не разворачивает сам поток ресурса от потребителя к производителю.
+    if (target.kind === "Resource") link(target.ref, from, "behavior", kind, rule);
     if (kind === "transition") {
       link(from, rule, "behavior", kind, rule);
       link(to, rule, "behavior", kind, rule);

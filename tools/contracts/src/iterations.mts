@@ -1,9 +1,28 @@
 import { conditionPaths } from './conditions.mjs';
+import { validPath } from './expression-values.mjs';
 
-interface RepeatOptions { forEach?: unknown; count?: number }
+export interface CallOptions {
+  forEach?: unknown;
+  count?: number;
+  parameter?: string;
+  after?: string;
+  on?: string;
+  always?: boolean;
+  when?: unknown;
+  stopOn?: string | string[];
+  sequence?: string;
+  key?: string;
+  pauseOn?: string;
+  observed?: string;
+}
 type SiteLookup = (site: string) => unknown;
 
-export const repeating = (options?: RepeatOptions) => options?.forEach !== undefined || (options?.count ?? 0) > 1;
+export const repeating = (options?: CallOptions) =>
+  options?.forEach !== undefined || options?.sequence !== undefined || (options?.count ?? 0) > 1;
+export function stopOutcomes(options?: CallOptions): readonly string[] {
+  const stop = options?.stopOn;
+  return stop === undefined ? [] : Array.isArray(stop) ? stop : [stop];
+}
 export const collectionExpr = <T,>(value: T) => typeof value === 'string' ? { path: value } : value;
 
 // Имя места включает пространство имён. Ищем само объявление, а не
@@ -18,6 +37,22 @@ export function sitePath(path: string, lookup: SiteLookup) {
       return { root, site, parts: end === -1 ? [] : path.slice(end + 1).split('.') };
     }
     if (end === -1) return;
+  }
+}
+
+type SequencePath = { fields: string[] } & (
+  { parameter: string; name?: never } | { name: string; parameter?: never }
+);
+
+export function sequencePath(path: unknown, lookup: SiteLookup): SequencePath | undefined {
+  if (!validPath(path)) return;
+  if (path.startsWith('arg.')) {
+    const [, parameter, ...fields] = path.split('.');
+    return { parameter, fields };
+  }
+  const step = sitePath(path, lookup);
+  if (step?.root === 'steps' && step.parts[0] === 'result') {
+    return { name: step.site, fields: step.parts.slice(1) };
   }
 }
 

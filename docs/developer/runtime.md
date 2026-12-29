@@ -17,6 +17,14 @@
 Родитель следит за временем даже при синхронной работе компилятора.
 Повторный вход в фазу расходует остаток её лимита.
 
+Без активного таймера и подготовки `compileSpec` и `runValidation` начинают
+компиляцию в вызывающем потоке. При первом импорте JavaScript за пределами
+компилятора и встроенных декораторов загрузка останавливается до исполнения
+модуля. [Отдельный поток](../../tools/contracts/src/compile-worker.mts)
+заново компилирует точки входа со свежим кешем ES-модулей и CommonJS.
+Родитель восстанавливает типы и структурный граф. При запуске с таймером
+или подготовкой весь анализ уже изолирован и второй поток не требуется.
+
 При добавлении фазы согласуйте `phase(...)` в [index.mts](../../tools/contracts/src/index.mts),
 `timeoutPhases` и группы имён в [timeouts.mts](../../tools/contracts/src/timeouts.mts),
 `CONTRACT_PHASES` в [timeout-options.mts](../../tools/validators/spec_validation/timeout-options.mts)
@@ -29,9 +37,13 @@
 | Получатель | Что проверить при изменении формата |
 |---|---|
 | Вызывающий код через API | После `postMessage` [report-transfer.mts](../../tools/contracts/src/report-transfer.mts) восстанавливает словари без прототипа, точные числа и типы данных сценария. Сравните отчёты с таймером и без него через `assert.deepEqual`. |
-| Самостоятельный CLI | Рабочий поток сам выводит отчёт и возвращает `rendered: true`. Для большого JSON [json-report.mts](../../tools/contracts/src/json-report.mts) пишет части по мере готовности получателя. |
+| Самостоятельный CLI | Рабочий поток передаёт части отчёта по протоколу и возвращает `rendered: true`. Родитель подтверждает каждую запись в stdout. Для большого JSON [json-report.mts](../../tools/contracts/src/json-report.mts) формирует части по мере готовности получателя. |
 | Общий CLI | [cli-report.mts](../../tools/contracts/src/cli-report.mts) составляет сводку для [summary.mts](../../tools/validators/spec_validation/checks/summary.mts). В режиме JSON за строкой со сводкой идёт полный отчёт. Общий CLI читает его из временного файла с байтового смещения `reportOffset`. |
 
+Вывод импортированного JavaScript в `console.log` и `process.stdout`
+[родитель направляет в stderr](../../tools/contracts/src/start-worker.mts).
+Канал отчёта остаётся отдельным до завершения потока. При проверке изменений
+запустите [js-imports.test.mts](../../tools/contracts/test/js-imports.test.mts).
 Для наблюдения за фазами можно включить внутренний канал прогресса.
 Метки попадут в stderr, JSON останется в stdout.
 
@@ -54,6 +66,9 @@ SPEC_VALIDATION_PHASE_PROGRESS=1 node tools/contracts/src/cli.mjs \
 а для графов — `graphRecords` и `restoreGraph`. В случае несовместимости
 обновите `version`. Функция `fingerprint` учитывает собранные модули
 контрактов, а `trackImports` фиксирует обращения компилятора к файлам.
+Для прямого импорта `.js` он также фиксирует ближайший `package.json`
+и отсутствие манифестов на пути к нему. Поиск от каталога модуля идёт
+вверх по реальному пути до первого манифеста, `node_modules` или корня.
 Перед сравнением [актуальности кеша](../contracts/cli/cache-validity.md)
 пересоберите исходники.
 

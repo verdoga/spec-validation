@@ -78,6 +78,7 @@ type ScenarioNode = Located & (
 interface EdgeAttributes extends Located {
   site?: string;
   iteration?: number;
+  planIndex?: number;
   instance?: number;
   rule?: string;
   rules?: string[];
@@ -172,6 +173,7 @@ export interface Call extends TimingCall<CallStep> {
   parent?: Call;
   context: CallContext;
   callRule?: string;
+  planIndex?: number;
   protocols: Map<string, string>;
   transitions?: Map<string, TransitionGroup>;
   flowRules: Map<string, string[]>;

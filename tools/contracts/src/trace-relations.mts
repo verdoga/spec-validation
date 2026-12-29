@@ -1,5 +1,7 @@
-import { checkCall, pairedProducer } from './trace-iterations.mjs';
+import { activeCall, checkCall, pairedProducer } from './trace-iterations.mjs';
+import { checkSequences } from './trace-sequence.mjs';
 import { predicate } from './coverage.mjs';
+import { budget, unknown } from './expression-values.mjs';
 import { checkAtomic } from './trace-snapshots.mjs';
 import { checkInput, checkReturn } from './trace-parent-flow.mjs';
 import { suppliedReference } from './trace-references.mjs';
@@ -16,6 +18,7 @@ type ReplayRule = Rule & { [replayChange]?: MutationKind };
 
 interface Relations {
   call: Call;
+  resource?: (rule: Rule, call: Call) => void;
   previous: ReadonlySet<string>;
   consumed: Set<string>;
   test: TestRule;
@@ -41,7 +44,9 @@ function consume(call: Call, rule: Rule, consumed: Set<string>, stop: Stop) {
     if (!field || !record || (value === undefined && !record.origin)) {
       stop('CONDITION_UNKNOWN', 'Не определён идентификатор ресурса ' + name, call.step, rule);
     }
-    key = JSON.stringify([field.type, value === undefined ? ['ref', record.origin] : ['value', value]]);
+    const token = value === undefined ? record.origin : budget().key(value);
+    if (token === unknown) stop('CONDITION_UNKNOWN', 'Превышен бюджет сравнения ресурса ' + name, call.step, rule);
+    key = JSON.stringify([field.type, value === undefined ? 'ref' : 'value', token]);
   }
   if (consumed.has(key)) stop('RESOURCE_REUSED', 'Повторное потребление ' + name, call.step, rule);
   consumed.add(key);
@@ -87,25 +92,38 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
         (receiver.op.id === rule.args[4] && receiver.step.site !== source && receiver.step.site !== target &&
           receiver.context.index < consumer.context.index && (expectedMapper === undefined || receiver === expectedMapper)));
     if (!matches) stop('FLOW_ORIGIN', 'Неверный источник аргумента ' + param + ' для ' + target, consumer.step, rule);
+    if (derive && receiver && input) {
+      // Один преобразователь может снабжать несколько получателей. У его
+      // входа одно ребро, проверенное тем же правилом, что и выходы.
+      const rules = receiver.flowRules.get(input.name);
+      if (!rules) receiver.flowRules.set(input.name, [rule.id]);
+      else if (rules.at(-1) !== rule.id) rules.push(rule.id);
+    }
     if (!consumer.flowRules.has(name)) consumer.flowRules.set(name, []);
     consumer.flowRules.get(name)!.push(rule.id);
     hit('flows', rule.id);
   }
 }
 
-export function verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations }: Relations) {
+export function verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations, resource }: Relations) {
   const rules: ReplayRule[] = call.rules;
+  let sequences: Rule[] | undefined;
+  const confirm = (rule: ReplayRule, count?: number) =>
+    checkCall(rule, call, hit, stop, emptyIterations, rule[replayChange], count);
   for (const rule of rules) {
     if (['requires', 'ensures', 'invariant', 'transition'].includes(rule.kind)) continue;
     if (rule.kind === 'returnFlow' && call.type !== rule.args[2]) continue;
     const enabled = predicate(rule) === undefined || test(rule, call);
     if (rule.kind === 'call') {
-      checkCall(rule, call, enabled, hit, stop, emptyIterations, rule[replayChange]);
+      if (!activeCall(rule, call, enabled, stop)) continue;
+      if (rule.args[2]?.sequence !== undefined) (sequences ??= []).push(rule);
+      else confirm(rule);
       continue;
     }
     if (!enabled) continue;
     const target: string = rule.args[0];
     switch (rule.kind) {
+      case 'acquires': case 'releases': resource?.(rule, call); break;
       case 'inputFlow': checkInput(rule, call, hit, stop, index, rule[replayChange] === 'replaceSource'); break;
       case 'returnFlow': checkReturn(rule, call, hit, stop, index, rule[replayChange] === 'replaceSource'); break;
       case 'flow': case 'derive': checkFlow(rule, call, hit, stop, index); break;
@@ -128,4 +146,5 @@ export function verifyRelations({ call, previous, consumed, test, hit, stop, ind
         break;
     }
   }
+  if (sequences) checkSequences(call, sequences, stop, confirm);
 }

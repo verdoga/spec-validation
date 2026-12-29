@@ -1,9 +1,13 @@
+import { Console } from "node:console";
+import type { Writable } from "node:stream";
 import { writeJsonReport } from "./json-report.mjs";
 import { metrics as coverageMetrics } from "./coverage.mjs";
 import type { Diagnostic } from "./model.mjs";
 import type { GraphMetrics } from "./analysis.mjs";
 import type { Numeric } from "./exact.mjs";
 import type { FormalizationSection } from "./formalization.mjs";
+import type { CompletenessMetric, CompletenessReport } from "./completeness.mjs";
+import type { DataFlowReport } from "./dataflow.mjs";
 import type { ImpactReport } from "./impact-model.mjs";
 import type { MutationReport, MutationResult, MutationSummary } from "./mutation-model.mjs";
 import { skipLines, type SkipName } from "./skip-plan.mjs";
@@ -12,7 +16,7 @@ import type { ReportFormat, ValidationReport } from "./validation-report.mjs";
 const graphNames = ["structural", "data", "behavior", "scenarios"] as const;
 type Formalization = NonNullable<ValidationReport["formalization"]>;
 
-function mutationReport(report: MutationReport, details: boolean) {
+function mutationReport(console: Console, report: MutationReport, details: boolean) {
   const rate = (value: MutationSummary) => value.percent === null ? "без оценки" : value.percent.toFixed(2) + "%";
   const summary = (value: MutationSummary) => value.detected + "/" + value.total + " (" + rate(value) + ")" +
     ", пропущено " + value.survived + ", без проверки " + value.untested + ", исключено " + value.skipped;
@@ -30,7 +34,7 @@ function mutationReport(report: MutationReport, details: boolean) {
   }
 }
 
-function formalizationReport(report: Formalization) {
+function formalizationReport(console: Console, report: Formalization) {
   if (report.status !== "evaluated") return console.log("Формализация — " + report.reason);
   for (const [key, name] of [["operations", "операции"], ["models", "модели"], ["properties", "свойства"]] as const) {
     const { covered, total, percent, missing, exempt } = report[key];
@@ -72,7 +76,7 @@ function* diagnosticLines(diagnostics: readonly Diagnostic[]) {
   }
 }
 
-function textReport(report: ValidationReport) {
+function textReport(console: Console, report: ValidationReport) {
   const {ok, diagnostics, metrics, stage, coverage, scenarios, sensitivity} = report;
   console.log((ok ? "OK " : "FAIL ") + stage);
   for (const line of skipLines(report)) console.log(line);
@@ -84,7 +88,7 @@ function textReport(report: ValidationReport) {
   if (metrics.operations !== undefined) {
     console.log("Операций " + metrics.operations + ", типов " + metrics.types + ", правил " + metrics.rules);
   }
-  if (report.formalization && !report.skipReasons?.formalization) formalizationReport(report.formalization);
+  if (report.formalization && !report.skipReasons?.formalization) formalizationReport(console, report.formalization);
   const graphLine = (label: string, m: GraphMetrics) => console.log(label + " — узлов " + m.nodes + ", рёбер " + m.edges +
     ", ветвлений " + m.branches + ", циклических компонент " + m.cyclic + ", ранг " + m.rank);
   for (const kind of graphNames) {
@@ -105,20 +109,24 @@ function textReport(report: ValidationReport) {
     console.log("Подмены состояний (" + sensitivity.status + ") — обнаружено " + sensitivity.detected + " из " + sensitivity.total +
       ", пропущено " + sensitivity.survived + ", без проверки " + sensitivity.untested);
   }
-  if ("results" in report.mutations) mutationReport(report.mutations, stage === "mutations");
-  designSummary(report);
+  if ("results" in report.mutations) mutationReport(console, report.mutations, stage === "mutations");
+  designSummary(console, report);
   if (stage === "impact" && report.impact && "results" in report.impact) {
     for (const line of impactLines(report.impact)) console.log(line);
   }
   if (report.strong || ["boundaries","reachability","counterexamples"].includes(stage)) {
     const {boundaries, reachability, counterexamples} = report;
     const search = reachability && "sampleLimits" in reachability ? reachability : counterexamples;
-    if (boundaries && "unsupported" in boundaries) printLimits("Ограничения анализа границ", boundaries.unsupported);
-    if (search && "sampleLimits" in search) printLimits("Ограничения подбора значений", search.sampleLimits);
+    if (boundaries && "unsupported" in boundaries) printLimits(console, "Ограничения анализа границ", boundaries.unsupported);
+    if (search && "sampleLimits" in search) printLimits(console, "Ограничения подбора значений", search.sampleLimits);
   }
   const {lines, total} = detailLines(report, 20);
   for (const line of lines) console.log("  "+line);
-  if (total > lines.length) console.log("  Ещё строк "+(total-lines.length)+", полный отчёт — --format json");
+  if (total > lines.length) {
+    const more = total - lines.length;
+    if (stage === "completeness" || stage === "dataflow") console.log("  Ещё пропусков " + more + ". Подробности — --format json");
+    else console.log("  Ещё строк "+more+", полный отчёт — --format json");
+  }
   if (report.strong || (report.gherkin && "reason" in report.gherkin && report.gherkin.reason === "spec-only")) {
     for (const key of ["gherkin","coverage","mutations","sensitivity"] as const) {
       const section = report[key];
@@ -164,14 +172,14 @@ interface Limit {
   value?: Numeric | null;
 }
 
-function printLimits(title: string, items: readonly Limit[]) {
+function printLimits(console: Console, title: string, items: readonly Limit[]) {
   if (!items?.length) return;
   const max = 5;
   console.log("  "+title+" ("+items.length+")");
   for (const {operation,path,paths,rule,limit,reason,size,value} of items.slice(0,max)) {
     const details = [limit, reason];
     if (size !== undefined) details.push("размер "+size);
-    if (value !== undefined) details.push("значение "+value);
+    if (value !== undefined) details.push("значение "+displayNumber(value));
     const focus = path ?? (paths?.length ? paths.slice(0,3).join(", ") : rule);
     console.log("    "+[operation,focus].filter(Boolean).join(" ")+" — "+details.filter(Boolean).join(", "));
   }
@@ -179,7 +187,23 @@ function printLimits(title: string, items: readonly Limit[]) {
 }
 
 function displayNumber(value: Numeric | null) {
-  return typeof value === "object" ? value?.$integer ?? value : value;
+  return typeof value === "object" ? value?.$integer ?? value?.$rational?.join("/") ?? value : value;
+}
+
+function flowCounts({inputs, results}: DataFlowReport) {
+  // При исчерпании поиска незамкнутый конец ещё может иметь связь.
+  const unchecked = (inputs.percent === null ? inputs.missing : 0) + (results.percent === null ? results.missing : 0);
+  return {missing:inputs.missing + results.missing - unchecked, unchecked};
+}
+
+function completenessSummary({structural, data, behavior, gapCount, examplesTruncated}: CompletenessReport) {
+  function ratio(name: string, metric: CompletenessMetric) {
+    const rate = metric.percent === null ? metric.reason ?? metric.status : metric.percent.toFixed(2) + "%";
+    return name + " " + metric.checked + "/" + metric.total + " (" + rate + ")" +
+      (metric.unchecked ? ", не проверено " + metric.unchecked : "");
+  }
+  return [ratio("structural", structural), ratio("data", data), ratio("transfers", data.categories.transfers),
+    ratio("behavior", behavior), "пропусков " + gapCount].join(", ") + (examplesTruncated ? ", примеры сокращены" : "");
 }
 
 function detailLines(report: ValidationReport, limit: number) {
@@ -207,7 +231,28 @@ function detailLines(report: ValidationReport, limit: number) {
   }
   const points = show("boundaries") && boundaries && "points" in boundaries ? boundaries : undefined;
   const missing = points?.missing.length ?? 0;
-  const total = lines.length + missing;
+  const flow = stage === "dataflow" && report.dataflow && "findings" in report.dataflow ? report.dataflow : undefined;
+  let total = lines.length + missing;
+  if (stage === "completeness" && report.completeness && "gaps" in report.completeness) {
+    const {gaps, gapCount} = report.completeness;
+    total += gapCount;
+    for (const {graph, check, source, owner, message} of gaps.slice(0, limit)) {
+      const place = [source?.file, source?.line, source?.column].filter(Boolean).join(":");
+      lines.push([graph, check, place, owner].filter(Boolean).join(" ") + " — " + message);
+    }
+  }
+  if (flow) {
+    total += flowCounts(flow).missing;
+    for (const item of flow.findings) {
+      if (lines.length >= limit) break;
+      // Необъявленные передачи уже перечислены в diagnostics.
+      if (item.code === "DATAFLOW_UNDECLARED") continue;
+      const group = item.code === "DATAFLOW_INPUT_MISSING" ? flow.inputs : flow.results;
+      if (group.percent === null) continue;
+      const place = [item.source?.file, item.source?.line, item.source?.column].filter(Boolean).join(":");
+      lines.push([item.code, place, item.owner, item.site].filter(Boolean).join(" ") + " — " + item.message);
+    }
+  }
   if (points && missing) for (const p of points.points) {
     if (lines.length >= limit) break;
     if (!p.available || p.evidence.length) continue;
@@ -219,13 +264,31 @@ function detailLines(report: ValidationReport, limit: number) {
   return {lines:lines.slice(0,limit), total};
 }
 
-function designSummary(report: ValidationReport) {
+function designSummary(console: Console, report: ValidationReport) {
+  const {dataflow, resources, system, completeness} = report;
   const {impact, complexity, termination, reachability, counterexamples, boundaries, minimize} = report;
   function line(name: SkipName, data: {status: string; reason?: string}, info?: string) {
     if (report.skipReasons?.[name]) return;
     const status = [data.status, data.reason].filter(Boolean).join(", ");
     console.log(name + " (" + status + ")" + (info ? " — " + info : ""));
   }
+  if (dataflow && "inputs" in dataflow) {
+    const linked = (group: {linked: number; total: number}) => group.linked + "/" + group.total;
+    const {missing, unchecked} = flowCounts(dataflow);
+    line("dataflow", dataflow,
+      "связаны входы " + linked(dataflow.inputs) + ", результаты " + linked(dataflow.results) +
+      ", передачи " + linked(dataflow.transfers) + (dataflow.transfers.reason ? " (" + dataflow.transfers.reason + ")" : "") +
+      ", пропусков в контракте " + missing + ", передач без правила " + dataflow.transfers.missing +
+      (unchecked ? ", не проверено " + unchecked : "") + (dataflow.missingIndex ? ", примеры сокращены" : ""));
+  } else if (dataflow) line("dataflow", dataflow);
+  if (resources) line("resources", resources, "contracts" in resources ?
+    "путей в контрактах " + resources.contracts.paths + ", утечек " + resources.contracts.leaks +
+    ". В сценариях получено " + resources.acquired +
+    ", освобождено " + resources.released + ", утечек " + resources.leaks + ", неопределённых случаев " + resources.unknown : undefined);
+  if (system) line("system", system, "scenarios" in system ?
+    "протоколов " + system.initial.length + ", сценариев " + system.scenarios.length +
+    ", изменений " + system.changes + ", события ресурсов — " + system.resourceEvents : undefined);
+  if (completeness) line("completeness", completeness, "structural" in completeness ? completenessSummary(completeness) : undefined);
   // Даже при отсутствии целей impact указывает формат вывода и число операций.
   if (impact) line("impact", impact, "mode" in impact ?
     "обработано целей " + impact.processed + "/" + impact.total + ", формат " + impact.mode +
@@ -279,6 +342,7 @@ function formalizationSummary(report: Formalization) {
 // Внутренний обмен с общим CLI. Сводка содержит только данные для summary(),
 // включая все диагностики. Полный JSON при запросе идёт отдельным потоком.
 function bridgeSummary(report: ValidationReport) {
+  const {dataflow, resources, system, completeness} = report;
   const {ok, stage, strong, diagnostics, metrics, coverage, mutations, formalization, impact, minimize} = report;
   const graphCounts: Record<string, Scalar | Counts> = counts(metrics);
   for (const key of graphNames) {
@@ -297,6 +361,18 @@ function bridgeSummary(report: ValidationReport) {
     gherkin: report.gherkin && counts(report.gherkin),
     sensitivity: counts(report.sensitivity),
     mutations: mutationSummary(mutations, stage === "mutations"),
+    dataflow: dataflow && {...counts(dataflow), ...("inputs" in dataflow && {
+      inputs:counts(dataflow.inputs), results:counts(dataflow.results), transfers:counts(dataflow.transfers),
+    })},
+    resources: resources && {...counts(resources), ...("contracts" in resources && {contracts:counts(resources.contracts)})},
+    system: system && {...counts(system), ...("scenarios" in system && {
+      initialCount:system.initial.length, scenarioCount:system.scenarios.length,
+    })},
+    completeness: completeness && {...counts(completeness), ...("structural" in completeness && {
+      structural:counts(completeness.structural), behavior:counts(completeness.behavior),
+      data:{...counts(completeness.data), categories:{transfers:counts(completeness.data.categories.transfers)}},
+      ...(stage === "completeness" && {gaps:completeness.gaps.slice(0,20)}),
+    })},
     impact: impact && {...counts(impact), ...(stage === "impact" && "results" in impact && {lines:[...impactLines(impact)]})},
     complexity: report.complexity && counts(report.complexity),
     termination: report.termination && counts(report.termination),
@@ -308,17 +384,16 @@ function bridgeSummary(report: ValidationReport) {
   };
 }
 
-async function writeReport(report: ValidationReport) {
+async function writeReport(report: ValidationReport, output: Writable) {
   const bridge = process.env.SPEC_VALIDATION_BRIDGE;
-  if (!bridge) return writeJsonReport(report, process.stdout);
+  if (!bridge) return writeJsonReport(report, output);
   const {format, overrides}: {format: ReportFormat; overrides?: string[]} = JSON.parse(bridge);
   const summary = bridgeSummary(report);
-  if (format === "text") return writeJsonReport({...summary, graphs:report.graphs}, process.stdout);
+  if (format === "text") return writeJsonReport({...summary, graphs:report.graphs}, output);
   if (overrides?.length) report.overrides = overrides;
-  console.log(JSON.stringify({summary}));
-  return writeJsonReport(report, process.stdout);
+  return writeJsonReport(report, output, {summary});
 }
 
-export function renderReport(report: ValidationReport, format: ReportFormat) {
-  return format === "json" ? writeReport(report) : textReport(report);
+export function renderReport(report: ValidationReport, format: ReportFormat, output: Writable = process.stdout) {
+  return format === "json" ? writeReport(report, output) : textReport(new Console(output, process.stderr), report);
 }

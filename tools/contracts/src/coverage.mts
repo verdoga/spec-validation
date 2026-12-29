@@ -38,7 +38,7 @@ const conditional = new Set([
 export function predicate({ kind, args }: Rule): unknown {
   if (['requires', 'ensures', 'invariant'].includes(kind)) return args[0];
   const i = optionPositions.get(kind);
-  if (i !== undefined) return args[i + 1] ?? args[i]?.when;
+  if (i !== undefined) return args[i + 1] === undefined ? args[i]?.when : args[i + 1];
   if (conditional.has(kind)) return args[1];
 }
 

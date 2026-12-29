@@ -49,8 +49,8 @@ export function assessSensitivity(ir: Spec | null | undefined, scenarios: readon
     const item: Omit<SensitivityResult, 'status'> = { rule: rule.id, source: rule.source, from, to, alternate, scenarios: [] };
     let hit = false;
     const candidates = evidence.get(rule.id) ?? [];
-    if (!candidates.length) item.reason = 'uncovered';
-    else if (!alternate || !valid) item.reason = 'no-alternative';
+    if (!alternate || !valid) item.reason = 'no-alternative';
+    else if (!candidates.length) item.reason = 'uncovered';
     else {
       const replacement = { ...rule, args: [from, alternate, ...rule.args.slice(2)] };
       const change = { rule, replacement };

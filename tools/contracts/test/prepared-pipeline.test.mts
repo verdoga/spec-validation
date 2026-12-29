@@ -25,7 +25,7 @@ function command(cwd: string, status: number, args: string[], env: NodeJS.Proces
   return proc;
 }
 
-test("21 этап на подготовленной модели даёт те же отчёты, что и отдельные запуски", async t => {
+test("этапы на подготовленной модели дают те же отчёты, что и отдельные запуски", async t => {
   const root = approval, file = join(await folder(t), "model.cache");
   const phases = [];
   const {cache, ...initial} = await runValidation({root, prepare:file}, {phase:key => phases.push(key)});

@@ -59,10 +59,13 @@ export function parseInteger(text: unknown) {
   if (validInteger(text)) return reduce(BigInt(text), 1n);
 }
 
-// Сосед на целочисленной шкале может пересечь границу безопасных чисел JS.
+// Деление bigint усекает к нулю. У дроби сдвигаем частное только со
+// стороны, дальней от нуля. По обе стороны целого нужен шаг в единицу.
 export function adjacentInteger(value: unknown, direction: number) {
   const p = parts(value);
-  if (p?.d === 1n) return reduce(p.n + BigInt(direction), 1n);
+  if (!p) return;
+  const step = p.d === 1n || (p.n > 0n) === (direction > 0) ? BigInt(direction) : 0n;
+  return reduce(p.n / p.d + step, 1n);
 }
 
 // Вызывается после разрешения целочисленного типа входного значения.

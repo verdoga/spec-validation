@@ -58,7 +58,7 @@ export function fromCli(args: Args): ContractOptions {
   return options;
 }
 
-function removeSkipped(options: ContractOptions, skip: SkipPlan): void {
+function removeSkipped(options: ContractOptions, skip: SkipPlan, specOnly: boolean): void {
   if (skip["require-formalization"]) delete options.requireFormalization;
   if (skip.gherkin) {
     delete options.features;
@@ -69,10 +69,13 @@ function removeSkipped(options: ContractOptions, skip: SkipPlan): void {
     delete options.depth;
     delete options.explorationBudget;
   }
-  if (skip.mutations) {
+  if (specOnly || skip.mutations) {
     delete options.mutationBudget;
     delete options.mutationKinds;
   }
+  // Без исполнения сценариев нет измерений ни для одного порога набора.
+  // Сами граничные точки остаются доступны для статического анализа.
+  if (specOnly || skip.scenarios) delete options.thresholds;
   if (options.thresholds) for (const metric of Object.keys(options.thresholds)) {
     const section = metric === "boundaries" || metric === "sensitivity" || metric === "mutations" ? metric : "coverage";
     if (skip[section]) delete options.thresholds[metric];
@@ -100,7 +103,10 @@ function forStage(options: ContractOptions, stage: string, specOnly: boolean): v
   }
   if (specOnly || ["compile", "check", "formalization", "graphs", "structural", "data", "behavior",
     "complexity", "termination"].includes(stage)) delete options.features;
-  if (!["all", "impact", "boundaries", "reachability", "counterexamples"].includes(stage)) delete options.specOnly;
+  if (!["all", "impact", "boundaries", "reachability", "counterexamples",
+    "dataflow", "resources", "system", "completeness"].includes(stage)) {
+    delete options.specOnly;
+  }
   if (!["all", "impact"].includes(stage)) delete options.targets;
   if (!["all", "reachability", "counterexamples"].includes(stage)) {
     delete options.depth;
@@ -145,7 +151,7 @@ export function merge(original: ContractSettings, explicit: ContractOptions): Co
     throw new Error("--skip для контрактов допустим только на этапах strong и all");
   }
   forStage(inherited, effective, !!explicit.specOnly);
-  removeSkipped(inherited, skip);
+  removeSkipped(inherited, skip, !!explicit.specOnly);
   if (explicit.features) delete inherited.specOnly;
   const thresholds = { ...inherited.thresholds, ...explicit.thresholds };
   const merged: ContractOptions = { ...inherited, ...explicit, stage: effective, thresholds };

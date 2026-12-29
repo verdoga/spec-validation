@@ -1,11 +1,14 @@
 import { inspect } from './expression-check.mjs';
 import { restrictVariants } from './expression-types.mjs';
+import { record } from './expression-values.mjs';
+import { historyOps, operation } from './expression-operators.mjs';
 import { arrayType, type TypeIndex } from './trace-types.mjs';
 import { sitePath } from './iterations.mjs';
-import { isNumeric, parseInteger, type Numeric } from './exact.mjs';
+import { compareNumbers, exactOps, isNumeric, type Numeric } from './exact.mjs';
+import type { Spend } from './value-operators.mjs';
 import type { Operation, Rule } from './model.mjs';
 import type { ExpressionInfo, Inspection, OperationVisit, PathGuard, PathMode, Visitor } from './expression-model.mjs';
-import type { Field, Shape } from './boundary-types.mjs';
+import type { BoundaryInput, Field, Shape } from './boundary-types.mjs';
 
 const reverse = { lt: 'gt', le: 'ge', gt: 'lt', ge: 'le', eq: 'eq', ne: 'ne' } as const;
 export const integral = /^(?:u?int\d+|integer|safeint)$/;
@@ -41,11 +44,12 @@ export interface Comparison {
   pointer: string;
   path: string;
   side: 0 | 1;
-  threshold: Numeric;
+  threshold?: Numeric;
   measure: 'value' | 'items';
   operator: keyof typeof reverse;
   shifted: boolean;
-  reference?: string;
+  reference?: BoundaryInput;
+  sources?: BoundaryInput[];
   alternatives: Shape[];
 }
 
@@ -56,19 +60,75 @@ function isComparison(op: string): op is keyof typeof reverse {
   return Object.hasOwn(reverse, op);
 }
 
-function argument(value: unknown): { path?: unknown; count?: unknown; integer?: unknown; literal?: unknown } {
-  return value !== null && typeof value === 'object' ? value : {};
+// undefined — динамическое выражение, null — константа с неизвестным
+// значением. Во втором случае нельзя молча пропустить сравнение.
+function thresholdOf(expr: unknown, spend: Spend): Numeric | null | undefined {
+  if (typeof expr === 'number') return expr;
+  if (!record(expr)) return;
+  if (typeof expr.literal === 'number') return expr.literal;
+  for (const op of ['integer', 'decimal', 'rational'] as const) {
+    const arg = expr[op], text = record(arg) ? arg.literal : arg;
+    if (typeof text !== 'string') continue;
+    const exact = exactOps[op].run([text], { spend });
+    if (!isNumeric(exact)) return null;
+    if (typeof exact === 'number' || exact.$integer) return exact;
+    // Соседи Number применимы только при точном обратном преобразовании
+    // кратчайшей десятичной записи. Иначе сохраняем дробь целиком.
+    const n = Number(exactOps.numberText.run([exact], { spend }));
+    return compareNumbers(n, exact) === 0 ? n : exact;
+  }
+}
+
+// В проверенном условии с единственным внешним путём заменяем count(path)
+// самим путём, а при вычислении передаём по этому адресу число. Проекция
+// неприменима, если нужен сам массив, его элементы или снимок. Копии узлов
+// нужны для наблюдения короткого замыкания, исходное условие не меняем.
+export function countCondition(condition: unknown, path: string) {
+  let valid = true;
+  const copies = new Map<object, object>(), aliases = new Set([path]);
+  const source = (x: unknown) => record(x) && typeof x.path === 'string' && aliases.has(x.path);
+  function project(x: unknown): unknown {
+    if (!valid) return;
+    if (Array.isArray(x)) return x.map(project);
+    if (!record(x) || 'literal' in x) return x;
+    if (source(x.count)) return x.count;
+    const [op] = Object.keys(x);
+    // Не переносим псевдоним через другую область связывания имён.
+    if (source(x) || historyOps.has(op) || aliases.size > 1 && (op === 'define' || operation(op)?.bind)) {
+      valid = false;
+      return;
+    }
+    if (Array.isArray(x.let)) {
+      const [name, input, body] = x.let;
+      if (aliases.has(name)) { valid = false; return; }
+      if (source(input)) {
+        aliases.add(name);
+        const result = { let: [name, input, project(body)] };
+        aliases.delete(name);
+        return result;
+      }
+    }
+    const copy = Object.fromEntries(Object.entries(x).map(([key, value]) => [key, project(value)]));
+    copies.set(x, copy);
+    return copy;
+  }
+  const expr = project(condition);
+  return valid ? { expr, copies } : null;
 }
 
 // Схемы пути нужны и для is, и для выбора соседей сравнения. У элемента
 // цикла selector содержит *, у явно запрошенной позиции — её номер.
-export function boundaryExpressions(operation: Operation, local: Rule[], operations: Map<string, Operation>,
+export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<string, Rule[]>, operations: Map<string, Operation>,
     index: TypeIndex, shape: (field: Field) => Shape) {
   const { types, properties, variants } = index;
-  const snapshot = local.find(r => r.kind === 'snapshot');
-  const sites = new Map<string, string>(local.filter(r => r.kind === 'call').map(r => [r.args[0], r.args[1]]));
-  const parameters = new Map(operation.parameters.map(p => [p.name, p]));
-  const cache = new Map<string, Shape[]>();
+  function context(operation: Operation) {
+    const local = rules.get(operation.id) ?? [];
+    const snapshot = local.find(r => r.kind === 'snapshot');
+    const sites = new Map<string, string>(local.filter(r => r.kind === 'call').map(r => [r.args[0], r.args[1]]));
+    const parameters = new Map(operation.parameters.map(p => [p.name, p]));
+    return { operation, snapshot, sites, parameters, cache: new Map<string, Shape[]>() };
+  }
+  const contexts = new Map<string, ReturnType<typeof context>>();
   let work: number;
 
   function family(info: Shape): string {
@@ -83,7 +143,8 @@ export function boundaryExpressions(operation: Operation, local: Rule[], operati
   }
 
   const projection = { base: (type: string) => family(shape({ type })), properties, accepts: index.accepts, types };
-  function project(selector: string, guards?: PathGuard[], mode?: PathMode, outcome?: string): Shape[] {
+  function project({ operation, snapshot, sites, parameters }: ReturnType<typeof context>,
+      selector: string, guards?: PathGuard[], mode?: PathMode, outcome?: string): Shape[] {
     let [root, ...parts] = selector.split('.'), op = operation;
     if (root === 'history' || root === 'steps') {
       const match = sitePath(selector, name => sites.has(name));
@@ -152,18 +213,24 @@ export function boundaryExpressions(operation: Operation, local: Rule[], operati
     return shapes;
   }
 
-  function schemas(selector: string, guards?: PathGuard[], mode?: PathMode, outcome?: string): Shape[] {
-    if (guards?.length) return project(selector, guards, mode, outcome);
+  function schemas(selector: string, guards?: PathGuard[], mode?: PathMode, outcome?: string, event = operation.id): Shape[] {
+    let source = contexts.get(event);
+    if (!source) {
+      const op = operations.get(event);
+      if (!op) return [];
+      contexts.set(event, source = context(op));
+    }
+    if (guards?.length) return project(source, selector, guards, mode, outcome);
     const key = outcome === undefined ? selector : selector + ':' + outcome;
-    const known = cache.get(key);
+    const known = source.cache.get(key);
     if (known) return known;
-    const result = project(selector, guards, mode, outcome);
+    const result = project(source, selector, guards, mode, outcome);
     if (work < 0) return [];
-    cache.set(key, result);
+    source.cache.set(key, result);
     return result;
   }
-  function resolvePath(path: string, mode?: PathMode, selector = path, outcome?: string, guards?: PathGuard[]) {
-    const result = schemas(selector, guards, mode, outcome);
+  function resolvePath(path: string, mode?: PathMode, selector = path, outcome?: string, guards?: PathGuard[], event?: string) {
+    const result = schemas(selector, guards, mode, outcome, event);
     if (mode === 'probe') return result.map(x => x.field.type);
     if (mode === 'record') return result.length > 0 && result.every(s => types.get(s.field.type)?.kind === 'Record');
     const kinds = [...new Set(result.map(family))];
@@ -234,7 +301,7 @@ export function boundaryExpressions(operation: Operation, local: Rule[], operati
       if (targets.length) return targets;
     }
     if (parts.length) {
-      if (info.path) return schemas((info.selector ?? info.path) + '.' + parts.join('.'));
+      if (info.path) return schemas((info.selector ?? info.path) + '.' + parts.join('.'), undefined, undefined, info.outcome, info.event);
       const [key, ...tail] = parts;
       if (key === '*' && info.items) return union(info.items, tail);
       if (key === '*' || position(key)) return next(info.items?.[Number(key)] ?? info.element, tail);
@@ -242,7 +309,7 @@ export function boundaryExpressions(operation: Operation, local: Rule[], operati
     }
     if (info.domains) return info.domains;
     if (info.path) {
-      const result = schemas(info.selector ?? info.path, info.guards, undefined, info.outcome);
+      const result = schemas(info.selector ?? info.path, info.guards, undefined, info.outcome, info.event);
       const { checked } = info;
       if (!checked) return result;
       const narrowed = result.filter(x => checked.includes(family(x)));
@@ -292,19 +359,22 @@ export function boundaryExpressions(operation: Operation, local: Rule[], operati
 
   return function analyze(expr: unknown): Analysis {
     work = 100000;
+    const spend = (cost = 1) => (work -= cost) >= 0;
     const found = new Map<string, Pending>();
     function visit({ op, expr, path, args, inputs, info, branches, accumulator, shifted }: DomainVisit): DomainInfo {
       if (isComparison(op)) {
         for (const i of [0, 1] as const) {
-          const side = argument(args[i]), other = argument(args[1 - i]);
-          const name = side.path ?? argument(side.count).path;
-          const threshold = typeof other.integer === 'string' ? parseInteger(other.integer) : other.literal ?? args[1 - i];
-          if (typeof name !== 'string' || !isNumeric(threshold)) continue;
+          const side = args[i];
+          if (!record(side)) continue;
+          const name = side.path ?? (record(side.count) && side.count.path);
+          if (typeof name !== 'string') continue;
           const pointer = path.replace(/\[(\d+)\]/g, '.$1');
           // Несколько вызовов функции уточняют одну и ту же точку.
           let comparison = found.get(pointer);
           if (!comparison) {
-            comparison = { expr, pointer, path: name, side: i, threshold, shifted,
+            const threshold = thresholdOf(args[1 - i], spend);
+            if (threshold === undefined) continue;
+            comparison = { expr, pointer, path: name, side: i, threshold: threshold ?? undefined, shifted,
               measure: side.path ? 'value' : 'items', operator: i ? reverse[op] : op, inputs: new Set() };
             found.set(pointer, comparison);
           }
@@ -358,10 +428,23 @@ export function boundaryExpressions(operation: Operation, local: Rule[], operati
     for (const { inputs, ...comparison } of found.values()) {
       const choices = [...inputs].flatMap(domains);
       const alternatives = [...new Set(choices.filter(x => x.measure === comparison.measure))];
-      const addresses = new Set([...inputs].map(x => x?.recurrent || x?.selection?.source.recurrent
-        ? undefined : x?.selector ?? x?.path));
-      const [source] = addresses;
-      if (addresses.size === 1 && source && !source.includes('*')) comparison.reference = source;
+      const sources = new Map<string, BoundaryInput>();
+      let complete = true;
+      for (const input of inputs) {
+        const value = input?.countOf ?? input, path = value?.selector ?? value?.path;
+        if (!path || input?.recurrent || input?.selection?.source.recurrent ||
+            value?.recurrent || value?.selection?.source.recurrent) {
+          complete = false;
+          continue;
+        }
+        const measure = input?.countOf ? 'items' : comparison.measure;
+        sources.set(measure + ':' + path, { path, measure });
+      }
+      const addresses = [...sources.values()];
+      if (complete && addresses.length === 1 && !addresses[0].path.includes('*')) comparison.reference = addresses[0];
+      if (addresses.some(s => s.path !== comparison.path || s.measure !== comparison.measure)) {
+        comparison.sources = addresses;
+      }
       comparisons.push({ ...comparison, alternatives });
     }
     if (work < 0) result.diagnostics.push({ code: 'condition.limit', path: '$',

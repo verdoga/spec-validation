@@ -102,6 +102,9 @@ test("отключённые фазы не запускаются, зависи�
     }
     assert.equal(log.includes("exploration"), !disabled.has("reachability") || !disabled.has("counterexamples"));
     assert.equal(log.includes("minimize"), !disabled.has("minimize"));
+    for (const stage of ["dataflow", "resources", "system", "completeness"] as const) {
+      assert.equal(log.filter(name => name === stage).length, disabled.has(stage) ? 0 : 1, id + " → " + stage);
+    }
   }
   const {log, value} = await phases({root:approval, skip:skipNames});
   assert.deepEqual(log, ["input", "compile", "check", "quality"]);
@@ -189,6 +192,7 @@ test("кеш и лимиты применяются только к включё
     timeouts:{reachability:1,counterexamples:9,coverage:1,gherkin:4}})}, {exploration:9,scenarios:4});
   assert.deepEqual({...phaseLimits({skip:["scenarios"],timeouts:{scenarios:1,coverage:2,gherkin:3}})}, {gherkin:3});
   assert.equal(phaseLimits({skip:["boundaries"],timeouts:{exploration:2,minimize:4}}), undefined);
+  assert.deepEqual({...phaseLimits({skip:["resources"],timeouts:{dataflow:5,resources:2,system:4}})}, {dataflow:5,system:4});
   const temp = await mkdtemp(join(tmpdir(), "spec-skip-cache-"));
   t.after(() => rm(temp, {recursive:true,force:true}));
   const file = join(temp, "model.cache");
@@ -196,7 +200,7 @@ test("кеш и лимиты применяются только к включё
   assert.equal(prepared.cache?.status, "created");
   const skip: SkipName[] = ["mutations","boundaries","impact","termination"];
   const {value, log} = await phases({root:approval, prepared:file, skip, timeouts:{cache:30,mutations:1}});
-  assert.deepEqual(log, ["input","cache","formalization","scenarios","sensitivity","complexity","quality"]);
+  assert.deepEqual(log, ["input","cache","formalization","scenarios","sensitivity","dataflow","resources","system","completeness","complexity","quality"]);
   assert.equal(value.stage, "strong");
   assert.equal(value.formalization?.required, true);
   assert.deepEqual(value.diagnostics.map(d => d.code), Array(3).fill("formalization.missing"));

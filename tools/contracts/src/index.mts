@@ -1,11 +1,11 @@
-import { compileSpec } from "./compiler.mjs";
+import { compileInWorker, compileSpec } from "./compiler.mjs";
 import { analyzeSpec, graphMetrics } from "./analysis.mjs";
 import { analyzeFormalization } from "./formalization.mjs";
 import { runScenarios } from "./gherkin.mjs";
 import { assessSensitivity } from "./sensitivity.mjs";
 import { assessMutations, mutationKinds } from "./mutations.mjs";
 import { discoveryStages, fullStages, scoringStages, input } from "./pipeline-options.mjs";
-import { graphPlan, graphStages } from "./stages.mjs";
+import { graphPlan, graphStages, traceAnalysisStages } from "./stages.mjs";
 import { designFields, qualityChecks } from "./quality.mjs";
 import { exploreBehavior } from "./exploration.mjs";
 import { analyzeBoundaries } from "./boundaries.mjs";
@@ -13,10 +13,17 @@ import { minimizeScenarios } from "./minimize.mjs";
 import { analyzeImpact } from "./impact.mjs";
 export { expandImpact } from "./impact.mjs";
 import { analyzeComplexity } from "./complexity.mjs";
+import { analyzeDataFlow } from "./dataflow.mjs";
+import { analyzeResources, resourceEvents } from "./resources.mjs";
+import { analyzeSystem, systemStateAt } from "./system-state.mjs";
+import { analyzeCompleteness } from "./completeness.mjs";
 import { phaseLimits, runTimed } from "./timeouts.mjs";
+import { validationWorker } from "./worker-protocol.mjs";
 
 export { compileSpec, analyzeSpec, graphMetrics, runScenarios, assessSensitivity, assessMutations, mutationKinds };
 export { analyzeFormalization };
+export { analyzeDataFlow, analyzeResources, analyzeSystem, systemStateAt, analyzeCompleteness };
+export { missingDataFlow } from "./dataflow.mjs";
 export { exploreBehavior, analyzeBoundaries, minimizeScenarios, analyzeImpact, analyzeComplexity };
 export { analysisStages } from "./stages.mjs";
 export { InputError } from "./pipeline-options.mjs";
@@ -43,7 +50,12 @@ export type { AnalysisStage, GraphStage, Stage } from "./stages.mjs";
 export type { CacheOptions, ProjectOptions, ValidationOptions, ValidationThresholds } from "./pipeline-options.mjs";
 export type { ExportedGraphs, GraphName, ReportFormat, Skipped, ValidationMetrics, ValidationReport } from "./validation-report.mjs";
 export type { Coverage, Metric, MetricCoverage } from "./coverage.mjs";
-export type { Scenario, Step, ScenarioResult, EvaluatedScenario, ParsedScenario } from "./scenario-model.mjs";
+export type { Scenario, ScenarioGraph, Step, ScenarioResult, EvaluatedScenario, ParsedScenario } from "./scenario-model.mjs";
+export type { DataFlowFinding, DataFlowReport } from "./dataflow.mjs";
+export type { ResourceEvent, ResourceFinding, ResourceReport } from "./resources.mjs";
+export type { SystemReport } from "./system-state.mjs";
+export type { CompletenessOptions, CompletenessReport, CompletenessGap, CompletenessSection,
+  CompletenessMetric, CompletenessGraph, CompletenessStatus } from "./completeness.mjs";
 export type { MutationKind, MutationOptions, MutationReport, MutationResult, MutationSummary } from "./mutations.mjs";
 export type { SensitivityReport, SensitivityResult } from "./sensitivity.mjs";
 export type { FormalizationReport, FormalizationSection } from "./formalization.mjs";
@@ -62,6 +74,11 @@ export interface ValidationHooks {
 
 const failed = (diagnostics: Diagnostic[]) => diagnostics.some(d => d.severity === "error");
 const skipped = (reason: string) => ({status: "not-evaluated", reason} as const);
+// Эти ошибки оставляют форму правил пригодной для подсчёта полноты.
+const completenessErrors = new Set([
+  "condition.path", "condition.arity", "condition.type", "condition.event", "condition.contradiction",
+  "flow.type", "call.collection", "call.element", "transition.overlap",
+]);
 
 function explainScore<T extends SensitivityReport | MutationReport>(section: T): T {
   if (section.status === "not-evaluated") {
@@ -76,8 +93,8 @@ function impactGraphs({structural, data, behavior, scenarios}: Partial<Validatio
 }
 
 /** Пропуски независимых этапов имеют собственные причины. */
-export async function runValidation(options: ValidationOptions = {},
-    {phase = () => {}, requestTemporary, beforeCommit}: ValidationHooks = {}): Promise<ValidationReport> {
+export async function runValidation(options: ValidationOptions = {}, hooks: ValidationHooks = {}): Promise<ValidationReport> {
+  const {phase = () => {}, requestTemporary, beforeCommit} = hooks;
   const limits = phaseLimits(options);
   // При каждой подготовке нужен свежий кеш модулей Node.js. Рабочий
   // поток запрашивает временный файл у родителя и не запускает второй поток.
@@ -111,7 +128,8 @@ export async function runValidation(options: ValidationOptions = {},
   const exportGraph = (name: GraphName) => opts.graphs && (!projection || name === projection);
   // Метрики и диагностики читаются независимо от живых графов.
   const needsGraph = (name: GraphName) => exportGraph(name) || wants("impact") ||
-    (name === "structural" && (formalize || withBoundaries)) || (name === "behavior" && wants("complexity"));
+    (name === "structural" && (formalize || withBoundaries || wants("completeness"))) ||
+    (name === "behavior" && wants("complexity"));
   const {diagnostics, metrics} = result;
   const graphs: Partial<ValidationGraphs> = {};
   const append = (items: Diagnostic[]) => { for (const item of items) diagnostics.push(item); };
@@ -129,6 +147,7 @@ export async function runValidation(options: ValidationOptions = {},
   }
 
   let ir: Spec | undefined;
+  let staticDiagnostics: readonly Diagnostic[] = [];
   let blocker: "compile-error" | "check-error" | undefined;
   let savePrepared: (() => Promise<void>) | undefined;
   if (stage !== "gherkin") {
@@ -147,7 +166,8 @@ export async function runValidation(options: ValidationOptions = {},
         key = await fingerprint(root, entries);
       }
       phase("compile");
-      source = {ir:await compileSpec(opts), key};
+      const compile = validationWorker in hooks ? compileInWorker : compileSpec;
+      source = {ir:await compile(opts), key};
     }
     ir = source?.ir;
     if (ir) append(ir.diagnostics);
@@ -173,6 +193,7 @@ export async function runValidation(options: ValidationOptions = {},
               ir:compiled, analysis:checked, requestTemporary, beforeCommit});
           }
         }
+        staticDiagnostics = analysis.diagnostics;
         append(analysis.diagnostics);
         Object.assign(metrics, analysis.metrics);
         if (analysis.data) graphs.data = analysis.data;
@@ -198,7 +219,18 @@ export async function runValidation(options: ValidationOptions = {},
       }
     }
   }
-  if (blocker && !strong) return finish();
+  const finishBlocked = (reason: "compile-error" | "check-error") => {
+    for (const key of strong ? designFields : traceAnalysisStages) if (wants(key)) result[key] = skipped(reason);
+    if (ir && reason === "check-error" && wants("completeness") &&
+        staticDiagnostics.every(d => d.severity !== "error" || completenessErrors.has(d.code))) {
+      phase("completeness");
+      result.completeness = analyzeCompleteness(ir, {
+        checkError:true, diagnostics:staticDiagnostics, skip:result.skipped, specOnly:opts.specOnly,
+      });
+    }
+    return finish();
+  };
+  if (blocker && !strong) return finishBlocked(blocker);
   const {sensitivity, mutations, boundaries, ...thresholds} = opts.thresholds;
   const needsTrace = !skip.gherkin && (score || features.length > 0);
   let invalid = false;
@@ -228,10 +260,7 @@ export async function runValidation(options: ValidationOptions = {},
     if (!skip.sensitivity) result.sensitivity = skipped(reason);
     if (!skip.mutations) result.mutations = skipped(reason);
   }
-  if (blocker) {
-    for (const key of designFields) if (!skip[key]) result[key] = skipped(blocker);
-    return finish();
-  }
+  if (blocker) return finishBlocked(blocker);
   if (ir) {
     const scenarios = result.scenarios.filter(s => s.status === "passed" || s.status === "negative");
     let sensitivityReport: SensitivityReport | undefined;
@@ -245,6 +274,36 @@ export async function runValidation(options: ValidationOptions = {},
       phase("mutations");
       mutationReport = explainScore(assessMutations(ir, scenarios, opts.mutations));
       result.mutations = mutationReport;
+    }
+    // Передаём и отказавшие трассы. Каждый анализ определяет, что они подтверждают.
+    const traces = graphs.scenarios ? {scenarios:result.scenarios, graph:graphs.scenarios} : {};
+    if (wants("dataflow")) {
+      phase("dataflow");
+      result.dataflow = analyzeDataFlow(ir, traces);
+      append(result.dataflow.diagnostics);
+    }
+    if (wants("resources")) {
+      phase("resources");
+      result.resources = analyzeResources(ir, traces);
+      append(result.resources.diagnostics);
+    }
+    if (wants("system")) {
+      phase("system");
+      // При --skip resources остаются только протоколы. Для отдельного
+      // system получаем события без статического разбора путей ресурсов.
+      const source = stage === "system" ? resourceEvents(ir, traces) :
+        result.resources && "events" in result.resources ? result.resources : undefined;
+      result.system = analyzeSystem(ir, {...traces, events:source?.events, eventsPartial:source?.eventsPartial});
+      append(result.system.diagnostics);
+    }
+    if (wants("completeness")) {
+      phase("completeness");
+      const {dataflow, resources} = result;
+      result.completeness = analyzeCompleteness(ir, {
+        ...traces, skip:result.skipped, diagnostics:staticDiagnostics, specOnly:opts.specOnly,
+        dataflow:dataflow && "inputs" in dataflow ? dataflow : undefined,
+        resources:resources && "events" in resources ? resources : undefined,
+      });
     }
     if (withBoundaries) {
       phase("boundaries");

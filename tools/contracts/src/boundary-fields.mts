@@ -52,6 +52,9 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
     if (known) return known;
     const schema = types.get(type);
     const info = schema?.kind === 'Union' ? undefined : prepare(field);
+    // Сужение декорированного входа может исключить отдельную ветвь.
+    // Узлы без локальных ограничений общие у всех входов данного типа.
+    if (info && origin !== field && constrained(field)) info.union = origin;
     const entry: Entry = { field, origin, schema, info, children: [], parents: [], count: info ? 1 : 0, pending: 0 };
     cache.set(type, entry);
     nodes.push(entry);

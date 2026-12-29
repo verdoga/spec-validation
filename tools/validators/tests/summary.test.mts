@@ -95,6 +95,46 @@ alias Flag = Row<boolean>;`);
   assert.match(full.message, /main\.tsp:2:1 .*Специализаций 2, пример — Row</);
 });
 
+test("Частичная полнота сохраняет причину и полный счётчик при сокращении примеров", async t => {
+  const root = directory(t);
+  const sites = Array.from({ length: 101 }, (_, i) => "s" + i);
+  const params = Array.from({ length: 100 }, (_, i) => "p" + i + ":string");
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+using Spec;
+enum S { ${sites.join(",")} }
+@requires(#{path:"arg.missing"}) op consume(${params.join(",")}): void;
+${sites.map(site => "@call(S." + site + ",consume)").join("\n")}
+op run():void;`);
+  const { full, compact } = await compareFormats(t, root, { stage: "completeness" });
+  assert.equal(full.ok, false);
+  assert.match(full.message, /condition\.path main\.tsp:4:1/);
+  assert.match(full.message, /completeness — partial, check-error, .*gapCount=10101, примеры сокращены/);
+  assert.match(full.message, /Ещё пропусков 10081/);
+  const section = compact.report?.completeness;
+  assert.ok(section && typeof section === "object" && "gaps" in section && Array.isArray(section.gaps) && "gapCount" in section);
+  assert.equal(section.gaps.length, 20);
+  assert.equal(section.gapCount, 10101);
+});
+
+test("При лимите поиска общая сводка отделяет необследованные исходы", () => {
+  const text = summary({
+    ok: false,
+    dataflow: {
+      status: "partial", reason: "limit", mode: "compact",
+      inputs: { total: 2, linked: 1, missing: 1, percent: 50 },
+      results: { total: 22, linked: 2, missing: 20, percent: null },
+      transfers: { total: 0, linked: 0, missing: 0, percent: null },
+    },
+    completeness: {
+      status: "partial", reason: "limit", gapCount: 1,
+      data: { status: "partial", reason: "limit", checked: 3, total: 24, unchecked: 20, percent: null,
+        categories: { transfers: { status: "not-evaluated", total: 0, checked: 0, percent: null } } },
+    },
+  });
+  assert.match(text, /dataflow — partial, limit, .*пропусков в контракте 1, передач без правила 0, не проверено 20/);
+  assert.match(text, /completeness — partial, limit, .*не проверено 20, .*gapCount=1/);
+});
+
 test("В strong сводка опускает точки границ, полный отчёт сохраняет их и изменения набора", async t => {
   const { full, compact } = await compareFormats(t, join(examples, "approval"), {
     stage: "strong", strong: true, skip: ["require-formalization"], overrides: ["stage"],
@@ -107,6 +147,15 @@ test("В strong сводка опускает точки границ, полн�
   assert.match(full.message, /Изменены настройки набора — stage/);
   assert.match(full.message, /Мутации \(evaluated\) — обнаружено 12\/12 \(100\.00%\)/);
   assert.match(full.message, /verified=True, kept=3/);
+  assert.match(full.message, /dataflow — evaluated, inputs=\d+\/\d+, results=\d+\/\d+, transfers=\d+\/\d+/);
+  assert.match(full.message, /resources — not-evaluated, no-resource-rules/);
+  assert.match(full.message, /system — evaluated, protocols=1, scenarios=4, resourceEvents=included, changes=\d+/);
+  assert.match(full.message, /completeness — evaluated, structural=.*data=.*transfers=.*behavior=/);
+  for (const [name, field] of [["dataflow", "findings"], ["resources", "events"], ["system", "scenarios"], ["completeness", "gaps"]]) {
+    const fullSection = full.report?.[name], compactSection = compact.report?.[name];
+    assert.ok(fullSection && typeof fullSection === "object" && Object.hasOwn(fullSection, field));
+    assert.ok(compactSection && typeof compactSection === "object" && !Object.hasOwn(compactSection, field));
+  }
 });
 
 test("Формализация ограничивает примеры пятью, оставляя полные счётчики и диагностики", async t => {

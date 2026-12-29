@@ -81,7 +81,8 @@ export function typeBranches([target, name]: unknown[], [source]: ExpressionInfo
       f.selector !== source.selector && !f.selector.slice(owner.length).includes('.'));
     if (tests.length) {
       const guards = tests.map(f => ({ tail: 1, field: f.selector.slice(owner.length), equal: f.equal, value: f.value }));
-      const narrowed = resolvePath(source.path, 'kinds', source.selector, source.outcome, [...source.guards ?? [], ...guards]);
+      const narrowed = resolvePath(source.path, 'kinds', source.selector, source.outcome,
+        [...source.guards ?? [], ...guards], source.event);
       if (Array.isArray(narrowed)) {
         const remaining = narrowed.filter(t => kinds.includes(t));
         if (remaining.length) kinds = remaining;
@@ -119,7 +120,8 @@ export function common(types: ExpressionInfo[], limit = { left: 2048 }, depth = 
   const first = types[0];
   if (!first || types.some(x => x.type !== first.type)) return dynamic;
   if (types.every(x => x === first || first.path && first.path === x.path &&
-    first.selector === x.selector && first.outcome === x.outcome)) return first;
+    first.selector === x.selector && first.outcome === x.outcome && first.event === x.event &&
+    first.binding === x.binding)) return first;
   if (types.some(x => x.path || x.sources)) {
     const sources = new Set<ExpressionInfo>();
     for (const x of types) for (const source of x.sources ?? [x]) {
@@ -161,7 +163,8 @@ export const projectionKey = (selector: string, outcome?: string) =>
 // схемы отдельно передаём шаблон, где * отличает любой элемент от первого.
 export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<string>,
     skipPath?: SkipPath, variantPath?: boolean) {
-  const cache = new Map<string, ExpressionInfo>();
+  // Одинаковый путь в разных операциях может иметь разные типы.
+  const caches = new Map<string | undefined, Map<string, ExpressionInfo>>();
   // Уточнения is относятся к префиксам исходного пути даже после let,
   // вызова функции или добавления неявного индекса элемента.
   function pathGuards(source: ExpressionInfo, tail: number) {
@@ -172,7 +175,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
   const extend = (source: ExpressionInfo, tail: string, count: number, selector = tail): ExpressionInfo => ({
     type: 'dynamic',
     path: source.path + '.' + tail, selector: (source.selector ?? source.path) + '.' + selector,
-    outcome: source.outcome, guards: pathGuards(source, count), ...(source.unchecked && { unchecked: true }),
+    event: source.event, outcome: source.outcome, guards: pathGuards(source, count), ...(source.unchecked && { unchecked: true }),
   });
   function project(source: ExpressionInfo, parts: string[] = [], fail?: ExpressionFailure,
       guards?: PathGuard[]): ExpressionInfo {
@@ -189,7 +192,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
           for (const item of sources) {
             if (!item.path || item.unchecked) continue;
             const ids = resolvePath?.(item.path, 'probe', item.selector, item.outcome,
-              test ? [...item.guards ?? [], { field: test.field, value: test.value, equal: true, tail: 0 }] : item.guards);
+              test ? [...item.guards ?? [], { field: test.field, value: test.value, equal: true, tail: 0 }] : item.guards, item.event);
             if (test && Array.isArray(ids) && ids.length) applicable.push(item);
             if (Array.isArray(ids)) for (const id of ids) models.add(id);
           }
@@ -212,10 +215,10 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
       current = current.fields?.get(name) ?? (index ? current.items?.[Number(name)] ?? current.element : undefined) ?? dynamic;
     }
     if (!current.path) return current;
-    const { path, selector = path, outcome } = current;
+    const { path, selector = path, outcome, event } = current;
     const binding = current.binding ?? source.binding ?? (source.selector?.includes('.*') ? source : undefined);
     // Кеш схемы общий, но непроверенные вхождения показываем по отдельности.
-    if (skipPath?.(path, selector)) {
+    if (event === undefined && skipPath?.(path, selector)) {
       paths.add(path);
       return { path, selector, outcome, type: 'dynamic', unchecked: true };
     }
@@ -226,13 +229,16 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
     if (current.guards?.length) guards = guards?.length ? [...guards, ...current.guards] : current.guards;
     if (guards?.length) {
       paths.add(path);
-      return { path, selector, outcome, guards, binding, ...resolved(resolvePath?.(path, undefined, selector, outcome, guards)) };
+      return { path, selector, outcome, event, guards, binding,
+        ...resolved(resolvePath?.(path, undefined, selector, outcome, guards, event)) };
     }
+    let cache = caches.get(event);
+    if (!cache) caches.set(event, cache = new Map());
     const key = projectionKey(selector, outcome);
     let value = cache.get(key);
     if (!value) {
       paths.add(path);
-      value = { path, selector, outcome, ...resolved(resolvePath?.(path, undefined, selector, outcome)) };
+      value = { path, selector, outcome, event, ...resolved(resolvePath?.(path, undefined, selector, outcome, undefined, event)) };
       cache.set(key, value);
     }
     return binding ? { ...value, binding } : value;
@@ -263,7 +269,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, paths: Set<st
   function recordValue(source: ExpressionInfo): ExpressionInfo {
     if (source.sources) return common(collectionSources(source).map(recordValue));
     if (source.path && !source.unchecked &&
-        resolvePath?.(source.path, 'record', source.selector, source.outcome, pathGuards(source, 0)) === true) {
+        resolvePath?.(source.path, 'record', source.selector, source.outcome, pathGuards(source, 0), source.event) === true) {
       return project(wildcard(source));
     }
     return dynamic;

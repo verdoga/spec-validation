@@ -1,9 +1,9 @@
 import { closeSync } from "node:fs";
 import { resolve as absolute } from "node:path";
-import { Worker } from "node:worker_threads";
-import { InputError, type ValidationOptions } from "./pipeline-options.mjs";
+import { startWorker } from "./start-worker.mjs";
+import { fullStages, InputError, type ValidationOptions } from "./pipeline-options.mjs";
 import { createTemporary, discardTemporary, type TemporaryFile } from "./prepared-cache.mjs";
-import { graphPlan, graphStages } from "./stages.mjs";
+import { graphPlan, graphStages, traceAnalysisStages } from "./stages.mjs";
 import { restoreTypes } from "./report-transfer.mjs";
 import { skipNames, validationMode } from "./skip-plan.mjs";
 import { recordSkips, type RenderedReport, type ReportFormat, type ValidationReport } from "./validation-report.mjs";
@@ -24,7 +24,7 @@ const aliases: Record<string, readonly string[]> = {
   exploration: ["reachability", "counterexamples"],
 };
 export const timeoutPhases = ["input", "cache", "compile", "check", "graphs", "formalization",
-  "scenarios", "sensitivity", "mutations", "boundaries", "termination", "exploration",
+  "scenarios", "sensitivity", "mutations", ...traceAnalysisStages, "boundaries", "termination", "exploration",
   "impact", "complexity", "minimize", "quality"];
 const names = new Set([...timeoutPhases, ...Object.values(aliases).flat()]);
 
@@ -85,6 +85,9 @@ function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds
     metrics:{}, entries:[], features:[], scenarios:[],
     coverage:skipped, sensitivity:skipped, mutations:skipped,
   };
+  for (const key of traceAnalysisStages) {
+    if (stage === key || fullStages.some(name => stage === name)) report[key] = skipped;
+  }
   recordSkips(report, skip);
   return report;
 }
@@ -102,17 +105,17 @@ export function runTimed(options: ValidationOptions, limits: Limits = {}, format
     ? absolute(options.prepare) : options.prepare;
   const sequence = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
   const workerData: WorkerRequest = {options:{...options, prepare, timeouts:undefined}, format, sequence};
-  const worker = new Worker(new URL("./validation-worker.mjs", import.meta.url), {
-    workerData,
-    // При вызове API из node --input-type=module --eval этот флаг неприменим к файлу.
-    execArgv: process.execArgv.some(arg => /^--input-type(=|$)/.test(arg)) ? [] : undefined,
-  });
+  const worker = startWorker(new URL("./validation-worker.mjs", import.meta.url), workerData);
   const reply = (message: ParentMessage) => worker.postMessage(message);
   return new Promise((resolve, reject) => {
     const remaining = new Map<string, number>();
     let active: Deadline | undefined, timer: NodeJS.Timeout | undefined;
     let result: ValidationReport | RenderedReport | undefined, failure: Error | undefined;
     let temporary: TemporaryFile | undefined, writing = false;
+    function fail(error: unknown) {
+      failure ??= asError(error);
+      void worker.terminate();
+    }
     function expire(phase: string) {
       result = timeoutReport(options, phase, limits[phase]);
       void worker.terminate();
@@ -157,6 +160,11 @@ export function runTimed(options: ValidationOptions, limits: Limits = {}, format
           writing = format === "json" && !message.failed;
           reply("ready");
         }
+      } else if (message.type === "output" && format) {
+        process.stdout.write(message.chunk, error => {
+          if (error) return fail(error);
+          reply("written");
+        });
       } else if (message.type === "failure" || message.type === "result") {
         if (message.type === "failure") {
           failure = message.input ? new InputError(message.message) : new Error(message.message);
@@ -167,15 +175,14 @@ export function runTimed(options: ValidationOptions, limits: Limits = {}, format
         void worker.terminate();
       }
     }
+    if (format) process.stdout.on("error", fail);
     worker.on("message", (message: WorkerMessage) => {
       try { receive(message); }
-      catch (error) {
-        failure = asError(error);
-        void worker.terminate();
-      }
+      catch (error) { fail(error); }
     });
     worker.on("error", error => { failure ??= asError(error); });
     worker.on("exit", async code => {
+      if (format) process.stdout.off("error", fail);
       clearTimeout(timer);
       // terminate() прерывает и finally внутри потока. После остановки
       // удаляем только удостоверенный временный файл незавершённой записи.

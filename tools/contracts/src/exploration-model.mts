@@ -39,6 +39,7 @@ export interface Failure {
   outcome: Outcome;
   diagnostic?: Diagnostic;
   origin?: SourceLocation;
+  old?: Trace['old'];
 }
 
 export type States = Record<string, string>;

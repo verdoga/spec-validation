@@ -52,10 +52,21 @@ interface Mutations extends MutationCounts {
 }
 
 const graphs = ["structural", "data", "behavior", "scenarios"] as const;
-const sections = ["impact", "complexity", "termination", "reachability", "counterexamples", "boundaries", "minimize"] as const;
-const counters = ["total", "withoutExit", "confirmed", "unknown", "covered", "calls", "cyclic"] as const;
+const sections = ["dataflow", "resources", "system", "completeness", "impact", "complexity", "termination", "reachability",
+  "counterexamples", "boundaries", "minimize"] as const;
+const counters = ["total", "withoutExit", "confirmed", "unknown", "covered", "calls", "cyclic",
+  "acquired", "released", "leaks", "changes"] as const;
+const links = ["inputs", "results", "transfers"] as const;
 type Graph = { nodes: number; edges: number; branches: number; cyclic: number; rank: number };
 type Skipped = { status: "not-evaluated"; reason?: string };
+interface CompletenessMetric {
+  checked: number;
+  total: number;
+  unchecked?: number;
+  percent: number | null;
+  status: string;
+  reason?: string;
+}
 type Section = Partial<Record<typeof counters[number], number>> & {
   status: string;
   reason?: string;
@@ -84,6 +95,19 @@ export interface ContractReport extends Partial<Record<typeof sections[number], 
     properties: FormalizationGroup;
   };
   gherkin?: { reason?: string };
+  dataflow?: Section & Partial<Record<typeof links[number], {
+    linked: number; total: number; missing: number; percent: number | null; reason?: string;
+  }>>;
+  resources?: Section & { contracts?: { paths: number; leaks: number } };
+  system?: Section & { initial?: unknown[]; initialCount?: number; scenarios?: unknown[]; scenarioCount?: number; resourceEvents?: string };
+  completeness?: Section & {
+    structural?: CompletenessMetric;
+    data?: CompletenessMetric & { categories: { transfers: CompletenessMetric } };
+    behavior?: CompletenessMetric;
+    gaps?: { graph: string; check: string; source?: Source; owner: string; message: string }[];
+    gapCount?: number;
+    examplesTruncated?: boolean;
+  };
   coverage?: Skipped | { status: "evaluated"; [name: string]: string | { covered: number; total: number } };
   sensitivity?: Skipped | (Detection & { status: "evaluated" | "partial"; reason?: string });
   mutations?: Skipped | Mutations;
@@ -172,6 +196,40 @@ function* analysisLines(report: ContractReport) {
     if (section.reason) labels.push(section.reason);
     const impact = name === "impact" && section.mode !== undefined;
     if (impact) labels.push(`формат ${section.mode}`, `обработано ${section.processed}/${section.total}`);
+    if (name === "dataflow") for (const key of links) {
+      const group = report.dataflow?.[key];
+      if (group) labels.push(`${key}=${group.linked}/${group.total}` + (group.reason ? " (" + group.reason + ")" : ""));
+    }
+    if (name === "dataflow" && report.dataflow?.inputs && report.dataflow.results && report.dataflow.transfers) {
+      const { inputs, results, transfers, mode } = report.dataflow;
+      const unchecked = (inputs.percent === null ? inputs.missing : 0) + (results.percent === null ? results.missing : 0);
+      labels.push("пропусков в контракте " + (inputs.missing + results.missing - unchecked),
+        "передач без правила " + transfers.missing);
+      if (unchecked) labels.push("не проверено " + unchecked);
+      if (mode === "compact") labels.push("примеры сокращены");
+    }
+    if (name === "resources" && report.resources?.contracts) {
+      const { paths, leaks } = report.resources.contracts;
+      labels.push("contracts.paths=" + paths, "contracts.leaks=" + leaks);
+    }
+    if (name === "system") {
+      const initial = report.system?.initialCount ?? report.system?.initial?.length;
+      const count = report.system?.scenarioCount ?? report.system?.scenarios?.length;
+      if (initial !== undefined) labels.push("protocols=" + initial);
+      if (count !== undefined) labels.push("scenarios=" + count);
+      if (report.system?.resourceEvents) labels.push("resourceEvents=" + report.system.resourceEvents);
+    }
+    if (name === "completeness" && report.completeness) {
+      const { structural, data, behavior, gapCount, examplesTruncated } = report.completeness;
+      for (const [key, metric] of Object.entries({ structural, data, transfers: data?.categories.transfers, behavior })) {
+        if (!metric) continue;
+        const rate = metric.percent === null ? metric.reason ?? metric.status : percent(metric.percent);
+        labels.push(`${key}=${metric.checked}/${metric.total} (${rate})`);
+        if (metric.unchecked) labels.push("не проверено " + metric.unchecked);
+      }
+      if (gapCount !== undefined) labels.push("gapCount=" + gapCount);
+      if (examplesTruncated) labels.push("примеры сокращены");
+    }
     for (const key of counters) {
       if (section[key] !== undefined && !(impact && key === "total")) labels.push(`${key}=${section[key]}`);
     }
@@ -179,6 +237,14 @@ function* analysisLines(report: ContractReport) {
     const kept = section.keptCount ?? section.kept?.length;
     if (kept !== undefined) labels.push("kept=" + kept);
     yield name + " — " + labels.join(", ");
+    if (name === "completeness" && report.stage === name && report.completeness?.gaps) {
+      const { gaps, gapCount = gaps.length } = report.completeness;
+      for (const { graph, check, source, owner, message } of gaps.slice(0, 20)) {
+        yield "  " + [graph, check, location(source), owner].filter(Boolean).join(" ") + " — " + message;
+      }
+      const more = gapCount - Math.min(20, gaps.length);
+      if (more > 0) yield "  Ещё пропусков " + more + ". Подробности — --format json";
+    }
     if (name === "impact" && section.lines) yield* section.lines;
   }
 }

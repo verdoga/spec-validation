@@ -27,15 +27,18 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage a
 |---|---|
 | Подключить `Spec` к проекту | [Декораторы TypeSpec](decorators/README.md) |
 | Задать ограничения на входы и результаты | [Формальные условия и выражения](conditions/README.md) |
+| Проверить повторы, остановку и сверку с журналом | [`forEach` и `stopOn`](decorators/iterations.md), [общий план `sequence`](decorators/sequence.md) |
 | Проверить наличие правил у операций | [Формализация](cli/formalization.md) и [обоснованные исключения](decorators/formalization.md) |
+| Найти пробелы в проверках структуры, данных и поведения | [Полнота проверок](design/completeness.md) |
 | Объяснить связи между типами, действиями и данными | [Графы и диагностика](graphs/README.md) |
+| Проследить передачу значений и изменения состояния | [Потоки данных](design/dataflow.md), [ресурсы](design/resources.md) и [журнал состояний](design/system.md) |
 | Написать сценарий | [Руководство Gherkin](gherkin/README.md) и [словарь RU / EN](gherkin/vocabulary.md) |
 | Найти пробелы в наблюдениях | [Покрытие](gherkin/coverage.md), [чувствительность](graphs/sensitivity.md) и [мутации](mutations/README.md) |
 | Оценить влияние изменений, достижимость и завершение | [Анализ проекта](design/README.md) |
 
 ## Запуск и автоматизация
 
-- [Команды](cli/README.md), [21 этап](cli/stages.md), [строгая проверка](cli/strong.md) и [отключения](cli/skips.md).
+- [Команды](cli/README.md), [этапы проверки](cli/stages.md), [строгая проверка](cli/strong.md) и [отключения](cli/skips.md).
 - [Общий валидатор](cli/validator.md), [набор JSON](cli/suite.md) и [API Node.js](cli/api.md).
 - [Отчёт и пороги](cli/report.md), [подготовка модели](cli/cache.md) и [тайм-ауты](cli/timeouts.md).
 

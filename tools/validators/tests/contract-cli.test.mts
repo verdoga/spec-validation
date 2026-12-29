@@ -16,7 +16,8 @@ interface Report {
   coverage: { flows: Percent; operations: Percent; reason: string };
   diagnostics: { code: string; operation?: string; source?: unknown }[];
   mutations: Percent & { budget: number; detected: number; total: number; results: { kind: string }[] };
-  boundaries: Percent;
+  boundaries: Percent & { total: number; reason?: string };
+  features: string[];
   minimize: { verified: boolean };
   impact: { total: number; results: { indirect: string[] }[] };
   reachability: { attempts: number };
@@ -222,4 +223,30 @@ test("формализация вместе со strong и несовмести�
   assert.equal(report.coverage.operations.percent, 100);
   assert.ok(report.diagnostics.length);
   assert.ok(report.diagnostics.every(item => item.code === "formalization.missing"));
+});
+
+test("без исполнения сценариев снимаются пороги набора, построение границ сохраняется", t => {
+  const root = project(t, "approval");
+  writeSuite(root, {
+    stage: "all", features: ["approval.feature"], mutationKinds: ["replaceSource"], mutationBudget: 10,
+    thresholds: { operations: 100, mutations: 100, sensitivity: 100, boundaries: 100 },
+  });
+  const overrides = ["mutationKinds", "mutationBudget", "thresholds.operations", "thresholds.mutations",
+    "thresholds.sensitivity", "thresholds.boundaries"];
+  for (const flag of ["--spec-only", "--skip=gherkin", "--skip=scenarios"]) {
+    const { report } = contract(results(root, 0, ...suite, flag));
+    const parse = flag === "--skip=scenarios";
+    assert.deepEqual(report.features, parse ? ["approval.feature"] : []);
+    assert.deepEqual(report.overrides, parse ? overrides : ["features", ...overrides]);
+    assert.deepEqual(report.diagnostics, []);
+    assert.equal(report.boundaries.total, 3);
+    assert.equal(report.boundaries.percent, null);
+    assert.equal(report.boundaries.reason, "no-scenarios");
+  }
+  const covered = contract(results(root, 0, ...suite, "--skip=coverage")).report;
+  assert.deepEqual(covered.overrides, ["thresholds.operations"]);
+  assert.equal(covered.boundaries.percent, 100);
+  const explicit = contract(results(root, 1, ...suite, "--spec-only", "--threshold=operations=100",
+    "--threshold=boundaries=100")).report;
+  assert.deepEqual(explicit.diagnostics.map(d => d.code), ["COVERAGE_MISSING", "BOUNDARIES_MISSING"]);
 });

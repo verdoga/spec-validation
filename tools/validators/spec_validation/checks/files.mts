@@ -31,7 +31,7 @@ export function files(root: string, suffix: string, tick?: () => void): string[]
   return [...walkFiles(root, suffix, tick)];
 }
 
-/** Читаем по строкам, не загружая документ целиком. Для DSL пропускаем начальный BOM. */
+/** Читаем по строкам, не загружая документ целиком. По запросу пропускаем начальный BOM. */
 export function* readLines(path: string, stripBOM = false, tick?: () => void): Generator<string> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: !stripBOM });
   const chunk = Buffer.allocUnsafe(64 * 1024);
@@ -62,9 +62,23 @@ export function* readLines(path: string, stripBOM = false, tick?: () => void): G
   }
 }
 
+/** В Structurizr блок комментария начинается в начале строки и заканчивается в конце строки. */
+export function* dslLines(path: string, tick?: () => void): Generator<[number, string]> {
+  let number = 0, comment = false;
+  for (const raw of readLines(path, true, tick)) {
+    number++;
+    const line = raw.trim();
+    if (comment || line.startsWith("/*")) {
+      comment = !line.endsWith("*/");
+    } else if (line && !line.startsWith("//") && !line.startsWith("#")) {
+      yield [number, line];
+    }
+  }
+}
+
 function workspace(path: string, tick?: () => void): boolean {
-  for (const line of readLines(path, true, tick)) {
-    if (/^\s*workspace(?![\p{L}\p{N}_])/u.test(line)) return true;
+  for (const [, line] of dslLines(path, tick)) {
+    if (/^workspace(?![\p{L}\p{N}_])/iu.test(line)) return true;
   }
   return false;
 }

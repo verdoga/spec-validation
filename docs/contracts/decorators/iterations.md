@@ -45,6 +45,17 @@ Feature: Batch
 `{path: "old.data.ids"}` или `{old: "data.ids"}`. Обход берёт данные до
 операции. В [сценарии](../gherkin/snapshots.md) нужны оба снимка.
 
+В `forEach` необязательное поле можно проверить прямым обращением
+в `exists` или `absent`. Например, `{absent: {path: "old.data.disabled"}}`
+истинно при отсутствии поля и ложно при значении `false`. Поле должно быть
+объявлено. Обычное чтение того же пути по-прежнему требует обязательного поля.
+Прямую ссылку в ветви `if` разрешает доказанное наличие поля, например
+`{"if": [{"exists": {"path": "arg.ids"}}, {"path": "arg.ids"}, []]}` в JSON.
+Если проверка `absent` входит в `and`, для чтения в ветви «иначе» остальные
+части должны следовать из условий вызова или его предшественника `after`.
+Учитываются проверки наличия и равенства строк для `arg` и `old.data`
+одного родителя.
+
 У одиночного шага `after` с `on` выбирают тип результата. В истории повторов
 `history.App.S.load` остаются все записи. Если `load` возвращает `Row | false`,
 передайте в `map` только записи с исходом `App.Row`.
@@ -73,5 +84,46 @@ forEach: {map: [
 В дочернем вызове `iteration.index` даёт номер на этом месте с нуля.
 У родителя `history.App.S.save.0.arg.key` хранит аргумент первого вызова.
 Доступны также `result` и `type`. В `steps.App.S.save` виден последний вызов.
+
+## Остановка по исходу
+
+`stopOn` завершает `forEach` на первом вызове с указанным исходом **включительно**.
+Укажите один исход дочерней операции или непустой список разных исходов.
+Без такого исхода требуется весь массив. Для фиксированного `count`
+остановка недопустима (`call.stopOn`).
+
+```typespec
+import "@spec-validation/contracts";
+using Spec;
+namespace Check;
+enum S { read }
+model Failure { reason: string; }
+op read(id: int32): string | false | Failure;
+
+@call(S.read, read, {
+  forEach: "arg.ids", parameter: read::parameters.id, stopOn: [false, Failure]
+})
+@inputFlow(run::parameters.ids, S.read, read::parameters.id)
+op run(ids: int32[]): void;
+```
+
+```gherkin
+# language: ru
+Функция: Чтение записей
+  Сценарий: Вторая запись отсутствует
+    Когда вызываю Check.run(ids=[7,8,9]) как p
+    И вызываю Check.read(id=$p::arg.ids.0) как a на p.Check.S.read
+    Тогда a имеет тип string = "OK"
+    Когда вызываю Check.read(id=$p::arg.ids.1) как b на p.Check.S.read
+    Тогда b имеет тип false
+    И p имеет тип void
+```
+
+Здесь третий вызов дал бы `CALL_COUNT`. Если следующий шаг с `after: S.read`
+обходит тот же массив, ему остаются позиции 0 и 1. С дополнительным
+`on: string` останется только позиция 0. За точные ссылки по исходным
+индексам отвечает [`@inputFlow`](parent-flow.md).
+
+Для чередования разных действий используйте [общий план `sequence`](sequence.md).
 
 [Шаги и потоки](calls.md) · [Границы симуляции](../gherkin/limits.md)

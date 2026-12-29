@@ -75,9 +75,10 @@ function modelIndex(context: Context, rules: ModelRule[]) {
 }
 
 export async function checkModels(context: Context, rules: ModelRule[]): Promise<string> {
-  const { tsp, imports } = context;
+  const { tsp, imports, program } = context;
   const candidates = modelIndex(context, rules);
   const references = new Map<string, Type | undefined>();
+  const standard = program.getGlobalNamespaceType().namespaces.get("TypeSpec")?.scalars;
   const aliases = [...imports];
   const seen = new Set<string>();
   let instantiations = 0;
@@ -96,7 +97,13 @@ export async function checkModels(context: Context, rules: ModelRule[]): Promise
       if (rule.error !== undefined && error !== rule.error) throw new Error(name + " — проверьте @error");
       for (const [key, expected] of Object.entries(rule.fields ?? {})) {
         const prop = type.properties.get(key);
-        if (!references.has(expected)) references.set(expected, context.program.resolveTypeReference(expected)[0]);
+        if (!references.has(expected)) {
+          // Вне файла resolveTypeReference не видит неявный using TypeSpec.
+          const [resolved] = program.resolveTypeReference(expected);
+          const scalar = standard?.get(expected);
+          const builtin = scalar && program.getSourceFileLocationContext(tsp.getSourceLocation(scalar).file).type === "compiler";
+          references.set(expected, resolved ?? (builtin ? scalar : undefined));
+        }
         const wanted = references.get(expected);
         if (!prop || prop.optional || !wanted || (prop.type !== wanted && tsp.getTypeName(prop.type) !== expected)) {
           throw new Error(name + " — требуется поле " + key + " типа " + expected);
@@ -133,20 +140,22 @@ export async function checkModels(context: Context, rules: ModelRule[]): Promise
   return "моделей " + seen.size + ", подстановок типов " + instantiations;
 }
 
+interface PatternRule {
+  test(value: string): boolean;
+  base?: PatternRule;
+}
+
 // TypeSpec не применяет @pattern при присваивании литералов. Проверяем всю цепочку scalar.
 export function checkPatterns(context: Context & { patternTest: PatternTest }, data: Patterns): string {
   const { tsp, ast, program, patternTest } = context;
   const types = projectTypes(context, "scalars");
-  const rules = new Map<Scalar, (value: string) => boolean>();
+  const rules = new Map<Scalar, PatternRule | undefined>();
   const byField = new Map<string, Scalar>();
-  for (const [name, type] of types) {
-    const pattern = tsp.getPattern(program, type);
-    if (pattern === undefined) continue;
-    if (data.coverAll && !Object.hasOwn(data.scalars, name)) {
-      throw new Error("Нет примеров @pattern для " + name);
-    }
-    const test = data.scalars[name];
+
+  function compile(name: string, pattern: string, forbid: string[] = []) {
     function checked(source: string, label: string, flags: "u" | "iu") {
+      // Проверяем и те выражения, до которых сопоставление может не дойти.
+      if (source.length > 16_384) throw new Error(name + " — превышен лимит проверки " + label);
       const matches = patternTest(source, { flags });
       return (value: string) => {
         const result = matches(value);
@@ -154,9 +163,42 @@ export function checkPatterns(context: Context & { patternTest: PatternTest }, d
         return result;
       };
     }
-    const forbidden = (test?.forbid ?? []).map((value, i) => checked(value, "forbid[" + i + "]", "iu"));
+    const forbidden = forbid.map((value, i) => checked(value, "forbid[" + i + "]", "iu"));
     const matches = checked(pattern, "@pattern", "u");
-    rules.set(type, value => matches(value) && !forbidden.some(check => check(value.trim())));
+    return (value: string) => matches(value) && !forbidden.some(check => check(value.trim()));
+  }
+
+  // Общие основания, в том числе из библиотек, готовим один раз. Скаляры
+  // без собственного шаблона ссылаются на ближайшее ограничение предка.
+  function chain(type: Scalar) {
+    if (rules.has(type)) return rules.get(type);
+    const path: Scalar[] = [];
+    let current: Scalar | undefined = type;
+    while (current && !rules.has(current)) {
+      path.push(current);
+      current = current.baseScalar;
+    }
+    let rule = current && rules.get(current);
+    while (path.length) {
+      const scalar = path.pop()!;
+      const pattern = tsp.getPattern(program, scalar);
+      if (pattern !== undefined) {
+        const name = tsp.getTypeName(scalar);
+        const forbid = types.get(name) === scalar ? data.scalars[name]?.forbid : undefined;
+        rule = { test: compile(name, pattern, forbid), base: rule };
+      }
+      rules.set(scalar, rule);
+    }
+    return rule;
+  }
+
+  for (const [name, type] of types) {
+    if (tsp.getPattern(program, type) === undefined) continue;
+    if (data.coverAll && !Object.hasOwn(data.scalars, name)) {
+      throw new Error("Нет примеров @pattern для " + name);
+    }
+    chain(type);
+    const test = data.scalars[name];
     if (test?.field) {
       if (byField.has(test.field)) throw new Error("Неоднозначное правило для поля " + test.field);
       byField.set(test.field, type);
@@ -164,8 +206,8 @@ export function checkPatterns(context: Context & { patternTest: PatternTest }, d
   }
 
   function accepts(type: Scalar, value: string) {
-    for (let current: Scalar | undefined = type; current; current = current.baseScalar) {
-      if (rules.get(current)?.(value) === false) return false;
+    for (let rule = chain(type); rule; rule = rule.base) {
+      if (!rule.test(value)) return false;
     }
     return true;
   }
@@ -173,8 +215,9 @@ export function checkPatterns(context: Context & { patternTest: PatternTest }, d
   let total = 0;
   for (const [name, test] of Object.entries(data.scalars)) {
     const type = types.get(name);
-    if (!type || !rules.has(type)) throw new Error(name + " — отсутствует скаляр с @pattern");
-    if (test.pattern !== undefined && tsp.getPattern(program, type) !== test.pattern) {
+    const pattern = type && tsp.getPattern(program, type);
+    if (!type || pattern === undefined) throw new Error(name + " — отсутствует скаляр с @pattern");
+    if (test.pattern !== undefined && pattern !== test.pattern) {
       throw new Error(name + " — изменён @pattern");
     }
     if (test.minLength !== undefined && tsp.getMinLength(program, type) !== test.minLength) {
@@ -191,16 +234,42 @@ export function checkPatterns(context: Context & { patternTest: PatternTest }, d
   }
 
   const { SyntaxKind: K } = ast;
-  function visit(node: Node) {
-    if (node.kind !== K.ConstStatement && node.kind !== K.ObjectLiteralProperty && node.kind !== K.ModelProperty) return;
-    if (node.value.kind !== K.StringLiteral) return;
-    const type = node.kind === K.ConstStatement
-      ? node.type && program.checker.getTypeForNode(node.type)
-      : byField.get(node.id.sv);
-    if (type?.kind === "Scalar" && !accepts(type, node.value.value)) {
+  function literal(node: Node, type: Type) {
+    if (node.kind === K.StringLiteral && type.kind === "Scalar" && !accepts(type, node.value)) {
       const { file, pos } = tsp.getSourceLocation(node);
       const line = file.getLineAndCharacterOfPosition(pos).line + 1;
       throw new Error(file.path + ":" + line + " — недопустимое значение " + tsp.getTypeName(type));
+    }
+  }
+
+  // Передаём тип от аннотации const только явным элементам литерала.
+  // Не выбираем ветвь union и не раскрываем ссылки на другие значения.
+  const expected = new WeakMap<Node, Type>();
+  function visit(node: Node) {
+    if (node.kind === K.ConstStatement && node.type) {
+      expected.set(node.value, program.checker.getTypeForNode(node.type));
+    }
+    if (node.kind === K.ModelProperty || node.kind === K.ObjectLiteralProperty) {
+      const field = byField.get(node.id.sv);
+      if (field && field !== expected.get(node.value)) literal(node.value, field);
+      if (field && node.kind === K.ModelProperty && node.default) literal(node.default, field);
+    }
+    const type = expected.get(node);
+    if (!type) return;
+    if (node.kind === K.ObjectLiteral && type.kind === "Model") {
+      for (const property of node.properties) {
+        if (property.kind !== K.ObjectLiteralProperty) continue;
+        const member = tsp.getProperty(type, property.id.sv)?.type ?? type.indexer?.value;
+        if (member) expected.set(property.value, member);
+      }
+    } else if (node.kind === K.ArrayLiteral) {
+      const item = type.kind === "Model" && tsp.isArrayModelType(type) ? type.indexer.value : undefined;
+      for (const [index, value] of node.values.entries()) {
+        const element = type.kind === "Tuple" ? type.values[index] : item;
+        if (element) expected.set(value, element);
+      }
+    } else {
+      literal(node, type);
     }
   }
   for (const script of program.sourceFiles.values()) {

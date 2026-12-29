@@ -26,7 +26,11 @@ interface Definition {
   body: unknown;
 }
 
-type Variables = Map<string, { value: unknown; source?: string }>;
+interface Source {
+  path: string;
+  metadata: Record<string, unknown>;
+}
+type Variables = Map<string, { value: unknown; source?: Source }>;
 interface Environment {
   vars: Variables;
   functions: Map<string, Environment & Pick<Definition, 'params' | 'body'>>;
@@ -47,13 +51,15 @@ interface ValidatedOperands extends Record<string, unknown> {
   or: unknown[];
 }
 
-function address(expr: unknown, vars: Variables) {
+// Путь и таблица метаданных принадлежат записи, где прочитано значение.
+// У связанной переменной без источника его нет и после смены записи.
+function address(ctx: EvaluationContext, vars: Variables, expr: unknown): Source | undefined {
   if (!own(expr, 'path') || typeof expr.path !== 'string') return;
   const [name] = expr.path.split('.');
   const binding = vars.get(name);
-  if (!binding) return expr.path;
+  if (!binding) return ctx.metadata && { path: expr.path, metadata: ctx.metadata };
   const { source } = binding;
-  if (source) return source + expr.path.slice(name.length);
+  if (source) return { path: source.path + expr.path.slice(name.length), metadata: source.metadata };
 }
 
 function lookup(ctx: EvaluationContext, path: string, vars: Variables) {
@@ -67,8 +73,8 @@ function lookup(ctx: EvaluationContext, path: string, vars: Variables) {
 function meta(ctx: EvaluationContext, vars: Variables, expr: unknown, value: unknown, key: string): unknown {
   if (key === 'type' && fixtureType(value)) return fixtureType(value);
   if (key === 'instance' && isOpaque(value)) return value;
-  const path = address(expr, vars);
-  const external = path && own(ctx.metadata, path) ? ctx.metadata[path] : undefined;
+  const source = address(ctx, vars, expr);
+  const external = source && own(source.metadata, source.path) ? source.metadata[source.path] : undefined;
   for (const obj of [external, value]) {
     if (own(obj, key)) return obj[key];
     if (key === 'instance' && own(obj, 'id')) return obj.id;
@@ -141,7 +147,7 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
   if (op === 'let') {
     const a = node[op], value = run(a[1]);
     if (value === unknown) return unknown;
-    const nested = new Map(vars).set(a[0], { value, source: address(a[1], vars) });
+    const nested = new Map(vars).set(a[0], { value, source: address(ctx, vars, a[1]) });
     return run(a[2], ctx, { ...scope, vars: nested });
   }
   if (op === 'define') {
@@ -155,7 +161,7 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
     for (const [i, name] of fn.params.entries()) {
       const value = run(a[i + 1]);
       if (value === unknown) return unknown;
-      nested.set(name, { value, source: address(a[i + 1], vars) });
+      nested.set(name, { value, source: address(ctx, vars, a[i + 1]) });
     }
     return run(fn.body, ctx, { vars: nested, functions: fn.functions, calls: calls + 1 });
   }
@@ -191,11 +197,12 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
     for (let i = 0; i < args.length; i++) {
       const expected = descriptor.args[i];
       if (names && i === args.length - 1) {
-        const source = address(args[0], vars);
+        const list = address(ctx, vars, args[0]);
         let index = 0;
         const body: BoundBody = (item, acc) => {
           if (unavailable(item)) return unknown;
-          const nested = new Map(vars).set(names[0], { value: item, source: source && source + '.' + index++ });
+          const source = list && { path: list.path + '.' + index++, metadata: list.metadata };
+          const nested = new Map(vars).set(names[0], { value: item, source });
           if (names.length === 2) nested.set(names[1], { value: acc });
           const value = run(args[i], ctx, { ...scope, vars: nested });
           return unavailable(value) || !allowed(expected, valueType(value)) ? unknown : value;
@@ -230,10 +237,23 @@ function evaluate(expr: unknown, context: EvaluationContext, observed: Evaluatio
     predicate: boolean): FixtureValue | typeof unknown {
   const [error] = inspect(expr, undefined, predicate).diagnostics;
   if (error) throw new TypeError(error.code + ' ' + error.path + ' ' + error.message);
+  return evaluateChecked(expr, context, observed, predicate);
+}
+
+function evaluateChecked(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
+    predicate: boolean): FixtureValue | typeof unknown {
   const meter: Meter = { ...budget(), observed, orderCache: context?.[orderCache] };
   const result = compute(expr, context, { vars: new Map(), functions: new Map(), calls: 0 }, meter, 0);
   const value = predicate ? bool(result) : result;
   return !meter.fits(value) || meter.exhausted() ? unknown : value;
+}
+
+// Для повторных вычислений внутри одного анализа. У каждого вычисления
+// своя область переменных и свой бюджет, общая только проверенная форма.
+export function prepareCondition(expr: unknown) {
+  const { diagnostics, paths } = inspect(expr, undefined, true);
+  if (diagnostics.length) return;
+  return { paths, test: (context: EvaluationContext) => evaluateChecked(expr, context, undefined, true) };
 }
 
 export const evaluateExpression = (expr: unknown, context: EvaluationContext = {}, observed?: EvaluationObserver) =>

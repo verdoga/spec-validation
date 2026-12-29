@@ -47,6 +47,60 @@ CLI пишет единый документ JSON в UTF-8 по частям. Д
 Наличие правил у самих операций отражает отдельный раздел
 [`formalization`](formalization.md). Он доступен и без сценариев.
 
+## Данные и состояние системы
+
+Оба полных режима включают следующие три раздела. Чтобы получить один из них,
+укажите его имя в `--stage`. Например, эта команда выведет журнал
+изменений для [сценариев со счётчиками](../../../tools/contracts/examples/counters/meters.feature).
+
+```sh
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/counters --stage system --format json
+```
+
+| Раздел | Как читать |
+|---|---|
+| [`dataflow`](../design/dataflow.md) | Группы `inputs`, `results`, `transfers` показывают число установленных связей `linked` из `total`. Поле `missing` содержит разность этих счётчиков, `findings` — примеры |
+| [`resources`](../design/resources.md) | `contracts.leaks` показывает утечки на путях контракта. Для сценариев смотрите `acquired`, `released`, `leaks` и события в `events`. Неопределённые случаи учитываются в `unknown` |
+| [`system`](../design/system.md) | `initial` содержит начальное состояние, `scenarios` — журналы по сценариям, `changes` — число изменений. У `resourceEvents` различайте учтённые (`included`), неполные (`partial`) и отключённые (`skipped`) события ресурсов |
+
+Проверяйте `status`, `reason` и `diagnostics` каждого раздела.
+Без исполнения сценариев доступна статическая часть анализа.
+Для экспорта графа потоков служит `--stage data`, для оценки покрытия
+объявленных потоков сценариями — показатель `coverage.flows`.
+
+При `dataflow.mode: "compact"` полный перечень статических записей доступен
+через [`missingDataFlow(dataflow)`](api.md#анализ-модели) по индексу
+`missingIndex`. Если поиск достиг лимита и у непустой группы входов или
+результатов `percent: null`, оставшиеся связи этой группы не проверены.
+Сводка показывает их отдельно от подтверждённых пропусков.
+
+## Полнота проверок
+
+Для отдельной [оценки полноты](../design/completeness.md) используйте
+`--stage completeness`. В `structural`, `data` и `behavior` раздела
+`completeness` сравните `checked` с `total`. Причины пробелов ищите в `gaps`.
+Передачи по сценариям отражены отдельно в `data.categories.transfers`.
+Полный счётчик `gapCount` включает их пропуски и исключает непроверенные
+места `unchecked`. Текстовый вывод отдельного этапа показывает до 20 примеров.
+При `examplesTruncated: true` [список в JSON тоже сокращён](../design/completeness.md#компактный-вывод).
+Если `percent` равен `null`, смотрите `status` и `reason`.
+Оценка не имеет порога и не меняет итог строгого режима.
+
+Если статическая проверка блокирует исполнение, этапы `completeness`,
+`all` и `strong` могут показать частичную оценку без сценариев
+(`partial`, причина `check-error`). Для этого модель должна скомпилироваться,
+а все ошибки этапа `check` должны входить в следующий список.
+
+- `condition.path`, `condition.arity`, `condition.type`, `condition.event`, `condition.contradiction`
+- `flow.type`, `call.collection`, `call.element`, `transition.overlap`
+
+Остальные ошибки `check` и ошибки компиляции блокируют оценку.
+Исходные диагностики сохраняются, проверка завершается с ошибкой.
+
+```sh
+node tools/validators/validate.mjs --root tools/contracts/examples/approval --stage completeness --format json
+```
+
 ## Пороговые показатели
 
 В обычном режиме допустимы проценты от 0 до 100 включительно. Для отдельных
@@ -96,7 +150,7 @@ CLI пишет единый документ JSON в UTF-8 по частям. Д
 Отсутствие измерения даёт `BOUNDARIES_MISSING`, недобор — `BOUNDARIES_LOW`.
 Для отдельного этапа `sensitivity` можно задать одноимённый порог.
 
-В каждом из [семи разделов анализа](../design/README.md) проверяйте `status`.
+В каждом из [разделов анализа](../design/README.md) проверяйте `status`.
 При `partial` результат частичен, при `not-evaluated` отсутствует оценка.
 Поле `reason` помогает определить причину. Режим [strong](strong.md) добавляет
 явные проверки полноты и сохраняет независимую диагностику Gherkin.

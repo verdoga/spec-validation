@@ -1,5 +1,6 @@
 import { conditionPaths, evaluateCondition } from './conditions.mjs';
 import { predicate } from './coverage.mjs';
+import { timingPolicy } from './timing.mjs';
 import type { Diagnostic, Rule, SourceLocation } from './model.mjs';
 import type { ProtocolTopology } from './termination.mjs';
 import type { Action, Arguments, Failure, Path, States, Witness, WitnessStep } from './exploration-model.mjs';
@@ -10,6 +11,15 @@ const descriptions = {
   'exploration.overlap': 'Для одного вызова подходят несколько переходов',
   'exploration.invariant': 'Вызов с выполненными предпосылками нарушает инвариант',
 };
+
+const behavior = new Set(['transition', 'requires', 'invariant', 'ensures']);
+// Условие декларации определяет применимость эффекта, но не разрешает
+// и не запрещает вызов. Для проверки @atomic по данным нужен @snapshot.
+const declarations = new Set([
+  'async', 'idempotent', 'cancellable',
+  'reads', 'writes', 'creates', 'invalidates', 'acquires', 'releases', 'exclusive', 'atomic',
+  'emits', 'handles', 'trigger', 'authorizedBy', 'delivers', 'compensates', 'parallel', 'join',
+]);
 
 interface Snapshot { [key: string]: Snapshot | string }
 type Code = keyof typeof descriptions;
@@ -95,16 +105,19 @@ export function witnesses(protocols: ReadonlyMap<string, ProtocolTopology>, rule
     const invariant = first.code === 'INVARIANT_FAILED';
     const gap = first.code === 'TRANSITION_FORBIDDEN';
     if (!invariant && !gap && first.code !== 'TRANSITION_AMBIGUOUS') return;
-    if (owned.some(r => !['transition', 'requires', 'invariant', 'ensures'].includes(r.kind))) return;
     const name = first.protocol ?? group.protocols[0];
     const state = node.states[name];
     if (!state || (!invariant && failures.some(f => (f.diagnostic?.rules?.length ?? Infinity) < 2))) return;
     const id = first.rule ?? first.rules?.[0];
     const rule = id === undefined ? undefined : rules.get(id);
-    if (!rule) return;
+    // Инвариант параметра или вложенного значения отбрасывает саму
+    // фикстуру. Такой отказ ничего не говорит об инварианте операции.
+    if (!rule || (invariant && (rule.subject || rule.owner !== op.id || rule.kind !== 'invariant'))) return;
 
     const old = snapshot(node.states);
     for (const r of owned) {
+      if (declarations.has(r.kind) || (timingPolicy(r.kind) && typeof r.args[0] === 'number')) continue;
+      if (!behavior.has(r.kind)) return;
       const expr = predicate(r);
       if (expr === undefined) continue;
       if (/"(?:next|always|eventually|until|(?:within|before|after)(?:Each)?)":/.test(JSON.stringify(expr))) return;
@@ -117,7 +130,7 @@ export function witnesses(protocols: ReadonlyMap<string, ProtocolTopology>, rule
         // Подтверждение в таком контексте требует дополнительного наблюдения.
         if (r.kind === 'ensures' && paths.some(p => /^(state|new)\./.test(p))) return;
         if (failures.some(f => evaluateCondition(expr,
-          { arg, result: f.outcome.value, old, state: old }) !== true)) return;
+          { arg, result: f.outcome.value, old: f.old ?? old, state: f.old ?? old }) !== true)) return;
       }
     }
     const selected = first.rules?.map(id => rules.get(id)!) ?? [];

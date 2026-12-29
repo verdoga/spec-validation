@@ -171,6 +171,19 @@ test("Без .tsp сценарии проверяются отдельно, сс
   const result = check(root, 0, "--skip=gherkin");
   assert.deepEqual(result.results.map(row => row.id), ["links"]);
   assert.equal(result.skipReasons?.contracts, "skip:gherkin");
+  for (const args of [[], ["--skip=gherkin"], ["--require-formalization"]]) {
+    const { results } = check(root, 1, "--strong", ...args);
+    assert.deepEqual(results.map(row => [row.id, row.ok]), [["contracts", false], ["links", true]]);
+    const strict = results[0].report;
+    assert.ok(strict);
+    assert.equal(strict.stage, "strong");
+    assert.equal(strict.strong, true);
+    assert.deepEqual(strict.diagnostics.map(d => d.code), ["MISSING_SPEC"]);
+    assert.deepEqual(strict, check(root, 1, "--stage=strong", ...args).results[0].report);
+  }
+  for (const flag of ["--check=links", "--skip=contracts"]) {
+    assert.deepEqual(check(root, 0, "--strong", flag).results.map(item => item.id), ["links"]);
+  }
 });
 
 test("Отключённые проверки не запускаются, пустой план не даёт успеха", t => {

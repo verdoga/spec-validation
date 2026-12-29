@@ -15,7 +15,7 @@
       "propertyNames": {"enum": [
         "schema", "typespec", "structurizr", "links", "contracts",
         "input", "cache", "compile", "check", "graphs", "formalization", "scenarios", "sensitivity",
-        "mutations", "boundaries", "termination", "exploration", "impact", "complexity",
+        "mutations", "dataflow", "resources", "system", "completeness", "boundaries", "termination", "exploration", "impact", "complexity",
         "minimize", "quality", "gherkin", "coverage", "reachability", "counterexamples",
         "structural", "data", "behavior"
       ]},
@@ -29,7 +29,7 @@
         "stage": {"enum": [
           "compile", "check", "formalization", "graphs", "structural", "data", "behavior", "gherkin", "scenarios",
           "coverage", "mutations", "sensitivity", "all", "strong", "termination", "reachability",
-          "counterexamples", "boundaries", "minimize", "impact", "complexity"
+          "counterexamples", "boundaries", "minimize", "impact", "complexity", "dataflow", "resources", "system", "completeness"
         ]},
         "strong": {"type": "boolean"},
         "requireFormalization": {"type": "boolean"},
@@ -61,7 +61,9 @@
       "allOf": [
         {
           "if": {"required":["specOnly"]},
-          "then": {"properties":{"stage":{"enum":["all","strong","impact","boundaries","counterexamples","reachability"]}}}
+          "then": {"properties":{"stage":{"enum":[
+            "all", "strong", "impact", "boundaries", "counterexamples", "reachability", "dataflow", "resources", "system", "completeness"
+          ]}}}
         },
         {
           "if": {"required":["specOnly"],"properties":{"specOnly":{"const":true}}},

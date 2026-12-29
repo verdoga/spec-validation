@@ -30,6 +30,10 @@ npm run --silent contracts -- --root tools/contracts/examples/counters \
 | `scenarios` | Разбор Gherkin, моделирование и расчёт покрытия | `gherkin`, `coverage` |
 | `sensitivity` | Подмены целевых состояний | |
 | `mutations` | Мутационный анализ | |
+| `dataflow` | Связи входов, результатов и передач данных | |
+| `resources` | Проверка ресурсов и вычисление их событий | |
+| `system` | Журнал состояний, при отдельном `--stage system` также вычисление событий ресурсов | |
+| `completeness` | Полнота проверок, при отдельном запуске также получение данных о передачах и ресурсах | |
 | `boundaries` | Граничные точки и их покрытие | |
 | `termination` | Пути к завершению | |
 | `exploration` | Единый поиск путей и контрпримеров | `reachability`, `counterexamples` |

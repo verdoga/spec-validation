@@ -148,7 +148,17 @@ export function createSimulator(ir: Spec) {
     if (item.status === 'passed' || item.status === 'negative') run(item, undefined, observations);
     return observations;
   }
-  return { run, calls, index: runtime.index };
+  // Для разбора контрпримера нужны и шаги, выполненные до ошибки.
+  // Обычная симуляция не выдаёт наблюдений по ошибочной трассе.
+  function probe(item: Scenario) {
+    const observations: Trace[] = [];
+    const { scenario, diagnostics } = execute(runtime, item, undefined, observations, undefined, true);
+    return { scenario, diagnostics, observations };
+  }
+  function observeResources(item: Scenario, resource: (rule: Rule, call: Call) => void) {
+    return execute(runtime, item, undefined, undefined, undefined, false, resource);
+  }
+  return { run, calls, probe, observeResources, index: runtime.index };
 }
 
 function signatureOf(op: Operation, parameters: Map<Operation, Signature>) {
@@ -203,13 +213,13 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
     const op = byId.get(ir.operationAliases?.[step.op] ?? step.op);
     if (!op) fail('UNKNOWN_OPERATION', 'Неизвестная операция ' + step.op);
     const parent = step.parent === undefined ? undefined : names.get(step.parent);
-    if (step.parent && !parent) fail('UNKNOWN_PARENT', 'Нет вызывающего шага ' + step.parent);
+    if (step.parent !== undefined && !parent) fail('UNKNOWN_PARENT', 'Нет вызывающего шага ' + step.parent);
+    const binding = step.site === undefined ? undefined : parent?.sites?.get(step.site)?.rule;
+    if ((parent || step.site !== undefined) && binding?.args[1] !== op.id) {
+      fail('UNBOUND_CALL', 'Нет привязки шага ' + step.site);
+    }
     const signature = signatureOf(op, parameters);
     const { arg, metadata } = params(step, signature, inputs, fail, parent);
-    for (const name of Object.keys(arg)) {
-      const path = `arg.${name}` as const;
-      checkValue(arg[name], metadata[path].type, path, step, { model: op.id + '::parameters', name });
-    }
     const type = step.expected?.type ?? (op.returns.length === 1 ? op.returns[0] : undefined);
     const negative = target === step;
     if (!type && (!negative || item.steps.at(-2) !== step)) fail('RESULT_REQUIRED', 'Укажите исход для ' + step.alias);
@@ -224,8 +234,6 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
       result = fixture.value;
     } else if (type && isLiteral(type)) result = JSON.parse(type);
     if (type && !negative && !step.expected?.ref) checkValue(result, type, 'result', step.expected ?? step);
-    const binding = step.site === undefined ? undefined : parent?.sites?.get(step.site)?.rule;
-    if (parent && binding?.args[1] !== op.id) fail('UNBOUND_CALL', 'Нет привязки шага ' + step.site);
     metadata.result = { type, origin: step.alias };
     const vars = variables(values, metadata, returns.unavailable, step.parent, calls.length);
     let rules = byOwner.get(op.id) ?? [];
@@ -290,12 +298,13 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
   for (const call of calls) {
     const { step, op, type, protocols, context, callRule, flowRules } = call;
     const id = key(step.alias);
+    const plan = confirmed && call.planIndex !== undefined && { planIndex: call.planIndex };
     graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, status, source: step.source });
     graph.mergeNode(op.id, { kind: 'operation' });
     timingEdges(call, confirmed, edge, key, graph);
     edge(id, 'invokes', op.id);
     edge(step.parent ? key(step.parent) : item.id, 'step', id,
-      { site: step.site, ...(context.iteration && { iteration: context.iteration.index }),
+      { site: step.site, ...(context.iteration && { iteration: context.iteration.index }), ...plan,
         ...(confirmed && callRule && { rule: callRule }) });
     if (previous) edge(previous, 'before', id);
     previous = id;
@@ -303,7 +312,7 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
       const [origin, ...field] = ref.split('.');
       const [source, argument] = origin.split('::');
       const ruleIds = confirmed && flowRules.get(name);
-      edge(key(source), 'dataFlow', id, { ...(argument && { argument: field.shift() }),
+      edge(key(source), 'dataFlow', id, { ...(argument && { argument: field.shift() }), ...plan,
         field: field.join('.'), parameter: name,
         ...(ruleIds && { rule: ruleIds[0], rules: ruleIds }) });
     }
@@ -334,8 +343,9 @@ export function simulate(ir: Spec, item: Scenario, graph: ScenarioGraph = contra
 }
 
 function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Scenario, graph: G,
-    observations?: Trace[], change?: Replay): ScenarioResult<G> {
-  const { ir, index, byOwner, catalog, invariants } = runtime;
+    observations?: Trace[], change?: Replay, observeInvalid = false,
+    resource?: (rule: Rule, call: Call) => void): ScenarioResult<G> {
+  const { ir, index, catalog, invariants } = runtime;
   const diagnostics: Diagnostic[] = [], checked = new Set<Call>();
   let status: SimulationStatus = 'passed', hits = emptyHits(), calls: Call[] = [];
   let trace: CallContext[] | undefined, afterTrace: CallContext[] | undefined, rejection: Rejection | undefined;
@@ -345,8 +355,6 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
   const expected = lastStep?.action === 'violation' ? lastStep : undefined;
   const target = violationTarget(item.steps);
   const eventIndex: OrderCache = {};
-  const needsData = target && (item.steps.some(s => s.action === 'snapshot' && !s.initial && s.alias === target.alias) ||
-    byOwner.get(ir.operationAliases?.[target.op] ?? target.op)?.some(r => r.kind === 'snapshot'));
   const stop: Stop = (code, message, step, rule, details) => {
     throw new SimulationFailure({ code, message, source: step.source,
       scenario: item.id, severity: 'error', ...(rule && { rule: rule.id }), ...details }, step);
@@ -378,8 +386,13 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
       call.comparisons ??= new Map();
       call.comparisons.set(rule.id, observed);
     }
-    hit('conditions', rule.id);
-    if (hasBranches(rule)) hit('branches', branchId(rule, value));
+    // Отказ дочернего вызова по @call или @forbids проверяет родитель.
+    // У одноимённых правил в префиксе могли сработать другие ветви.
+    if (!target || (rule.kind === 'call' || rule.kind === 'forbids'
+      ? target.parent === call.step.alias : target === call.step)) {
+      hit('conditions', rule.id);
+      if (hasBranches(rule)) hit('branches', branchId(rule, value));
+    }
     return value;
   }
 
@@ -388,19 +401,15 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
     const last = calls.at(-1);
     const { code, rule, protocol, state, rules } = diagnostic;
     if (!target || step !== target || code !== expected?.code || !rejectable.has(code) ||
-        needsData && !last?.snapshot) return diagnostic;
+        last?.step !== target || !last.context.old) return diagnostic;
 
     // Ошибка постусловия может прервать проверку до измерений. Отказ до
     // вызова не требует измерения, но явное наблюдение всегда проверяем.
-    if (!timingFailures.includes(code)) {
-      if (!last) {
-        if (item.steps.some(s => s.action === 'timing' && s.alias === target.alias)) return diagnostic;
-      } else if (last.timing || last.context.new && code !== 'PRECONDITION_FAILED') {
-        try { checkTiming(last); }
-        catch (issue) {
-          if (!(issue instanceof SimulationFailure)) throw issue;
-          return issue.diagnostic;
-        }
+    if (!timingFailures.includes(code) && (last.timing || last.context.new && code !== 'PRECONDITION_FAILED')) {
+      try { checkTiming(last); }
+      catch (issue) {
+        if (!(issue instanceof SimulationFailure)) throw issue;
+        return issue.diagnostic;
       }
     }
     return { code, operation: ir.operationAliases?.[target.op] ?? target.op, alias: target.alias, source: target.source,
@@ -422,7 +431,8 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
   }
   if (target && before?.some(s => s.action === 'call')) {
     const prefix = execute(runtime, { ...item,
-      steps: before.filter(s => s.action !== 'snapshot' || s.alias !== target.alias) }, undefined, undefined, change);
+      steps: before.filter(s => s.action !== 'snapshot' || s.alias !== target.alias) },
+      undefined, undefined, change, false, resource);
     if (prefix.scenario.status !== 'passed') {
       const scenario = { ...item, status: prefix.scenario.status, hits: emptyHits() };
       if (graph) graphTrace(graph, item, [], scenario.status);
@@ -440,6 +450,13 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
       if (step.action !== 'call') continue;
       current = calls[pos++];
       states.begin(current);
+      // Входной инвариант может отклонить только привязанный вызов
+      // с проверенными снимками и зарегистрированными измерениями.
+      const { arg, metadata } = current.context;
+      for (const name of Object.keys(arg)) {
+        const path = `arg.${name}` as const;
+        checkValue(arg[name], metadata[path].type, path, step, { model: current.op.id + '::parameters', name });
+      }
       for (const r of current.rules) {
         if (r.kind === 'requires' && !test(r, current, 'state', true)) {
           stop('PRECONDITION_FAILED', 'Нарушена предпосылка ' + r.id, step, r);
@@ -470,7 +487,9 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
         }
       }
       checkTiming(call);
-      verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations });
+      // В отрицательном сценарии учитываем только уже проверенный префикс.
+      verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations,
+        resource: target ? undefined : resource });
       previous.add(call.op.id);
     }
     if (expected) stop('VIOLATION_MISSING', 'Не получено нарушение ' + expected.code, expected);
@@ -488,14 +507,14 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
       status = 'negative';
       rejection = outcome;
       hits = { ...emptyHits(),
-        conditions: hits.conditions.filter(id => id === outcome.rule),
+        conditions: outcome.rule && hits.conditions.includes(outcome.rule) ? [outcome.rule] : [],
         branches: hits.branches.filter(id => id === outcome.rule + ' = false') };
     }
   }
   if (graph) graphTrace(graph, item, calls, status);
   const { rejection: previousRejection, ...input } = item;
   const scenario: EvaluatedScenario = { ...input, status, hits, ...(rejection && { rejection }) };
-  if (observations && (status === 'passed' || status === 'negative')) {
+  if (observations && (status === 'passed' || status === 'negative' || observeInvalid && status === 'invalid')) {
     for (const { step, op, context, type, result, protocols, comparisons = new Map<string, Comparisons>() } of calls) {
       if (!context.old) continue;
       observations.push({ operation: op.id, alias: step.alias, parent: step.parent, site: step.site,
@@ -503,7 +522,7 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
         transitions: Object.fromEntries(protocols), observedRules: [...comparisons.keys()], comparisons });
     }
   }
-  // Нулевая кратность активного forEach позволяет проверить лишний вызов,
+  // Нулевая кратность активного повтора позволяет проверить лишний вызов,
   // но не подтверждает прохождение самого дочернего шага.
   if (status === 'passed' && emptyIterations.size) scenario.emptyIterations = [...emptyIterations];
   return { diagnostics, graph, scenario };

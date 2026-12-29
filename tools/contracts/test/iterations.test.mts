@@ -354,6 +354,90 @@ test('forEach исключает недоступные или необязат�
   });
 });
 
+test('в forEach absent и exists различают отсутствие поля снимка и значение false', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Data { disabled?:boolean; }
+    op save(id:string):void;
+    const missing = #{filter: #[#[#{path:"arg.id"}], #{absent: #{path:"old.data.disabled"}}]};
+    const present = #{filter: #[#[#{path:"arg.id"}], #{exists: #{old:"data.disabled"}}]};
+    @snapshot(Data)
+    @call(S.save,save,{forEach:typeof missing,parameter:save::parameters.id})
+    op send(id:string):void;
+    @snapshot(Data)
+    @call(S.save,save,{forEach:typeof present,parameter:save::parameters.id})
+    op copy(id:string):void;`);
+  for (const op of ['send', 'copy']) for (const value of ['{}', '{"disabled":true}', '{"disabled":false}']) {
+    const enabled = (op === 'send') === (value === '{}');
+    const body = (call: boolean) => [
+      'Given snapshot before p = ' + value,
+      'When I call App.' + op + '(id="x") as p',
+      ...(call ? ['And I call App.save(id="x") as s at p.App.S.save', 'Then s is void'] : []),
+      'Then snapshot after p = ' + value,
+    ].join('\n');
+    assert.equal(run(ir, body(enabled)).scenario.hits.calls.length, Number(enabled));
+    run(ir, body(!enabled), 'CALL_COUNT');
+  }
+});
+
+test('проверка наличия в forEach не открывает обычное чтение пути и не скрывает опечатки', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Data { disabled?:boolean; ids?:string[]; }
+    op save(id:string):void;
+    @snapshot(Data)
+    @call(S.save,save,{forEach:{filter:[[{path:"arg.id"}],{exists:{path:"arg.enabled"}}]},parameter:save::parameters.id})
+    op send(id:string, enabled?:boolean):void;`);
+  const rule = ir.rules.find(r => r.kind === 'call')!;
+  const path = { path: 'old.data.disabled' }, check = { exists: path };
+  for (const predicate of [path, { not: path }, { absent: { not: path } }, { absent: { path: 'old.data.typo' } },
+    { exists: { path: 'arg.missing' } }, { exists: { path: 'new.data.disabled' } },
+    { and: [check, path] }, { and: [path, check] }, { or: [{ absent: path }, { old: 'data.disabled' }] }]) {
+    rule.args[2].forEach = { filter: [[{ path: 'arg.id' }], predicate] };
+    const { diagnostics } = analyzeSpec(ir);
+    assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), [['call.collection', rule.id, rule.source]]);
+  }
+  rule.args[2].forEach = 'old.data.ids';
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['call.collection']);
+});
+
+test('прямой путь в ветви if требует доказательства в контексте текущего вызова', async t => {
+  const ir = await fixture(t, `
+    enum S { start, save }
+    model Data { phase:string; pending?:boolean; names?:string[]; }
+    op start():void;
+    op save(id:string):void;
+    const ready = #{and: #[#{eq: #[#{path:"old.data.phase"}, "running"]}, #{absent: #{path:"old.data.pending"}}]};
+    const active = #{and: #[#{not: #{eq: #[#{path:"old.data.phase"}, "closed"]}}, #{absent: #{path:"old.data.pending"}}]};
+    const pick = #{\`if\`: #[#{and: #[active, #{absent: #{path:"old.data.names"}}]}, #["x"], #{path:"old.data.names"}]};
+    @snapshot(Data)
+    @call(S.start,start,{},ready)
+    @call(S.save,save,{after:S.start,forEach:typeof pick,parameter:save::parameters.id})
+    op send(phase:string):void;`);
+  for (const data of ['{"phase":"running"}', '{"phase":"running","names":["y"]}']) {
+    run(ir, `Given snapshot before p = ${data}
+      When I call App.send(phase="closed") as p
+      And I call App.start() as s at p.App.S.start
+      Then s is void
+      When I call App.save(id="${data.includes('names') ? 'y' : 'x'}") as c at p.App.S.save
+      Then c is void
+      Then snapshot after p = ${data}`);
+  }
+  const start = ir.rules.find(r => r.args[0] === 'App.S.start')!;
+  const save = ir.rules.find(r => r.args[0] === 'App.S.save')!;
+  const [phase, settled] = start.args[3].and;
+  for (const guard of [phase, settled, { and: [settled, { eq: [{ path: 'arg.phase' }, 'running'] }] },
+    { and: [settled, { eq: [{ path: 'old.data.phase' }, 'closed'] }] }]) {
+    start.args[3] = guard;
+    assert.deepEqual(analyzeSpec(ir).diagnostics.filter(d => d.rule === save.id).map(d => d.code), ['call.collection']);
+  }
+  start.args[3] = { and: [phase, settled] };
+  delete save.args[2].after;
+  assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['call.collection']);
+  save.args[2].forEach = { if: [{ exists: { path: 'old.data.names' } }, { path: 'old.data.names' }, ['x']] };
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+});
+
 test('map после filter по type использует только выбранный исход, не меняя полную историю', async t => {
   const ir = await fixture(t, `
     enum S { load, save }

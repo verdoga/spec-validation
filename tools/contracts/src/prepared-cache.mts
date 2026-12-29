@@ -63,6 +63,7 @@ const sha = (value: string | Buffer) => createHash("sha256").update(value).diges
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const compiler = fileURLToPath(import.meta.resolve("@typespec/compiler/package.json"));
 const preparedInputs = new WeakMap<CompiledSpec, ImportRecord[]>();
+export const importsOf = (ir: CompiledSpec) => preparedInputs.get(ir);
 const stale = () => new InputError("Кеш устарел или выбраны другие точки входа. Подготовьте кеш заново.");
 const code = (error: unknown) => error && typeof error === "object" && "code" in error ? error.code : undefined;
 const missing = (error: unknown) => code(error) === "ENOENT" || code(error) === "ENOTDIR";
@@ -132,6 +133,22 @@ export function trackImports(base: CompilerHost) {
       throw error;
     }
   };
+  // Для .js загрузчик Node.js выбирает режим по ближайшему package.json
+  // на реальном пути. Появление более близкого файла тоже меняет выбор.
+  async function packageScope(path: string) {
+    let dir = dirname(path);
+    while (basename(dir) !== "node_modules") {
+      try {
+        await host.readFile(join(dir, "package.json"));
+        return;
+      } catch (error) {
+        if (!missing(error)) throw error;
+      }
+      const parent = dirname(dir);
+      if (parent === dir) return;
+      dir = parent;
+    }
+  }
   const host: CompilerHost = {
     ...base,
     stat: observe("stat", base.stat, fileKind),
@@ -139,10 +156,11 @@ export function trackImports(base: CompilerHost) {
     readFile: observe("readFile", base.readFile, source => sha(source.text)),
     async getJsImport(file) {
       await host.readFile(file);
+      if (file.endsWith(".js")) await packageScope(await host.realpath(file));
       return base.getJsImport(file);
     },
   };
-  return {host, remember(ir: CompiledSpec) { preparedInputs.set(ir, [...seen.values()]); }};
+  return {host, remember(ir: CompiledSpec, inputs = [...seen.values()]) { preparedInputs.set(ir, inputs); }};
 }
 
 async function verifyImport(row: Row) {

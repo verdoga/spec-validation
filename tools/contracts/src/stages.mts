@@ -12,6 +12,10 @@ const stages = [
   ["coverage", "Покрытие, чувствительность и мутации", "required"],
   ["sensitivity", "Повтор сценариев с подменой целей переходов", "required"],
   ["mutations", "Мутационный анализ с подробностями по правилам", "required"],
+  ["dataflow", "Связи входов, результатов и передач данных между вызовами", "optional"],
+  ["resources", "Получение и освобождение ресурсов, поиск утечек", "optional"],
+  ["system", "Начальное состояние системы и журнал изменений по сценариям", "optional"],
+  ["completeness", "Информационная оценка полноты структуры, данных и поведения", "optional"],
   ["boundaries", "Построение граничных точек и поиск наблюдений", "optional"],
   ["minimize", "Сокращение сценариев с проверкой сохранения обязательств", "required"],
   ["impact", "Пути влияния изменений через три графа до сценариев", "optional"],
@@ -30,6 +34,8 @@ export const analysisStages = Object.freeze(stages.map(([id, description, featur
   Object.freeze({id, description, typespec:id !== "gherkin", features,
     example:"spec-contracts --root tools/contracts/examples/"+(id === "strong" ? "counters" : "dispatch")+" --stage "+id})));
 export const graphStages = ["structural", "data", "behavior"] as const satisfies readonly AnalysisStage[];
+export const strictTraceStages = ["dataflow", "resources", "system"] as const satisfies readonly AnalysisStage[];
+export const traceAnalysisStages = [...strictTraceStages, "completeness"] as const satisfies readonly AnalysisStage[];
 export type GraphStage = typeof graphStages[number];
 
 export function isGraphStage(stage: string | undefined): stage is GraphStage {

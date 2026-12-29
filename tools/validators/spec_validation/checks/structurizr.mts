@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { TimedOut, temporaryDirectory } from "../process.mjs";
 import { deadline, structurizrWar } from "../runtime.mjs";
-import { compare, entries, fileInfo, files, inside, localFile, readLines, targetPath } from "./files.mjs";
+import { compare, dslLines, entries, fileInfo, files, inside, localFile, targetPath } from "./files.mjs";
 
 interface NodeRule {
   only?: string[];
@@ -48,11 +48,7 @@ export function sources(root: string, workspace: string, relationships?: string,
     seen.add(path);
     // Закрываем файл до перехода к дочернему. Ошибки выдаём в порядке подключений.
     const children: (Include | Error)[] = [];
-    let number = 0;
-    for (const raw of readLines(path, true, tick)) {
-      number++;
-      const line = raw.trim();
-      if (line.startsWith("//") || line.startsWith("#")) continue;
+    for (const [number, line] of dslLines(path, tick)) {
       const include = /^!include\s+(?:"([^"]+)"|(\S+))/.exec(line);
       if (include) children.push({ base: dirname(path), path: include[1] ?? include[2], directoryAllowed: true });
       if (allowed && path !== allowed && line.includes("->") && line.replace(/"(?:\\.|[^"\\])*"|\/\/.*/g, "").includes("->")) {
@@ -83,7 +79,8 @@ function identifier(value: unknown): string {
   return value;
 }
 
-const kinds = ["people", "softwareSystems", "containers", "components", "deploymentNodes",
+// WAR экспортирует вложенные узлы развёртывания в children.
+const kinds = ["people", "softwareSystems", "containers", "components", "customElements", "deploymentNodes", "children",
   "infrastructureNodes", "softwareSystemInstances", "containerInstances"];
 
 function* children(model: RecordValue): Generator<[string, RecordValue]> {

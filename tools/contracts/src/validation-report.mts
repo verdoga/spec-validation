@@ -1,15 +1,19 @@
 import type { Analysis, GraphMetrics } from "./analysis.mjs";
 import type { BoundaryReport } from "./boundaries.mjs";
+import type { CompletenessReport } from "./completeness.mjs";
 import type { ComplexityReport } from "./complexity.mjs";
 import type { Coverage } from "./coverage.mjs";
+import type { DataFlowReport } from "./dataflow.mjs";
 import type { ExplorationReport } from "./exploration.mjs";
 import type { FormalizationReport } from "./formalization.mjs";
 import type { ImpactReport } from "./impact-model.mjs";
 import type { MinimizeReport } from "./minimize.mjs";
 import type { Diagnostic, StructuralGraph } from "./model.mjs";
 import type { MutationReport, SensitivityReport } from "./mutation-model.mjs";
+import type { ResourceReport } from "./resources.mjs";
 import { skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
 import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
+import type { SystemReport } from "./system-state.mjs";
 
 export type ReportFormat = "text" | "json";
 /** Рабочий поток сам вывел отчёт. Повторно передавать его целиком не нужно. */
@@ -49,6 +53,10 @@ export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagn
   graphs?: ExportedGraphs;
   cache?: { status: "created" | "reused" | "cleared"; file: string };
   formalization?: { required: boolean } & (FormalizationReport | Skipped);
+  dataflow?: DataFlowReport | Skipped;
+  resources?: ResourceReport | Skipped;
+  system?: SystemReport | Skipped;
+  completeness?: CompletenessReport | Skipped;
   boundaries?: BoundaryReport | Skipped;
   impact?: ImpactReport | Skipped;
   complexity?: ComplexityReport | Skipped;
@@ -74,6 +82,11 @@ export function recordSkips(report: ValidationReport, plan: SkipPlan) {
         break;
       case "formalization":
         report.formalization = {required:false, ...section};
+        break;
+      // Отделяем составной отчёт, чтобы TypeScript не строил пересечение
+      // всех вариантов статусов при записи по динамическому ключу.
+      case "completeness":
+        report.completeness = section;
         break;
       default:
         report[key] = section;

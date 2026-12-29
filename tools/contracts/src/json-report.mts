@@ -54,6 +54,10 @@ function* chunks(report: unknown) {
   yield buffer + "\n";
 }
 
-export function writeJsonReport(report: unknown, output: Writable) {
-  return pipeline(chunks(report), output);
+export function writeJsonReport(report: unknown, output: Writable, header?: unknown) {
+  function* lines() {
+    if (header !== undefined) yield* chunks(header);
+    yield* chunks(report);
+  }
+  return pipeline(lines(), output);
 }

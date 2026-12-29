@@ -40,6 +40,11 @@ export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, accepts, r
   const parent = ops.get(owner), child = call && ops.get(call.args[1]);
   const fail = (code: string, message: string) => report(rule, 'flow.' + code, message);
   if (!parent || !child || !call) return fail('site', 'Неизвестный шаг ' + name);
+  const field = options.field;
+  if (field !== undefined && typeof field !== 'string') return fail('field', 'В field нужен путь в виде строки');
+  if (field !== undefined && (!validPath(field) || field.split('.').length > 64)) {
+    return fail('field', 'Неизвестный путь ' + field);
+  }
   const parameter = (op: Operation, key: string) => op.parameters.find(p => op.id + '::parameters.' + p.name === key);
   let provided: string, expected: string, optional: boolean | undefined, each = false;
   if (input) {
@@ -62,17 +67,14 @@ export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, accepts, r
     const { index } = options, repeat = call.args[2] ?? {};
     if (index === undefined ? repeating(repeat)
       : !Number.isSafeInteger(index) || index < 0 || index >= 0xffffffff ||
-        (repeat.forEach === undefined && index >= (repeat.count ?? 1))) {
+        (repeat.forEach === undefined && repeat.sequence === undefined && index >= (repeat.count ?? 1))) {
       return fail('index', 'Укажите допустимый номер вызова ' + name + ' с нуля');
     }
     provided = b;
     expected = c;
   }
-  const field = options.field;
-  if (field !== undefined && (!validPath(field) || field.split('.').length > 64)) {
-    return fail('field', 'Неизвестный путь ' + field);
-  }
   const sources = flowTypes(provided, field, { parent: true, each, optional });
+  if (!sources && field === undefined) return fail('type', 'Нет вариантов для передачи из ' + provided);
   if (!sources) return fail('field', 'Неизвестный или необязательный путь ' + field);
   if (!sources.length) return fail('type', 'Для each нужен массив');
   if (!sources.every(id => accepts(expected, id))) {

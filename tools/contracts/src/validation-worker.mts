@@ -1,10 +1,13 @@
 import { once } from "node:events";
+import { Writable } from "node:stream";
+import { finished } from "node:stream/promises";
 import { parentPort, workerData } from "node:worker_threads";
 import { InputError, runValidation } from "./index.mjs";
 import { renderReport } from "./cli-report.mjs";
 import { reportTypes } from "./report-transfer.mjs";
+import { flushWorkerOutput } from "./start-worker.mjs";
 import type { ValidationReport } from "./validation-report.mjs";
-import type { ParentMessage, WorkerMessage, WorkerRequest } from "./worker-protocol.mjs";
+import { validationWorker, type ParentMessage, type WorkerMessage, type WorkerRequest } from "./worker-protocol.mjs";
 
 if (!parentPort) throw new Error("Для проверки нужен родительский поток");
 const port = parentPort;
@@ -27,8 +30,9 @@ async function request(message: WorkerMessage): Promise<ParentMessage> {
 
 async function validate(): Promise<ValidationReport | Error> {
   try {
-    return await runValidation(options, {
-      phase: name => send(phase(name)),
+    const hooks = {
+      [validationWorker]: true,
+      phase: (name: string) => send(phase(name)),
       async beforeCommit() {
         if (await request({type:"cacheCommit"}) !== "commit") throw new Error("Нет разрешения на изменение кеша");
       },
@@ -37,7 +41,8 @@ async function validate(): Promise<ValidationReport | Error> {
         if (typeof file === "string") throw new Error("Не получен временный файл кеша");
         return file;
       },
-    });
+    };
+    return await runValidation(options, hooks);
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error));
   }
@@ -47,19 +52,23 @@ const report = await validate();
 if (await request(phase(undefined, report instanceof Error)) !== "ready") {
   throw new Error("Нет разрешения на выдачу отчёта");
 }
+let result: WorkerMessage;
 if (report instanceof Error) {
-  send({type:"failure", input:report instanceof InputError, message:report.message});
+  result = {type:"failure", input:report instanceof InputError, message:report.message};
 } else if (format) {
-  // CLI передаёт даже большой отчёт потоком с обратным давлением. Только
-  // вызывающей JS-программе нужен сам объект результата.
-  await renderReport(report, format);
-  // console.log и console.error в Worker пишут асинхронно. Не завершаем
-  // поток, пока родитель не принял и последние строки текстового отчёта.
-  if (format === "text") {
-    await Promise.all([process.stdout, process.stderr].map(stream =>
-      new Promise<void>((resolve, reject) => stream.write("", e => e ? reject(e) : resolve()))));
-  }
-  send({type:"result", report:{ok:report.ok, rendered:true}});
+  // stdout занят кодом проекта. Родитель принимает по одной части отчёта
+  // и даёт продолжить только после завершения записи в собственный stdout.
+  const output = new Writable({
+    write(chunk, encoding, done) {
+      request({type:"output", chunk}).then(reply =>
+        done(reply === "written" ? undefined : new Error("Нет подтверждения записи отчёта")), done);
+    },
+  });
+  await renderReport(report, format, output);
+  if (format === "text") await finished(output.end());
+  result = {type:"result", report:{ok:report.ok, rendered:true}};
 } else {
-  send({type:"result", report, types:reportTypes(report)});
+  result = {type:"result", report, types:reportTypes(report)};
 }
+await flushWorkerOutput();
+send(result);

@@ -10,7 +10,10 @@ Spec Validation проверяет спецификации локально и 
 |---|---|
 | [TypeSpec](docs/inputs/typespec.md) | Компилирует спецификации, проверяет импорты, структуру моделей и примеры значений |
 | [Контракты](docs/contracts/README.md) | Строит [три графа](docs/contracts/graphs/README.md) для анализа структуры, потоков данных и поведения. Проверяет достижимость состояний и ищет контрпримеры |
+| Данные и состояние системы | Проверяет [передачу данных между вызовами](docs/contracts/design/dataflow.md), ищет [утечки ресурсов](docs/contracts/design/resources.md) и показывает [изменения состояния](docs/contracts/design/system.md) по шагам сценария |
+| [Полнота проверок](docs/contracts/design/completeness.md) | Показывает, где не хватает сведений для проверки структуры, данных или поведения. Эта оценка не меняет итог `strong` |
 | [Gherkin на русском и английском](docs/contracts/gherkin/README.md) | Моделирует вызовы и смену состояний, измеряет покрытие и проверяет, заметят ли сценарии подмену правила |
+| [План действий](docs/contracts/decorators/sequence.md) | Проверяет порядок вызовов, источники аргументов, остановку или паузу и сверяет выполненные действия с журналом |
 | [Structurizr DSL](docs/inputs.md#structurizr) | Проверяет состав архитектурной модели, ищет циклы и запрещённые зависимости |
 | [Markdown](docs/inputs.md#ссылки) | Находит битые ссылки на локальные файлы, изображения и заголовки |
 
@@ -76,7 +79,9 @@ npm run --silent validate -- --root ../my-spec --format json
 ```
 
 Команда [`validate`](tools/validators/README.md) выбирает проверки по файлам
-`.tsp`, `.feature`, `.dsl` и `.md`. Без TypeSpec доступны синтаксис и словарь Gherkin.
+`.tsp`, `.feature`, `.dsl` и `.md`. Для `.feature` без TypeSpec автоматически
+проверяются синтаксис и словарь Gherkin. Явный `--strong` для выбранных
+контрактов требует `.tsp`.
 Чтобы описать поведение операций, [подключите декораторы Spec](docs/contracts/decorators/README.md#подключение).
 Для Structurizr нужны [Java и WAR](docs/install.md#structurizr).
 Если точки входа и требования проекта заданы в [наборе JSON](docs/inputs.md),
@@ -88,7 +93,9 @@ npm run --silent validate -- --root ../my-spec --format json
 сообщает в `stderr` даже с `--format json`.
 
 Код выхода `0` означает успех, `1` — нарушение или сбой проверки,
-`2` — ошибку параметров, путей или входных данных.
+`2` — ошибку параметров, корня проекта или входного набора.
+Для [отсутствующей точки входа](docs/contracts/cli/validator.md#если-точка-входа-не-найдена)
+код зависит от выбранной проверки.
 
 ### Выбор проверок
 
@@ -107,6 +114,10 @@ npm run --silent validate -- --root . --check links
 # Узнать, какие операции зависят от поля total
 npm run --silent contracts -- --root tools/contracts/examples/counters \
   --stage impact --target Meter.Reading.total
+
+# Получить журнал изменений для каждого сценария со счётчиками
+npm run --silent validate -- --root tools/contracts/examples/counters \
+  --stage system --format json
 
 # Пропустить мутации и зависимое от них сокращение набора сценариев
 npm run --silent contracts -- --root tools/contracts/examples/counters --skip mutations

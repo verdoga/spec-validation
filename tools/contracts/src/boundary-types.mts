@@ -6,6 +6,12 @@ import type { stringDomain } from './string-domain.mjs';
 export type Measure = 'value' | 'items' | 'length';
 export type Bound = ValueBound | 'minLength' | 'maxLength' | 'minItems' | 'maxItems';
 
+export interface BoundaryInput { path: string; measure: Measure }
+
+// Путь в отчёте сохраняет имя из условия. Поиск в том же проходе получает
+// адреса аргументов, из которых брались значения локальных переменных.
+export const boundaryInputs = new WeakMap<BoundaryInput, BoundaryInput[]>();
+
 /** Параметр, свойство модели или тип промежуточного результата выражения. */
 export interface Field extends Constraints {
   type: string;
@@ -38,6 +44,7 @@ export interface PreparedField extends Shape {
   thresholds: Threshold[];
   domain?: ReturnType<typeof stringDomain>;
   emptyArray: boolean;
+  union?: Field;
 }
 
 export type SelectValues = (call: Trace) => Iterable<unknown>;

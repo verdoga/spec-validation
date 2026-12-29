@@ -15,6 +15,8 @@
 | `"requireFormalization": false` | В строгом режиме сведения о правилах операций остаются информационными |
 | `"stage": "all"` или `"strong": false` | Обычный анализ без автоматических строгих порогов |
 | `"stage": "check"` | Только статическая проверка правил и связей внутри `contracts` |
+| `"stage": "dataflow"`, `"stage": "resources"` или `"stage": "system"` | Отдельный [анализ данных, ресурсов или состояния](report.md#данные-и-состояние-системы). Сценарии необязательны |
+| `"stage": "completeness"` | [Оценка полноты проверок](report.md#полнота-проверок). Допустимы `"specOnly": true` и таймер `completeness` в корне набора |
 | `"specOnly": true` | Для подходящих [этапов](stages.md) исключает Gherkin. Без этапа выбирает `all` |
 
 Настройка `stage` **в наборе** относится к разделу `contracts`. Параметр
@@ -74,5 +76,13 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch --su
 CLI даёт ошибку. Перечень изменённых настроек контрактов доступен в
 `report.overrides`. При полном запуске строгого набора используйте заданные
 в нём сценарии без дополнительного `--feature`.
+
+При `--spec-only`, `--skip gherkin` и `--skip scenarios` сценарии не
+исполняются. CLI снимает унаследованные настройки мутаций и пороги набора,
+включая `thresholds.boundaries`. Сами граничные точки по-прежнему строятся.
+При `--skip scenarios` маски `features` сохраняются для разбора Gherkin.
+Отдельный `--skip coverage` сохраняет порог границ.
+Явный `--threshold` проверяется даже без наблюдений. Например, сочетание
+`--spec-only --threshold boundaries=100` на этапе `all` даёт `BOUNDARIES_MISSING`.
 
 [Выбор проверок](validator.md) · [Схема JSON](../../../tools/validators/spec_validation/schemas/suite.schema.json)

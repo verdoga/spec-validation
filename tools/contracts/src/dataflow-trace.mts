@@ -1,0 +1,144 @@
+import { contractGraph } from './contract-graph.mjs';
+import { inputElements, parameterName } from './parent-flow.mjs';
+import { createSimulator } from './trace.mjs';
+import type { DataFlowFinding } from './dataflow.mjs';
+import type { DataFlowIndex, Site } from './dataflow-links.mjs';
+import type { Rule, SourceLocation, Spec } from './model.mjs';
+import type { AddEdge, Scenario, ScenarioGraph } from './scenario-model.mjs';
+
+type Edge = NonNullable<Parameters<AddEdge>[3]>;
+interface Invocation {
+  id: string;
+  operation: string;
+  outcome?: string;
+  source?: SourceLocation;
+  parent: string;
+  site?: Site;
+  iteration?: number;
+  planIndex?: number;
+}
+
+function matches(index: DataFlowIndex, rule: Rule | undefined, edge: Edge, from: Invocation, to: Invocation) {
+  const { argument, parameter, field = '' } = edge;
+  if (!rule || parameter === undefined) return false;
+  const { kind, owner, args: [a, b, c, d, via, options] } = rule;
+  const source = from.site?.rule.args[0], target = to.site?.rule.args[0];
+  if (kind === 'call') {
+    // Номер относится ко всему плану. Локальная iteration начинается
+    // с нуля для каждого ключа и не определяет позицию в массиве.
+    const plan = to.site?.plan, position = to.planIndex;
+    if (!plan || to.site?.rule !== rule || position === undefined || !Number.isSafeInteger(position) ||
+        position < 0 || edge.planIndex !== position || !to.site.signature.parameters.has(b + '::parameters.' + parameter) ||
+        field !== plan.prefix + position + '.args.' + parameter) return false;
+    return plan.source
+      ? from.parent === to.parent && from.site === plan.source && argument === undefined &&
+        from.outcome !== undefined && plan.outcomes!.has(from.outcome)
+      : from.id === to.parent && from.operation === owner && argument === plan.argument;
+  }
+  if (kind === 'inputFlow') {
+    if (!to.site || from.id !== to.parent || from.operation !== owner || target !== b ||
+        argument !== parameterName(a) || c !== to.operation + '::parameters.' + parameter) return false;
+    const prefix = d?.field ?? '';
+    // После отбора on исходный номер элемента может отличаться от
+    // номера вызова. Сам номер для этого ребра уже проверил симулятор.
+    if (!inputElements(rule, to.site.rule)) return field === prefix;
+    const start = prefix ? prefix + '.' : '';
+    return field.startsWith(start) && /^(0|[1-9]\d*)$/.test(field.slice(start.length));
+  }
+  if (argument !== undefined) return false;
+  if (kind === 'returnFlow') {
+    return from.parent === to.id && to.operation === owner && source === a && from.outcome === b &&
+      to.outcome === c && parameter === 'result' && (edge.result ?? c) === c &&
+      field === (d?.field ?? '') && (from.iteration ?? 0) === (d?.index ?? 0);
+  }
+  if (from.parent !== to.parent || owner !== from.site?.rule.owner || owner !== to.site?.rule.owner) return false;
+  const producer = source === a && from.outcome === b;
+  const consumer = target === c && d === to.operation + '::parameters.' + parameter;
+  if (kind === 'flow') return producer && consumer && field === (via?.field ?? '');
+  if (kind !== 'derive') return false;
+  if (producer && target !== a && target !== c && to.operation === via) {
+    return to.site.signature.inputs.has(parameter) && field === (options?.field ?? '');
+  }
+  const expected = to.site.signature.parameters.get(d);
+  return consumer && source !== a && source !== c && from.operation === via && field === '' &&
+    !!expected && !!from.outcome && index.accepts(expected, from.outcome);
+}
+
+interface Options { scenarios?: readonly Scenario[]; graph?: ScenarioGraph }
+export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, graph }: Options,
+    record: (row: DataFlowFinding) => void) {
+  let total = 0, linked = 0, incomplete = false;
+  if (!graph && scenarios?.length) {
+    const simulator = createSimulator(ir);
+    graph = contractGraph();
+    for (const item of scenarios) {
+      if (item.status && item.status !== 'passed' && item.status !== 'parsed') continue;
+      if (graph.hasNode(item.id)) { incomplete = true; continue; }
+      const { scenario } = simulator.run(item, graph);
+      if (item.status === 'passed' && scenario.status !== 'passed') incomplete = true;
+    }
+  }
+  if (!graph) return { total, linked, incomplete };
+
+  // Сценарии могут быть подмножеством общего графа. Статус negative
+  // не подтверждает даже рёбра из успешно выполненной части префикса.
+  const selected = scenarios && new Set<string>();
+  let expectedCalls = 0, expectedEdges = 0;
+  for (const scenario of scenarios ?? []) {
+    if (scenario.status && scenario.status !== 'passed' && scenario.status !== 'parsed') continue;
+    const root = graph.hasNode(scenario.id) && graph.getNodeAttributes(scenario.id);
+    if (!root || root.kind !== 'scenario' || root.status !== 'passed') {
+      if (scenario.status === 'passed') incomplete = true;
+      continue;
+    }
+    selected!.add(scenario.id);
+    for (const step of scenario.steps) if (step.action === 'call') {
+      expectedCalls++;
+      if (step.expected?.ref) expectedEdges++;
+      for (const parameter of step.parameters) if (parameter.ref) expectedEdges++;
+    }
+  }
+  const calls = new Map<string, Invocation>();
+  const scenarioId = (id: string) => id.slice(0, id.lastIndexOf('/'));
+  graph.forEachEdge((_, edge, parent, id, caller, node) => {
+    if (edge.kind !== 'step' || node.kind !== 'invocation' || node.status !== 'passed') return;
+    if (selected && !selected.has(scenarioId(id))) return;
+    const site = caller.kind === 'invocation' && edge.site !== undefined
+      ? index.scopes.get(caller.operation)?.sites.get(edge.site) : undefined;
+    if (caller.kind !== 'scenario' && caller.kind !== 'invocation' ||
+        caller.status !== 'passed' || caller.kind !== 'scenario' &&
+        (!site || site.signature.op.id !== node.operation || site.rule.id !== edge.rule)) {
+      incomplete = true;
+      return;
+    }
+    calls.set(id, { id, operation: node.operation, outcome: node.outcome, source: node.source,
+      parent, site, iteration: edge.iteration, planIndex: edge.planIndex });
+  });
+
+  let seenEdges = 0;
+  graph.forEachEdge((_, edge, source, target, node) => {
+    if (edge.kind !== 'dataFlow') return;
+    const from = calls.get(source), to = calls.get(target);
+    if (!to) return;
+    seenEdges++;
+    if (node.kind === 'given') return;
+    if (!from || scenarioId(source) !== scenarioId(target)) { incomplete = true; return; }
+    if (!from.site && !to.site) return;
+    total++;
+    const verified = (id: string) => matches(index, index.rules.get(id), edge, from, to);
+    if (edge.rule && verified(edge.rule) || edge.rules?.some(verified)) { linked++; return; }
+
+    // У возврата (в том числе вложенного) место вызова находится у
+    // источника. Параметр дочерней операции тоже может называться result.
+    const returning = from.parent === target;
+    const site = returning ? from.site! : (to.site ?? from.site)!;
+    const { owner, id: rule, args: [name, operation] } = site.rule;
+    const { parameter, argument, field } = edge;
+    record({ code: 'DATAFLOW_UNDECLARED', owner, site: name, operation, rule, scenario: scenarioId(target),
+      from: source, to: target, parameter, ...(argument !== undefined ? { argument } : { outcome: from.outcome }),
+      ...(field && { field }), source: edge.source ?? to.source ?? site.rule.source,
+      message: owner + ' — нет правила для передачи ' + source + ' → ' + target + ' (' + name + ', ' + parameter + ')' });
+  });
+  if (selected && (expectedCalls !== calls.size || expectedEdges !== seenEdges)) incomplete = true;
+  return { total, linked, incomplete };
+}

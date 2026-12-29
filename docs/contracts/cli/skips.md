@@ -36,10 +36,18 @@ node tools/validators/validate.mjs --root tools/contracts/examples/counters \
 | `gherkin` | Сценарии не читаются. Отключаются `scenarios`, `coverage`, `sensitivity`, `mutations` и `minimize` |
 | `scenarios` | Остаются синтаксис и словарь Gherkin. Отключаются исполнение, `coverage`, `sensitivity`, `mutations` и `minimize` |
 | `coverage`, `sensitivity`, `mutations` | Отключается выбранная оценка и зависящая от неё `minimize` |
+| `dataflow` | Отключается проверка связей входов и результатов. Граф `data` и покрытие `coverage.flows` остаются доступны |
+| `resources` | Отключается проверка ресурсов. Журнал `system` содержит только изменения протоколов |
+| `system` | Журнал состояний системы не строится. Проверка ресурсов сохраняется |
+| `completeness` | Отключается только [оценка полноты проверок](../design/completeness.md) |
 | `boundaries` | Отключаются граничные точки и зависящие от них `reachability`, `counterexamples`, `minimize` |
 | `termination`, `reachability`, `counterexamples` | Можно по отдельности отключить оценку завершения, достижимости или поиск контрпримеров |
 | `impact`, `complexity`, `minimize` | Отключается только указанный вид анализа |
 
+`--skip gherkin` и `--skip scenarios` сохраняют статическую часть
+[`dataflow`, `resources` и `system`](report.md#данные-и-состояние-системы), а также
+статические оценки `completeness`. Если отключить `dataflow` или `resources`,
+`completeness` пропустит зависимые оценки.
 `--skip gherkin` сохраняет строгий режим, если он выбран. Для обычного анализа
 без Gherkin есть `--spec-only`. Чтобы попросить только один этап, используйте
 [`--stage NAME`](stages.md).
