@@ -12,6 +12,28 @@ export interface SourceLocation extends DiagnosticLocation {
   column: number;
 }
 
+export interface ConditionOrigin {
+  definition: SourceLocation;
+  use: SourceLocation;
+  references: SourceLocation[];
+  expressionPath: string;
+}
+
+export interface ConditionPath {
+  path: string;
+  selector: string;
+  context?: string;
+}
+
+/** Узел исходного дерева. Числа ссылаются на общую таблицу Spec.conditionSources. */
+export interface ConditionSource {
+  source: SourceLocation;
+  children?: [key: string | null, node: number][];
+  target?: number;
+  parameter?: number;
+  bindings?: [parameter: number, expression: number, atCaller: boolean][];
+}
+
 export interface UncheckedPath {
   id: string;
   status: "unchecked";
@@ -27,6 +49,29 @@ export interface ConditionLimit {
   path: string;
 }
 
+export interface TransitionBranch {
+  target: string;
+  rule: string;
+  source?: SourceLocation;
+}
+
+/** Результат сравнения двух охран из одного состояния для одного исхода. */
+export type TransitionOverlap = {
+  operation: string;
+  from: string;
+  outcome: string;
+  branches: [TransitionBranch, TransitionBranch];
+} & ({ status: "confirmed"; reason: "common-input" } |
+  { status: "unknown"; reason: "enumeration-unavailable" });
+
+/** Полный подсчёт исходов без перехода, включая отсутствующие в примерах. */
+export interface TransitionMissing {
+  total: number;
+  allowed: number;
+  unknown: number;
+  limited: number;
+}
+
 export interface Diagnostic {
   code: string;
   severity: "error" | "warning";
@@ -36,6 +81,8 @@ export interface Diagnostic {
   dependsOn?: string[];
   path?: string;
   conditionLimit?: ConditionLimit;
+  conditionOrigin?: ConditionOrigin;
+  conditionPath?: ConditionPath;
   owner?: string;
   rule?: string;
   otherRule?: string;
@@ -49,6 +96,8 @@ export interface Diagnostic {
   limit?: number;
   checked?: number;
   witness?: { path: string; value: unknown } | { arg: Record<string, unknown> };
+  transitionOverlap?: TransitionOverlap;
+  transitionMissing?: TransitionMissing;
   counterexample?: number;
   uncheckedPaths?: UncheckedPath[];
   stage?: string;
@@ -123,10 +172,11 @@ export interface Rule {
   args: any[];
   source: SourceLocation;
   subject?: RuleSubject;
+  conditionSource?: { root: number; member?: string };
 }
 
 export type ReportRule = (rule: Rule, code: string, message: string,
-  severity?: Diagnostic["severity"], details?: Partial<Diagnostic>) => void;
+  severity?: Diagnostic["severity"], details?: Partial<Diagnostic> & { expressionPath?: string }) => void;
 
 export interface FormalizationException {
   owner: string;
@@ -147,6 +197,7 @@ export interface Spec {
   rules: Rule[];
   formalizationExceptions: FormalizationException[];
   diagnostics: Diagnostic[];
+  conditionSources?: ConditionSource[];
   // Из кэша загружаются только графы, необходимые запрошенному этапу.
   structural?: StructuralGraph;
 }

@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { runValidation, type ValidationReport } from "@spec-validation/contracts";
+import { summarizeValidation, validationSummaryLines, validationVerdictLines } from "../src/validation-summary.mjs";
+
+test("доля 1003 из 1004 относится только к наличию правил", () => {
+  const operations = {declared:1004, total:1004, covered:1003, percent:100 * 1003 / 1004,
+    evidence:[], exempt:[], missing:[{id:"Example.missing", reason:"no-rule" as const}]};
+  const empty = {declared:0, total:0, covered:0, percent:null, evidence:[], exempt:[], missing:[]};
+  const skipped = {status:"not-evaluated", reason:"no-scenarios"} as const;
+  const report: ValidationReport = {stage:"strong", strong:true, ok:false, metrics:{}, diagnostics:[], entries:[],
+    features:[], scenarios:[], coverage:skipped, sensitivity:skipped, mutations:skipped,
+    formalization:{status:"evaluated", required:true, operations, models:empty, properties:empty},
+    completeness:{status:"not-evaluated", reason:"skip:completeness"}};
+  const summary = summarizeValidation(report, {staticDiagnostics:[], scenarioReason:"no-scenarios"});
+  assert.deepEqual(summary.descriptionCompleteness,{status:"not-evaluated", reason:"skip:completeness"});
+  assert.deepEqual(summary.scenarioCoverage,skipped);
+  assert.deepEqual(summary.verification.confirmed,[]);
+  const lines = [...validationSummaryLines(summary)];
+  assert.deepEqual(lines.filter(line=>line.includes("1003/1004")),
+    ["  Формализация, операции — 1003/1004 (99.90%), пропущено 1, исключено 0"]);
+  assert.deepEqual(lines.join("\n").match(/\d+\.\d+%/g),["99.90%"]);
+});
+
+test("заключение отделяет неполный вход от доказанного пропуска и считает все исходы", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spec-validation-summary-"));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const outcomes = Array.from({length:257}, (_, index) => index).join(" | ");
+  await writeFile(join(root, "main.tsp"), `import "@spec-validation/contracts";
+using Spec;
+namespace Review;
+@protocol(Phase.Ready) enum Phase { Ready }
+@invariant(#{gt: #[#{path:"self.n"}, 10]}) model Document { @maxValue(5) n: int32; }
+@transition(Phase.Ready, Phase.Ready, void, {}, #{path:"arg.a"})
+@transition(Phase.Ready, Phase.Ready, void, {}, #{path:"arg.b"})
+op guarded(a: boolean, b: boolean, document: Document): void;
+@transition(Phase.Ready, Phase.Ready, 0) op many(): ${outcomes};
+@requires(true) @transition(Phase.Ready, Phase.Ready, 0) op limited(): ${outcomes};
+@outcome(Phase.Ready, void, "allowed") op declared(): void;`);
+  const report = await runValidation({root, stage:"check"});
+  const gap = report.diagnostics.find(d => d.code === "transition.gap");
+  assert.equal(gap?.reason, "incomplete-input");
+  assert.equal(gap?.witness, undefined);
+  const missing = new Map(report.diagnostics.filter(d => d.code === "transition.missing")
+    .map(d => [d.operation, d.transitionMissing]));
+  assert.deepEqual(missing.get("Review.many"), {total:256, allowed:0, unknown:256, limited:0});
+  assert.deepEqual(missing.get("Review.limited"), {total:256, allowed:0, unknown:0, limited:256});
+  assert.deepEqual(missing.get("Review.declared"), {total:1, allowed:1, unknown:0, limited:0});
+  assert.equal(report.transitionOutcomes?.filter(row => row.operation === "Review.many").length, 12);
+  const {verification} = report.summary!;
+  assert.equal(verification.unknown.find(row => row.reason === "incomplete-input")?.count, 1);
+  assert.equal(verification.unknown.find(row => row.label === "Исходы без перехода и без доказанного запрета")?.count, 256);
+  assert.equal(verification.limits.find(row => row.label === "Исходы без перехода, анализ которых достиг предела")?.count, 256);
+  assert.equal(verification.violations.find(row => row.label === "Явно разрешённые исходы без перехода")?.count, 1);
+  assert.ok(verification.violations.every(row => row.label !== "Входы без действующей охраны"));
+});
+
+test("заключение различает граф статической проверки и объявленные переходы", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spec-validation-topology-"));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  await writeFile(join(root, "main.tsp"), `import "@spec-validation/contracts";
+using Spec;
+namespace Courier;
+@protocol(Status.Waiting, string, {terminal: [Status.Sent]}) enum Status { Waiting, Sent }
+@ensures(#{inState:"Courier.Status.Waiting"})
+@transition(Status.Waiting, Status.Sent, int32)
+@transition(Status.Waiting, Status.Waiting, void)
+op transmit(): int32 | void;`);
+  const report = await runValidation({root, stage:"termination"});
+  assert.ok(report.diagnostics.some(d => d.code === "condition.contradiction"));
+  assert.deepEqual(report.metrics.protocols?.["Courier.Status"]?.unreachable, ["Courier.Status.Sent"]);
+  assert.ok(report.termination && "protocols" in report.termination);
+  assert.deepEqual(report.termination.protocols["Courier.Status"]?.openCycles, [["Courier.Status.Waiting"]]);
+  const verdict = [...validationVerdictLines(report.summary!, report.diagnostics)].join("\n");
+  assert.match(verdict, /Структурно недостижимые состояния по графу статической проверки \(1\)/);
+  assert.match(verdict, /Циклы без подтверждения завершимости при наличии выхода по объявленным переходам \(1\)/);
+  assert.ok(report.summary!.verification.confirmed.every(row => row.check !== "termination"));
+});
+
+test("провал сценария виден отдельно от состоявшегося покрытия", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spec-validation-summary-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  await writeFile(join(root,"main.tsp"),"op run():void;");
+  await writeFile(join(root,"run.feature"),`Feature: Run
+  Scenario: Accepted outcome
+    When I call run() as result
+    Then result is void
+  Scenario: Bad outcome
+    When I call run() as result
+    Then result is string
+`);
+  const report = await runValidation({root, stage:"scenarios"});
+  assert.equal(report.ok,false);
+  assert.deepEqual(report.scenarios.map(s=>s.status),["passed","invalid"]);
+  const {verification, scenarioCoverage} = report.summary!;
+  assert.deepEqual(verification.checks.scenarios,{status:"partial", reason:"scenario-error"});
+  assert.ok(verification.confirmed.some(row=>row.check==="scenarios" && row.count===1));
+  assert.ok(verification.violations.some(row=>row.check==="scenarios" && row.count===1));
+  assert.equal(scenarioCoverage.status,"partial");
+  assert.deepEqual(scenarioCoverage.metrics.operations,{total:1, covered:1, percent:100});
+  const cause = report.summary!.omissions!.find(item => item.reason === "scenario-error");
+  assert.ok(cause?.diagnosticIndices?.length);
+  assert.ok(cause.sections.includes("scenarios"));
+  assert.equal(cause.kind, "diagnostic");
+});
+
+test("барьер check имеет собственные причины и учитывает действительно выполненные проверки", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spec-validation-omissions-"));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  await writeFile(join(root, "main.tsp"), `import "@spec-validation/contracts";
+@Spec.requires(#{path:"arg.missing"}) op run(ok: boolean): void;
+op other(): void;`);
+  await writeFile(join(root, "run.feature"), `Feature: Run
+  Scenario: Run
+    When I call run(ok=true) as result
+    Then result is void
+`);
+  const strong = await runValidation({root});
+  const gate = strong.summary!.omissions!.filter(item => item.kind === "global-gate");
+  assert.equal(gate.length, 1);
+  assert.equal(gate[0].reason, "check-error");
+  assert.ok(["dataflow", "resources", "termination", "scenarios", "coverage", "completeness.data.categories.transfers"]
+    .every(section => gate[0].sections.includes(section)));
+  assert.ok(["gherkin", "formalization", "check", "completeness"].every(section => !gate[0].sections.includes(section)));
+  const causes = gate[0].diagnosticIndices!.map(index => strong.diagnostics[index]);
+  assert.deepEqual(causes.map(item => item.code), ["condition.path"]);
+  assert.ok(causes[0].id);
+  const missing = strong.diagnostics.filter(diagnostic => diagnostic.code === "formalization.missing");
+  assert.deepEqual(missing.find(item => item.operation === "run")?.dependsOn, [causes[0].id]);
+  assert.equal(missing.find(item => item.operation === "other")?.dependsOn, undefined);
+
+  for (const entry of ["../src/cli.mjs", "../../validators/validate.mjs"]) {
+    const cli = fileURLToPath(new URL(entry, import.meta.url));
+    const args = entry.includes("validators") ? ["--check", "contracts"] : [];
+    const result = spawnSync(process.execPath, [cli, "--root", root, ...args], {encoding:"utf8", timeout:30000});
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    const text = result.stdout + result.stderr;
+    assert.match(text, /Общий запрет запуска \(check-error\).*resources/);
+    assert.ok(text.includes(`${causes[0].id} (condition.path)`));
+  }
+
+  const partial = await runValidation({root, stage:"resources"});
+  assert.deepEqual(partial.summary!.verification.checks.reachability, {status:"not-evaluated", reason:"stage"});
+  const partialGate = partial.summary!.omissions!.find(item => item.kind === "global-gate");
+  assert.ok(partialGate?.sections.includes("resources"));
+  assert.ok(partialGate?.sections.includes("gherkin"));
+  assert.ok(!partialGate?.sections.includes("reachability"));
+
+  await writeFile(join(root, "main.tsp"), "op run(ok: boolean): void;");
+  const fixed = await runValidation({root});
+  assert.ok(fixed.diagnostics.some(diagnostic => diagnostic.code === "formalization.missing"));
+  assert.equal(fixed.summary!.verification.checks.scenarios.status, "evaluated");
+  assert.ok(!fixed.summary!.omissions!.some(item => item.kind === "global-gate"));
+});
+
+test("при подготовке и повторном запуске сохраняются явные и зависимые пропуски", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spec-validation-omissions-"));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  await writeFile(join(root, "main.tsp"), "op run(): void;");
+  const file = join(root, "model.cache");
+  const prepare = await runValidation({root, prepare:file});
+  assert.equal(prepare.ok, true);
+  assert.equal(prepare.summary!.verification.checks.resources.reason, "stage");
+  const options = {root, stage:"all", skip:["boundaries"]};
+  const direct = await runValidation(options);
+  const cached = await runValidation({...options, prepared:file});
+  assert.equal(cached.ok, true);
+  assert.equal(cached.cache?.status, "reused");
+  assert.deepEqual(cached.summary, direct.summary);
+  const {omissions, scenarioCoverage} = cached.summary!;
+  assert.deepEqual(scenarioCoverage, {status:"not-evaluated", reason:"no-scenarios"});
+  assert.deepEqual(omissions!.find(item => item.kind === "explicit-skip")?.sections, ["boundaries"]);
+  assert.deepEqual(omissions!.find(item => item.kind === "dependent-skip")?.sections,
+    ["reachability", "counterexamples", "minimize"]);
+  assert.ok(!omissions!.find(item => item.reason === "no-scenarios")?.diagnosticIndices);
+});
+
+test("ошибка контракта и отсутствие сценариев имеют отдельные области пропуска", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spec-validation-omissions-"));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  await writeFile(join(root, "main.tsp"), `import "@spec-validation/contracts";
+@Spec.requires(#{path:"arg.missing"}) op run(): void;`);
+  const dependent = ["scenarios", "coverage", "sensitivity", "mutations", "minimize"];
+  for (const stage of ["all", "strong"]) {
+    const report = await runValidation({root, stage, requireFormalization:false});
+    const {omissions} = report.summary!;
+    const gate = omissions!.find(item => item.kind === "global-gate");
+    const absent = omissions!.find(item => item.reason === "no-scenarios");
+    assert.equal(gate?.reason, "check-error");
+    assert.ok(dependent.every(section => gate?.sections.includes(section) && absent?.sections.includes(section)));
+    assert.ok(gate?.sections.includes("dataflow"));
+    assert.ok(absent && !absent.sections.includes("dataflow"));
+    assert.equal(absent.kind, "not-applicable");
+    assert.equal(absent.diagnosticIndices, undefined);
+    assert.deepEqual(report.diagnostics.map(item => item.code), ["condition.path"]);
+    assert.match([...validationSummaryLines(report.summary!, report.diagnostics)].join("\n"),
+      /Нет сценариев \(no-scenarios\).*mutations/);
+  }
+
+  const disabled = await runValidation({root, stage:"all", skip:["coverage"]});
+  const disabledAbsent = disabled.summary!.omissions!.find(item => item.reason === "no-scenarios");
+  assert.ok(disabledAbsent?.sections.includes("scenarios"));
+  assert.ok(!disabledAbsent.sections.includes("coverage") && !disabledAbsent.sections.includes("minimize"));
+  for (const options of [{stage:"check"}, {specOnly:true}, {skip:["gherkin"]}]) {
+    const report = await runValidation({root, ...options});
+    assert.ok(!report.summary!.omissions!.some(item => item.reason === "no-scenarios"));
+  }
+
+  await writeFile(join(root, "empty.feature"), "Feature: Empty\n");
+  const empty = await runValidation({root, stage:"strong", requireFormalization:false, features:["empty.feature"]});
+  assert.equal(empty.summary!.verification.checks.gherkin.status, "evaluated");
+  assert.ok(empty.gherkin && "linked" in empty.gherkin && empty.gherkin.status === "failed");
+  assert.deepEqual(empty.diagnostics.map(item => item.code), ["condition.path", "EMPTY_FEATURE"]);
+  assert.ok(dependent.every(section => empty.summary!.omissions!.some(item => item.reason === "no-scenarios" &&
+    item.sections.includes(section))));
+  const unread = await runValidation({root, stage:"all", features:["empty.feature"]});
+  assert.ok(!unread.summary!.omissions!.some(item => item.reason === "no-scenarios"));
+
+  await writeFile(join(root, "broken.feature"), "Feature: Broken\n@dangling\n");
+  const malformed = await runValidation({root, stage:"strong", requireFormalization:false});
+  assert.ok(malformed.diagnostics.some(item => item.code === "GHERKIN_PARSE"));
+  assert.ok(!malformed.summary!.omissions!.some(item => item.reason === "no-scenarios"));
+});

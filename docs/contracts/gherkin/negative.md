@@ -18,7 +18,8 @@
 Поддерживаются только `PRECONDITION_FAILED`, `POSTCONDITION_FAILED`,
 `INVARIANT_FAILED`, `TRANSITION_FORBIDDEN`, `CALL_FORBIDDEN`,
 `RESOURCE_REUSED`, `WAIT_REQUIRED`, `SCHEDULE_MISMATCH`, `TIMEOUT_EXCEEDED`,
-`RETRY_EXCEEDED`. Неожиданный код остаётся ошибкой. Ожидаемый
+`RETRY_EXCEEDED`, `STATE_FLOW_ORIGIN`, `STATE_FLOW_SNAPSHOT`,
+`STATE_FLOW_REOPENED` и `STATE_FLOW_CLOSED`. Неожиданный код остаётся ошибкой. Ожидаемый
 код без фактического нарушения даёт `VIOLATION_MISSING`. Неизвестная операция,
 неверный тип, опечатка в шаге и нехватка данных не превращаются в успешный отказ.
 

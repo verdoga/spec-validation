@@ -28,6 +28,7 @@ interface Relations {
   stop: Stop;
   index: TypeIndex;
   emptyIterations: Set<string>;
+  recovery: (call: Call, rule: Rule) => void;
 }
 
 function consume(call: Call, rule: Rule, consumed: Set<string>, stop: Stop) {
@@ -129,13 +130,13 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
   }
 }
 
-export function verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations, resource }: Relations) {
+export function verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations, resource, recovery }: Relations) {
   const rules: ReplayRule[] = call.rules;
   let sequences: Rule[] | undefined;
   const confirm = (rule: ReplayRule, count?: number) =>
     checkCall(rule, call, hit, stop, emptyIterations, rule[replayChange], count);
   for (const rule of rules) {
-    if (['requires', 'ensures', 'invariant', 'transition'].includes(rule.kind)) continue;
+    if (['requires', 'ensures', 'invariant', 'transition', 'stateFlow'].includes(rule.kind)) continue;
     if (rule.kind === 'returnFlow' && call.type !== rule.args[2]) continue;
     if (rule.kind === 'call') {
       if (!activeCall(rule, call, () => predicate(rule) === undefined || test(rule, call), stop)) continue;
@@ -151,6 +152,7 @@ export function verifyRelations({ call, previous, consumed, test, hit, stop, ind
       case 'returnFlow': checkReturn(rule, call, hit, stop, index, rule[replayChange] === 'replaceSource'); break;
       case 'flow': case 'derive': checkFlow(rule, call, hit, stop, index); break;
       case 'atomic': checkAtomic(call, rule, index, stop); break;
+      case 'recoveryPlan': recovery(call, rule); break;
       case 'consumes': consume(call, rule, consumed, stop); break;
       case 'forbids': {
         const denied = call.byOperation?.get(target);

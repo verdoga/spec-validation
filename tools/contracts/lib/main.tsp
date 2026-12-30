@@ -8,7 +8,13 @@ namespace Spec;
 extern dec protocol(target: Enum, initial: EnumMember, scope?: Scalar, rule?: Model);
 /** Наблюдаемые данные до и после операции, при необходимости на отдельный ключ. */
 extern dec snapshot(target: Operation, data: Model, scope?: Scalar);
+/** Конечная модель сбоя между записями и фиксацией, отката и восстановления. */
+extern dec recoveryPlan(target: Operation, options: valueof unknown);
+/** Передача происхождения через поле снимка с типизированным ключом. */
+extern dec stateFlow(target: Operation, options: valueof unknown);
 extern dec transition(target: Operation, from: EnumMember, to: EnumMember, outcome: unknown, rule?: Model, guard?: valueof unknown);
+/** Независимое разрешение или запрещение исхода в состоянии до вызова. */
+extern dec outcome(target: Operation, from: EnumMember, result: unknown, mode: valueof ("allowed" | "forbidden"));
 extern dec call(target: Operation, site: EnumMember, callee: Operation, rule?: Model, guard?: valueof unknown);
 extern dec inputFlow(target: Operation, source: ModelProperty, to: EnumMember, parameter: ModelProperty, rule?: Model);
 extern dec returnFlow(target: Operation, from: EnumMember, result: unknown, outcome: unknown, rule?: Model);

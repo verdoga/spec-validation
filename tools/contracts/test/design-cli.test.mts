@@ -61,6 +61,14 @@ test("строгая проверка включает оценки, запре�
   assert.equal(ok.reachability.confirmed,2);
   assert.equal(ok.counterexamples.total,0);
   assert.equal(ok.termination.withoutExit,0);
+  assert.equal(ok.summary.rulePresence.operations.covered,2);
+  assert.equal(ok.summary.rulePresence.operations.total,5);
+  assert.equal(ok.summary.descriptionCompleteness.status,"evaluated");
+  assert.equal(ok.summary.scenarioCoverage.metrics.operations.percent,100);
+  assert.equal(ok.summary.verification.checks.check.status,"evaluated");
+  assert.equal(ok.summary.verification.checks.scenarios.status,"evaluated");
+  assert.ok(ok.summary.verification.confirmed.some(row=>row.check==="scenarios" && row.count>0));
+  assert.ok(ok.summary.verification.confirmed.every(row=>row.check!=="termination"));
   assert.deepEqual(ok, JSON.parse(JSON.stringify(await runValidation({root,stage:"strong",skip:["require-formalization"]}))));
   for (const opts of [{stage:"check"},{mutationKinds:["removeCall"]},{mutationBudget:2},
     {depth:2},{explorationBudget:1},{targets:["Approval.approve"]},{thresholds:{operations:50}}]) {
@@ -100,6 +108,9 @@ test("при ошибке компиляции strong разбирает Gherkin
   assert.equal(only.boundaries.percent,null);
   assert.ok(only.boundaries.points.length>0);
   assert.equal(only.reachability.confirmed,2);
+  assert.deepEqual(only.summary.scenarioCoverage,{status:"not-evaluated",reason:"no-scenarios"});
+  assert.deepEqual(only.summary.verification.checks.scenarios,{status:"not-evaluated",reason:"no-scenarios"});
+  assert.ok(only.summary.verification.confirmed.some(row=>row.check==="reachability" && row.count===2));
   await writeFile(join(partial,"x.feature"),text);
   for (const stage of ["compile","check","termination","structural","data","behavior","complexity"]) {
     assert.equal((await runValidation({root:partial, stage})).ok,true,stage);
@@ -141,11 +152,19 @@ op close():void;`);
     const report=await runValidation({root:dir,stage});
     assert.equal(report.ok,false);
     assert.ok(report.diagnostics.some(d=>d.code==="transition.overlap" && d.severity==="error"));
+    const omissions=report.summary?.omissions;
+    assert.ok(omissions);
     if (stage === "all") {
-      assert.equal(report.counterexamples,undefined);
+      assert.deepEqual(report.counterexamples,{status:"not-evaluated",reason:"check-error"});
       assert.equal(report.completeness.reason,"check-error");
+      const gate=omissions.find(item=>item.kind==="global-gate" && item.reason==="check-error");
+      assert.ok(gate?.sections.includes("counterexamples"));
+      assert.ok(gate.sections.includes("reachability"));
+      assert.ok(!gate.sections.includes("completeness"));
+      assert.ok(gate.diagnosticIndices?.some(index=>report.diagnostics[index].code==="transition.overlap"));
       continue;
     }
+    assert.ok(!omissions.some(item=>item.kind==="global-gate" && item.sections.includes("counterexamples")));
     const proof=report.counterexamples.results.find(r=>r.code==="exploration.overlap");
     assert.equal(proof.steps[0].operation,"Demo.choose");
     if (stage === "strong") assert.equal(report.reachability.protocols["Demo.Q"].confirmed.length,2);
@@ -165,6 +184,10 @@ op run():void;`;
   assert.deepEqual(baseline.diagnostics.map(d=>[d.code,d.source]),[
     ["condition.path",{file:"main.tsp",line:3,column:1}],
   ]);
+  assert.deepEqual(baseline.summary.rulePresence,{status:"not-evaluated",reason:"stage"});
+  assert.deepEqual(baseline.summary.descriptionCompleteness,{status:"not-evaluated",reason:"stage"});
+  assert.deepEqual(baseline.summary.scenarioCoverage,{status:"not-evaluated",reason:"stage"});
+  assert.deepEqual(baseline.summary.verification.checks.check,{status:"evaluated",errors:1});
   const skipped = await runValidation({root:dir,skip:["completeness"]});
   assert.deepEqual(skipped.completeness,{status:"not-evaluated",reason:"skip:completeness"});
   assert.deepEqual(skipped.diagnostics.map(d=>d.code),["condition.path","formalization.missing"]);
@@ -177,6 +200,11 @@ op run():void;`;
     assert.equal(report.completeness.status,"partial");
     assert.equal(report.completeness.reason,"check-error");
     assert.equal(report.completeness.data.categories.transfers.reason,"check-error");
+    assert.equal(report.summary.descriptionCompleteness.status,"partial");
+    assert.deepEqual(report.summary.descriptionCompleteness.transfers,{status:"not-evaluated",reason:"check-error"});
+    assert.deepEqual(report.summary.scenarioCoverage,{status:"not-evaluated",reason:"check-error"});
+    assert.deepEqual(report.summary.verification.checks.reachability,
+      {status:"not-evaluated",reason:stage==="completeness" ? "stage" : "check-error"});
     assert.ok(report.completeness.gaps.some(g=>g.reason==="condition.path" && g.source.line===3));
     assert.deepEqual(phases.filter(p=>traceStages.includes(p)),["completeness"]);
     assert.ok(!phases.includes("mutations") && !phases.includes("exploration"));
@@ -375,7 +403,7 @@ op submit(payload:Payload):void;`);
   assert.deepEqual(report.completeness,strict.completeness);
   const text = spawnSync(process.execPath,[cli,"--root",dir,"--stage=completeness","--prepared",cache],{encoding:"utf8"});
   assert.equal(text.status,0,text.stderr);
-  assert.match(text.stdout,/completeness .*structural .*data .*transfers .*behavior/);
+  assert.match(text.stdout,/Полнота описания — completeness — .*structural=.*data=.*transfers=.*behavior=/);
   assert.match(text.stdout,/structural fields main\.tsp:4:3 Payload/);
   const skipped = await runValidation({root:dir,skip:["completeness"]});
   assert.equal(skipped.ok,true);

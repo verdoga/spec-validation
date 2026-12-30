@@ -9,14 +9,29 @@ import { simulate } from '../src/trace.mjs';
 import { parseFeature } from '../src/gherkin.mjs';
 import { analyzeSpec } from '../src/analysis.mjs';
 
-async function model(t: TestContext, source: string) {
+type OutcomeConflict = [operation: string, from: string, to: string, outcome: string];
+
+async function model(t: TestContext, source: string, conflicts: OutcomeConflict[] = []) {
   const root = await mkdtemp(join(tmpdir(), 'exploration-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await writeFile(join(root, 'main.tsp'),
     'import "@spec-validation/contracts"; using Spec; namespace App;\n' + source);
   const ir = await compileSpec({ root, entries: ['main.tsp'] });
   assert.deepEqual(ir.diagnostics, []);
-  assert.deepEqual(analyzeSpec(ir).diagnostics.filter(d => d.severity === 'error'), []);
+  const errors = analyzeSpec(ir).diagnostics.filter(d => d.severity === 'error');
+  if (!conflicts.length) {
+    assert.deepEqual(errors, []);
+    return ir;
+  }
+  const expected = conflicts.map(([operation, state, to, value]) => {
+    const edge = ir.rules.find(r => r.owner === operation && r.kind === 'transition' &&
+      r.args[0] === state && r.args[1] === to && r.args[2] === value)!;
+    const ensures = ir.rules.find(r => r.owner === operation && r.kind === 'ensures')!;
+    return { code: 'transition.outcome-conflict', operation, state, value, rule: edge.id,
+      otherRule: ensures.id, rules: [edge.id, ensures.id].toSorted(), source: edge.source };
+  });
+  assert.deepEqual(errors.map(d => ({ code: d.code, operation: d.operation, state: d.state, value: d.value,
+    rule: d.rule, otherRule: d.otherRule, rules: d.rules?.toSorted(), source: d.source })), expected);
   return ir;
 }
 
@@ -125,7 +140,7 @@ test('неизвестное время и отклонённое постусл
     @ensures(#{le:#[#{path:"arg.n"},50]})
     op maybe(n:int32):void;
     @transition(P.Idle,P.Ok,void) op finish():void;
-  `);
+  `, [['App.maybe', 'App.P.Idle', 'App.P.Gone', 'void']]);
   const result = exploreBehavior(ir);
   assert.equal(result.termination.withoutExit, 1);
   assert.equal(result.reachability.confirmed, 2);
@@ -236,7 +251,10 @@ test('один вызов переводит два протокола и доп
     @transition(Q.Idle,Q.Done,false)
     @ensures(#{eq: #[#{path:"result"},true]})
     op run():true|false;
-  `);
+  `, [
+    ['App.run', 'App.P.Idle', 'App.P.Refused', 'false'],
+    ['App.run', 'App.Q.Idle', 'App.Q.Done', 'false'],
+  ]);
   const { reachability, counterexamples } = exploreBehavior(ir);
   assert.equal(reachability.confirmed, 4);
   assert.deepEqual(reachability.protocols['App.P'].unknown, ['App.P.Refused']);

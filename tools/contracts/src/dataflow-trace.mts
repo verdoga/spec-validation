@@ -3,6 +3,7 @@ import { dynamicReturnIndex, inputElements, parameterName, returnPosition } from
 import { stopOutcomes } from './iterations.mjs';
 import { createSimulator } from './trace.mjs';
 import { matchesOutcome } from './call-outcomes.mjs';
+import { auditStateFlows, stateReference } from './state-flow-audit.mjs';
 import type { DataFlowFinding } from './dataflow.mjs';
 import type { DataFlowIndex, Site } from './dataflow-links.mjs';
 import type { Rule, SourceLocation, Spec } from './model.mjs';
@@ -92,12 +93,14 @@ function matches(index: DataFlowIndex, rule: Rule | undefined, edge: Edge, from:
 }
 
 interface Options { scenarios?: readonly Scenario[]; graph?: ScenarioGraph }
+
 export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, graph }: Options,
     record: (row: DataFlowFinding) => void) {
   let total = 0, linked = 0, incomplete = false;
+  let reproduced: ScenarioGraph | undefined;
   if (!graph && scenarios?.length) {
     const simulator = createSimulator(ir);
-    graph = contractGraph();
+    graph = reproduced = contractGraph();
     for (const item of scenarios) {
       if (item.status && item.status !== 'passed' && item.status !== 'parsed') continue;
       if (graph.hasNode(item.id)) { incomplete = true; continue; }
@@ -157,6 +160,28 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
     series.first.set(outcome, Math.min(position, series.first.get(outcome) ?? Infinity));
   }
 
+  const stateOwners = new Set([...index.stateFlows.values()].map(info => info.rule.owner));
+  if (stateOwners.size && !reproduced) {
+    if (scenarios) {
+      const simulator = createSimulator(ir);
+      const evidence: ScenarioGraph = contractGraph();
+      for (const item of scenarios) {
+        if (!selected?.has(item.id) || evidence.hasNode(item.id) || !item.steps.some(step =>
+          step.action === 'call' && stateOwners.has(ir.operationAliases?.[step.op] ?? step.op))) continue;
+        if (simulator.run(item, evidence).scenario.status !== 'passed') incomplete = true;
+      }
+      if (evidence.order) reproduced = evidence;
+    } else if ([...calls.values()].some(call => stateOwners.has(call.operation))) incomplete = true;
+  }
+  const stateFlows = reproduced && stateOwners.size ? auditStateFlows(reproduced, graph) : undefined;
+  const seenStateFlows = new Set<string>();
+  function finding(edge: Edge, from: Invocation, to: Invocation, rule: Rule, site: string, operation: string) {
+    const { parameter, argument, field } = edge, { owner } = rule;
+    record({ code: 'DATAFLOW_UNDECLARED', owner, site, operation, rule: rule.id, scenario: scenarioId(to.id),
+      from: from.id, to: to.id, parameter, ...(argument !== undefined ? { argument } : { outcome: from.outcome }),
+      ...(field && { field }), source: edge.source ?? to.source ?? rule.source,
+      message: owner + ' — нет правила для передачи ' + from.id + ' → ' + to.id + ' (' + site + ', ' + parameter + ')' });
+  }
   let seenEdges = 0;
   graph.forEachEdge((_, edge, source, target, node) => {
     if (edge.kind !== 'dataFlow') return;
@@ -165,10 +190,25 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
     seenEdges++;
     if (node.kind === 'given') return;
     if (!from || scenarioId(source) !== scenarioId(target)) { incomplete = true; return; }
+    const sourceAlias = source.slice(source.lastIndexOf('/') + 1);
+    const reference = sourceAlias + (edge.argument === undefined ? '' : '::arg.' + edge.argument) +
+      (edge.field ? '.' + edge.field : '');
+    const returning = from.parent === target, stateKey = stateReference(target, edge.parameter, reference);
+    const stateFlow = !returning && stateFlows?.get(stateKey);
+    if (stateFlow) {
+      if (!seenStateFlows.has(stateKey)) {
+        seenStateFlows.add(stateKey);
+        total++;
+        const info = index.stateFlows.get(stateFlow.rule);
+        if (info && stateFlow.verified) linked++;
+        else if (info) finding(edge, from, to, info.rule, info.access.site ?? info.rule.owner, info.target.id);
+        else incomplete = true;
+      }
+      return;
+    }
     if (!from.site && !to.site) return;
     // У возврата (в том числе вложенного) место вызова находится у
     // источника. Параметр дочерней операции тоже может называться result.
-    const returning = from.parent === target;
     let observed = true;
     if (returning && expectedReturns) {
       const reference = source + (edge.field ? '.' + edge.field : '');
@@ -181,13 +221,13 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
     if (edge.rule && verified(edge.rule) || edge.rules?.some(verified)) { linked++; return; }
 
     const site = returning ? from.site! : (to.site ?? from.site)!;
-    const { owner, id: rule, args: [name, operation] } = site.rule;
-    const { parameter, argument, field } = edge;
-    record({ code: 'DATAFLOW_UNDECLARED', owner, site: name, operation, rule, scenario: scenarioId(target),
-      from: source, to: target, parameter, ...(argument !== undefined ? { argument } : { outcome: from.outcome }),
-      ...(field && { field }), source: edge.source ?? to.source ?? site.rule.source,
-      message: owner + ' — нет правила для передачи ' + source + ' → ' + target + ' (' + name + ', ' + parameter + ')' });
+    const [name, operation] = site.rule.args;
+    finding(edge, from, to, site.rule, name, operation);
   });
+  if (stateFlows && stateFlows.size > seenStateFlows.size) {
+    total += stateFlows.size - seenStateFlows.size;
+    incomplete = true;
+  }
   if (selected && (expectedCalls !== calls.size || expectedEdges !== seenEdges || expectedReturns!.size)) incomplete = true;
   return { total, linked, incomplete };
 }

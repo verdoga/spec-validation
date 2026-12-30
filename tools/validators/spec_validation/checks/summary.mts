@@ -1,4 +1,8 @@
 import { skipLines } from "../skips.mjs";
+import { validationSummaryLines, validationVerdictLines, type ValidationSummary, type VerdictDiagnostic } from "@spec-validation/contracts/src/validation-summary.mjs";
+import { diagnosticLines, type ConditionDiagnosticGroup, type ReportDiagnostic } from "@spec-validation/contracts/src/diagnostic-groups.mjs";
+import { formalizationMatrixLines, type OperationFormalization } from "@spec-validation/contracts/src/formalization-matrix.mjs";
+import { diagnosticReferences, type OmissionDiagnostic } from "@spec-validation/contracts/src/validation-omissions.mjs";
 
 /** Данные общей сводки. В кратком отчёте вместо длинных списков приходят счётчики. */
 interface Source {
@@ -7,25 +11,13 @@ interface Source {
   column?: number;
 }
 
-interface Diagnostic {
-  severity: string;
-  code: string;
-  message: string;
-  owner?: string;
-  source?: Source;
-  uncheckedCount?: number;
-  uncheckedPaths?: unknown[];
-  phase?: string;
-  timeoutSeconds?: number;
-}
-
 interface FormalizationGroup {
   covered: number;
   total: number;
   percent: number | null;
   missing: { id: string; source?: Source; reason?: string; dependsOn?: string[] }[];
   exempt: { id: string; reason: string }[];
-  unchecked?: { id: string; rule: string }[];
+  unchecked?: { id: string; rule: string; dependsOn?: string[] }[];
   missingCount?: number;
   exemptCount?: number;
   uncheckedCount?: number;
@@ -83,6 +75,7 @@ type Section = Partial<Record<typeof counters[number], number>> & {
 export interface ContractReport extends Partial<Record<typeof sections[number], Section>> {
   [key: string]: unknown;
   ok: boolean;
+  summary?: ValidationSummary;
   stage?: string;
   strong?: boolean;
   skipped?: string[];
@@ -95,7 +88,9 @@ export interface ContractReport extends Partial<Record<typeof sections[number], 
     operations: FormalizationGroup;
     models: FormalizationGroup;
     properties: FormalizationGroup;
+    matrix?: OperationFormalization[];
   };
+  formalizationMatrix?: string[];
   gherkin?: { reason?: string };
   dataflow?: Section & Partial<Record<typeof links[number], {
     linked: number; total: number; missing: number; percent: number | null; reason?: string;
@@ -113,37 +108,12 @@ export interface ContractReport extends Partial<Record<typeof sections[number], 
   coverage?: Skipped | { status: "evaluated"; [name: string]: string | { covered: number; total: number } };
   sensitivity?: Skipped | (Detection & { status: "evaluated" | "partial"; reason?: string });
   mutations?: Skipped | Mutations;
-  diagnostics?: Diagnostic[];
+  diagnostics?: (ReportDiagnostic & OmissionDiagnostic & VerdictDiagnostic)[];
+  conditionGroups?: ConditionDiagnosticGroup[];
 }
 
 function location(source?: Source): string {
   return [source?.file, source?.line, source?.column].filter(value => value !== undefined).join(":");
-}
-
-function* diagnosticLines(diagnostics: Diagnostic[]) {
-  interface Group { first: Diagnostic; cause?: string; owners: Set<string>; unchecked: number }
-  const groups = new Map<string | number, Group>();
-  for (const [index, item] of diagnostics.entries()) {
-    const { severity, code, owner, source, message } = item;
-    const prefix = owner + " — ";
-    const cause = owner && message.startsWith(prefix) ? message.slice(prefix.length) : undefined;
-    // Объединяем только специализации с одной причиной в точно известном месте.
-    const key = cause && source?.file && source.line && source.column
-      ? JSON.stringify([severity, code, source.file, source.line, source.column, cause]) : index;
-    let group = groups.get(key);
-    if (!group) {
-      group = { first: item, cause, owners: new Set(), unchecked: 0 };
-      groups.set(key, group);
-    }
-    if (owner) group.owners.add(owner);
-    group.unchecked += item.uncheckedCount ?? item.uncheckedPaths?.length ?? 0;
-  }
-  for (const { first, cause, owners, unchecked } of groups.values()) {
-    let message = owners.size > 1
-      ? `${cause}. Специализаций ${owners.size}, пример — ${first.owner}` : first.message;
-    if (unchecked) message += `. Непроверенных путей ${unchecked}`;
-    yield [first.severity, first.code, location(first.source), message].filter(Boolean).join(" ");
-  }
 }
 
 function percent(value: number): string {
@@ -154,12 +124,14 @@ function percent(value: number): string {
   return value.toFixed(2) + "%";
 }
 
-function* formalizationLines(report: NonNullable<ContractReport["formalization"]>) {
+function* formalizationLines(report: NonNullable<ContractReport["formalization"]>, counts: boolean,
+    diagnostics: readonly OmissionDiagnostic[]) {
   if (report.status !== "evaluated") {
-    yield "Формализация — " + report.reason;
+    if (counts) yield "Формализация — " + report.reason;
     return;
   }
   const labels = [["operations", "операции"], ["models", "модели"], ["properties", "свойства"]] as const;
+  const reasons = diagnosticReferences(diagnostics);
   for (const [key, name] of labels) {
     const group = report[key];
     const rate = group.percent === null ? "нет требований" : percent(group.percent);
@@ -167,14 +139,16 @@ function* formalizationLines(report: NonNullable<ContractReport["formalization"]
     const exempt = group.exemptCount ?? group.exempt.length;
     const unchecked = group.uncheckedCount ?? group.unchecked?.length ?? 0;
     const pending = unchecked ? `, не проверено ${unchecked}` : "";
-    yield `Формализация, ${name} — ${group.covered}/${group.total} (${rate}), пропущено ${missing}, исключено ${exempt}${pending}`;
+    if (counts) yield `Формализация, ${name} — ${group.covered}/${group.total} (${rate}), пропущено ${missing}, исключено ${exempt}${pending}`;
     for (const item of group.exempt.slice(0, 5)) yield `  Исключение ${item.id} — ${item.reason}`;
     for (const item of group.missing.slice(0, 5)) {
       const label = item.dependsOn?.length ? "Правила отклонены у "
         : item.reason === "no-checkable-rule" ? "Нет применимого правила у " : "Нет правила у ";
-      yield `  ${label}${item.id} ${location(item.source)}`;
+      yield `  ${label}${item.id} ${location(item.source)}` + reasons(item.dependsOn);
     }
-    for (const item of group.unchecked?.slice(0, 5) ?? []) yield `  Не проверено ${item.id} — предел анализа правила ${item.rule}`;
+    for (const item of group.unchecked?.slice(0, 5) ?? []) {
+      yield `  Не проверено ${item.id} — предел анализа правила ${item.rule}` + reasons(item.dependsOn);
+    }
     if (missing > 5 || exempt > 5 || unchecked > 5) yield "  Все записи — --format json";
   }
 }
@@ -201,6 +175,7 @@ function* analysisLines(report: ContractReport) {
   for (const name of sections) {
     const section = report[name];
     if (!section || report.skipReasons?.[name]) continue;
+    if (section.status === "not-evaluated" && report.summary?.verification.checks[name] && !section.mode) continue;
     const labels = [section.status];
     if (section.reason) labels.push(section.reason);
     const impact = name === "impact" && section.mode !== undefined;
@@ -228,7 +203,7 @@ function* analysisLines(report: ContractReport) {
       if (count !== undefined) labels.push("scenarios=" + count);
       if (report.system?.resourceEvents) labels.push("resourceEvents=" + report.system.resourceEvents);
     }
-    if (name === "completeness" && report.completeness) {
+    if (!report.summary && name === "completeness" && report.completeness) {
       const { structural, data, behavior, gapCount, examplesTruncated } = report.completeness;
       for (const [key, metric] of Object.entries({ structural, data, transfers: data?.categories.transfers, behavior })) {
         if (!metric) continue;
@@ -245,7 +220,7 @@ function* analysisLines(report: ContractReport) {
     if (section.verified !== undefined) labels.push("verified=" + (section.verified ? "True" : "False"));
     const kept = section.keptCount ?? section.kept?.length;
     if (kept !== undefined) labels.push("kept=" + kept);
-    yield name + " — " + labels.join(", ");
+    if (!report.summary || name !== "completeness") yield name + " — " + labels.join(", ");
     if (name === "completeness" && report.stage === name && report.completeness?.gaps) {
       const { gaps, gapCount = gaps.length } = report.completeness;
       for (const { graph, check, source, owner, message } of gaps.slice(0, 20)) {
@@ -260,25 +235,35 @@ function* analysisLines(report: ContractReport) {
 
 function* reportLines(report: ContractReport) {
   if (report.stage !== undefined) yield "Этап " + report.stage;
-  yield* skipLines(report);
+  if (report.summary && report.stage !== "clear-cache") yield* validationVerdictLines(report.summary, report.diagnostics);
+  yield* skipLines(report, report.summary?.omissions);
   if (report.overrides?.length) yield "Изменены настройки набора — " + report.overrides.join(", ");
   if (report.cache) yield `Кеш (${report.cache.status}) — ${report.cache.file}`;
   if (report.stage === "clear-cache" || "error" in report) return;
   const { metrics, coverage, sensitivity, mutations } = report;
   if (metrics?.operations !== undefined) yield `операций ${metrics.operations}, правил ${metrics.rules}`;
-  if (report.formalization && !report.skipReasons?.formalization) yield* formalizationLines(report.formalization);
+  if (report.summary) yield* validationSummaryLines(report.summary, report.diagnostics);
+  if (report.formalization && !report.skipReasons?.formalization) {
+    yield* formalizationLines(report.formalization, !report.summary, report.diagnostics ?? []);
+    if (report.stage === "formalization" && report.formalization.status === "evaluated") {
+      const { matrix } = report.formalization;
+      yield* report.formalizationMatrix ?? (matrix ? formalizationMatrixLines(matrix) : []);
+    }
+  }
   for (const name of graphs) {
     const graph = metrics?.[name];
     if (graph) yield `${name} — узлов ${graph.nodes}, рёбер ${graph.edges}, ` +
       `ветвлений ${graph.branches}, циклических компонент ${graph.cyclic}, ранг ${graph.rank}`;
   }
-  if (coverage?.status === "evaluated") {
-    const ratios = [];
-    for (const [key, data] of Object.entries(coverage)) {
-      if (typeof data !== "string") ratios.push(`${key} ${data.covered}/${data.total}`);
-    }
-    yield "Покрытие — " + ratios.join(", ");
-  } else if (!report.skipReasons?.coverage) yield "Покрытие не оценивалось";
+  if (!report.summary) {
+    if (coverage?.status === "evaluated") {
+      const ratios = [];
+      for (const [key, data] of Object.entries(coverage)) {
+        if (typeof data !== "string") ratios.push(`${key} ${data.covered}/${data.total}`);
+      }
+      yield "Покрытие — " + ratios.join(", ");
+    } else if (!report.skipReasons?.coverage) yield "Покрытие не оценивалось";
+  }
   if (sensitivity && sensitivity.status !== "not-evaluated") {
     yield `Подмены состояний (${sensitivity.status}) — обнаружено ${sensitivity.detected} из ${sensitivity.total}, ` +
       `пропущено ${sensitivity.survived}, без проверки ${sensitivity.untested}`;
@@ -286,11 +271,12 @@ function* reportLines(report: ContractReport) {
   if (mutations && "results" in mutations) yield* mutationLines(mutations, report.stage === "mutations", report.strong);
   yield* analysisLines(report);
   for (const key of ["gherkin", "coverage", "mutations", "sensitivity"] as const) {
+    if (report.summary && (key === "coverage" || report.summary.verification.checks[key])) continue;
     const reason = report[key]?.reason;
     if (reason && !report.skipReasons?.[key]) yield key + " — " + reason;
   }
 }
 
 export function summary(report: ContractReport): string {
-  return [...reportLines(report), ...diagnosticLines(report.diagnostics ?? [])].join("\n");
+  return [...reportLines(report), ...diagnosticLines(report.diagnostics ?? [], report.conditionGroups)].join("\n");
 }

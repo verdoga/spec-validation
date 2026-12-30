@@ -4,6 +4,7 @@ import type { CompletenessReport } from "./completeness.mjs";
 import type { ComplexityReport } from "./complexity.mjs";
 import type { Coverage } from "./coverage.mjs";
 import type { DataFlowReport } from "./dataflow.mjs";
+import type { ConditionDiagnosticGroup } from "./diagnostic-groups.mjs";
 import type { ExplorationReport } from "./exploration.mjs";
 import type { FormalizationReport } from "./formalization.mjs";
 import type { ImpactReport } from "./impact-model.mjs";
@@ -14,6 +15,7 @@ import type { ResourceReport } from "./resources.mjs";
 import { skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
 import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
 import type { SystemReport } from "./system-state.mjs";
+import type { ValidationSummary } from "./validation-summary.mjs";
 
 export type ReportFormat = "text" | "json";
 /** Рабочий поток сам вывел отчёт. Повторно передавать его целиком не нужно. */
@@ -39,9 +41,13 @@ export type ExportedGraphs = {
 export interface Skipped { status: "not-evaluated"; reason?: string }
 export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagnostics">> {
   ok: boolean;
+  summary?: ValidationSummary;
   stage: string;
   strong: boolean;
   diagnostics: Diagnostic[];
+  conditionGroups?: ConditionDiagnosticGroup[];
+  transitionOutcomes?: Analysis["transitionOutcomes"];
+  recoveryPlans?: Analysis["recoveryPlans"];
   metrics: ValidationMetrics;
   entries: string[];
   features: string[];

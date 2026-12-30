@@ -2,14 +2,19 @@ import { DirectedGraph, type MultiDirectedGraph } from 'graphology';
 import { contractGraph, prepareGraph, traversalGraph } from './contract-graph.mjs';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { analyzeCondition, conditionPaths, validateExpression } from './conditions.mjs';
+import { conditionOrigin } from './condition-origin.mjs';
 import { prepareCondition } from './expression-run.mjs';
 import { predicate } from './coverage.mjs';
 import { typeIndex } from './trace-types.mjs';
 import { componentsOf, reachable, strongComponents } from './termination.mjs';
 import { checkTransitionGroup } from './transition-guards.mjs';
+import { outcomeCheck, outcomePolicy, requiredStates, type TransitionOutcome } from './transition-outcomes.mjs';
+import { resultBooleans } from './outcome-conditions.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
+import { checkRecoveryPlans, type RecoveryPlanResult } from './recovery-analysis.mjs';
 import { pathAnalysis } from './analysis-paths.mjs';
+import { checkStateFlows } from './state-flow-analysis.mjs';
 import { checkParentFlow, dynamicReturnIndex, parentFlow } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
 import { behavioralRule } from './formalization.mjs';
@@ -38,6 +43,8 @@ export interface ProtocolMetrics extends GraphMetrics {
 
 export interface Analysis {
   diagnostics: Diagnostic[];
+  transitionOutcomes?: TransitionOutcome[];
+  recoveryPlans?: RecoveryPlanResult[];
   data: MultiDirectedGraph;
   behavior: MultiDirectedGraph;
   metrics: {
@@ -60,6 +67,7 @@ type Attributes = Record<string, unknown>;
 const annotation = ['requires', 'ensures', 'invariant'];
 const optionSchema = new Map<string, [number, ...string[]]>([
   ['protocol', [2, 'terminal', 'instances']], ['transition', [3, 'when']],
+  ['stateFlow', [0, 'mode', 'state', 'value', 'key', 'when']],
   ['call', [2, 'after', 'on', 'count', 'always', 'when', 'forEach', 'parameter',
     'sequence', 'key', 'stopOn', 'pauseOn', 'observed']],
   ['inputFlow', [3, 'field', 'each', 'when']], ['returnFlow', [3, 'field', 'index', 'when']],
@@ -218,14 +226,19 @@ export function analyzeSpec(ir: Spec): Analysis {
   const diagnostics: Diagnostic[] = [], protocols = new Map<string, Protocol>();
   const protocolMetrics = new Map<string, ProtocolMetrics>(), calls = new Map<string, Rule>();
   const transitions = new Map<string, Rule[]>(), rulesByOwner = new Map<string, Rule[]>();
+  const declaredTransitions = new Map<string, Rule[]>(), outcomeDeclarations = new Map<string, Rule[]>();
   const precedences = new Map<string, DirectedGraph>(), signatures = new Set<string>();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
   const index = typeIndex(ir);
   const { types, accepts, known, mismatch, properties, flowTypes } = index;
-  const report: ReportRule = (r, code, message, severity = 'error', details = {}) => diagnostics.push({
-    ...(severity === 'error' && behavioralRule(r) && { id: 'rule-error:' + (diagnostics.length + 1) }),
-    ...details, severity, code, message: r.owner + ' — ' + message, owner: r.owner, rule: r.id, source: r.source,
-  });
+  const report: ReportRule = (r, code, message, severity = 'error', { expressionPath, ...details } = {}) => {
+    const origin = expressionPath === undefined ? undefined : conditionOrigin(ir.conditionSources, r, expressionPath);
+    diagnostics.push({
+      ...(severity === 'error' && behavioralRule(r) && { id: 'rule-error:' + (diagnostics.length + 1) }),
+      ...details, severity, code, message: r.owner + ' — ' + message, owner: r.owner, rule: r.id, source: r.source,
+      ...(origin && { conditionOrigin: origin }),
+    });
+  };
   const missingOwners = new Map<Rule, SkipPath>();
   function unknownOwner(rule: Rule, message: string) {
     const id = 'rule.owner:' + (missingOwners.size + 1), uncheckedPaths: UncheckedPath[] = [];
@@ -308,7 +321,7 @@ export function analyzeSpec(ir: Spec): Analysis {
     // разворачиваем ошибочное условие для сравнения дубликатов. Ниже
     // обычная проверка условия укажет путь и причину отказа.
     const expression = timingPolicy(kind) ? a : predicate(r);
-    if (!expression || typeof expression !== 'object' || !validateExpression(expression).length) {
+    if (kind !== 'recoveryPlan' && (!expression || typeof expression !== 'object' || !validateExpression(expression).length)) {
       const signature = JSON.stringify([owner, kind, args]);
       if (signatures.has(signature)) report(r, 'rule.duplicate', 'Повтор правила ' + kind);
       signatures.add(signature);
@@ -426,6 +439,8 @@ export function analyzeSpec(ir: Spec): Analysis {
   }
 
   const contextByOwner = new Map<string, unknown[]>(), annotations = new Map<string, Rule[]>();
+  const invalidAnnotations = new Map<string, Rule[]>(), contradictoryAnnotations = new Map<string, Rule[]>();
+  const annotationProtocols = new Map<Rule, Set<string>>();
   const contradictsState = stateConflicts(annotations);
   const impossible = new Set<string>();
   for (const [owner, rules] of rulesByOwner) {
@@ -467,17 +482,41 @@ export function analyzeSpec(ir: Spec): Analysis {
       if (gap) {
         report(required[0], gap.code, gap.message);
         impossible.add(owner);
+        for (const requirement of required) list(contradictoryAnnotations, owner, requirement);
       }
     }
     const post = rules.filter(r => r.kind === 'ensures' || r.kind === 'invariant');
     if (post.length > 1) {
       const gap = contradiction(post.map(predicate));
-      if (gap) report(post[0], gap.code, gap.message);
+      if (gap) {
+        report(post[0], gap.code, gap.message);
+        for (const condition of post) list(contradictoryAnnotations, owner, condition);
+      }
     }
   }
   for (const r of ir.rules) {
     const { owner, kind, args } = r, [a, b, c, d] = args;
-    if (kind === 'protocol' || kind === 'snapshot') continue;
+    if (kind === 'protocol' || kind === 'snapshot' || kind === 'recoveryPlan') continue;
+    if (kind === 'outcome') {
+      const declaration = outcomePolicy(r);
+      if (!declaration) {
+        report(r, 'outcome.declaration', 'Укажите состояние, исход и значение allowed либо forbidden');
+        continue;
+      }
+      const { state, outcome, mode } = declaration, name = parent(state), protocol = protocols.get(name);
+      const before = diagnostics.length;
+      if (!protocol?.graph.hasNode(state)) report(r, 'outcome.state', 'Неизвестное состояние ' + state);
+      if (!ops.get(owner)?.returns.includes(outcome)) report(r, 'outcome.type', 'Отсутствует исход ' + outcome);
+      if (mode === 'allowed' && protocol?.terminal.has(state)) {
+        report(r, 'outcome.state', 'Исход разрешён в конечном состоянии ' + state);
+      }
+      if (protocol?.rule.args[2]?.instances) checkScope(r, protocol.rule.args[1], 'protocol.scope');
+      if (diagnostics.length === before) {
+        list(outcomeDeclarations, key(owner, state), r);
+        connect(behavior, owner, 'outcome', state, r, { outcome, mode });
+      }
+      continue;
+    }
     const policy = timingPolicy(kind);
     const expr = policy ? a : predicate(r);
     let valid = !impossible.has(owner);
@@ -489,12 +528,12 @@ export function analyzeSpec(ir: Spec): Analysis {
         valueOnly: !!r.subject,
         variantPath: true,
         skipPath: missingOwners.get(r),
-        resolvePath(path, mode, selector, outcome, guards, event = owner) {
+        resolvePath(path, mode, selector, outcome, guards, event = owner, expressionPath) {
           if (mode === undefined) {
             if (!pathOwners.has(path)) pathOwners.set(path, new Set());
             pathOwners.get(path)!.add(event);
           }
-          return checkPath(r, path, mode, selector, outcome, guards, event);
+          return checkPath(r, path, mode, selector, outcome, guards, event, expressionPath);
         },
         validState: name => protocols.get(parent(name))?.graph.hasNode(name),
         validEvent(name) {
@@ -506,15 +545,27 @@ export function analyzeSpec(ir: Spec): Analysis {
       };
       const issues = policy ? [] : analyzeCondition(expr, options);
       const paths = policy ? checkTiming(r, options, report) : conditionPaths(expr);
+      if (annotation.includes(kind) && !r.subject) {
+        const used = new Set<string>();
+        for (const path of paths) {
+          const name = /^(?:state|old|new)\.(.+)$/.exec(path)?.[1];
+          if (name && protocols.has(name)) used.add(name);
+        }
+        if (used.size) annotationProtocols.set(r, used);
+      }
       const clauses = contextByOwner.get(owner);
-      if (!issues.length && valid && ['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow'].includes(kind) && clauses?.length) {
+      if (!issues.length && valid && ['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow', 'stateFlow'].includes(kind) && clauses?.length) {
         const gap = contradiction([...clauses, expr]);
-        if (gap) issues.push(gap);
+        if (gap) report(r, gap.code, gap.path + ' ' + gap.message);
       }
       valid &&= !issues.length && diagnostics.length === before;
+      if (annotation.includes(kind) && !r.subject) {
+        if (issues.some(issue => issue.code === 'condition.contradiction')) list(contradictoryAnnotations, owner, r);
+        else if (issues.length || diagnostics.length !== before || missingOwners.has(r)) list(invalidAnnotations, owner, r);
+      }
       for (const { code, path, message, conditionLimit } of issues) {
-        if (conditionLimit) report(r, code, message, 'error', { path, conditionLimit });
-        else report(r, code, path + ' ' + message);
+        if (conditionLimit) report(r, code, message, 'error', { path, conditionLimit, expressionPath: conditionLimit.path });
+        else report(r, code, path + ' ' + message, 'error', { expressionPath: path });
       }
       const target = kind === 'call' ? key(owner, a) : owner;
       for (const g of [behavior, data]) {
@@ -536,7 +587,7 @@ export function analyzeSpec(ir: Spec): Analysis {
         connect(data, id, 'operand', r.id, r);
       }
     }
-    if (policy || annotation.includes(kind)) continue;
+    if (policy || annotation.includes(kind) || kind === 'stateFlow') continue;
     if (kind === 'transition') {
       const protocol = protocols.get(parent(a));
       if (!protocol || !protocol.graph.hasNode(a) || !protocol.graph.hasNode(b)) {
@@ -554,7 +605,7 @@ export function analyzeSpec(ir: Spec): Analysis {
       if (!ops.get(owner)?.returns.includes(c)) {
         report(r, 'transition.outcome', 'Отсутствует исход ' + c);
         valid = false;
-      }
+      } else list(declaredTransitions, key(owner, a), r);
       const conflict = valid && contradictsState(r);
       if (conflict) {
         report(r, 'condition.contradiction', 'Переход ' + a + ' → ' + b + ' противоречит ' + conflict.id);
@@ -658,6 +709,34 @@ export function analyzeSpec(ir: Spec): Analysis {
     }
   }
 
+  const stateRules = ir.rules.filter(rule => rule.kind === 'stateFlow');
+  if (stateRules.length) {
+    const invalidRules = new Set(diagnostics.filter(d => d.severity === 'error').map(d => d.rule));
+    checkStateFlows(stateRules.filter(rule => !invalidRules.has(rule.id)), {
+      index, ops, snapshots, call: (owner, site) => calls.get(key(owner, site)), report,
+      link({ rule, flow, slot, snapshot, access, target }) {
+        const owner = rule.owner, store = flow.mode === 'store';
+        const kind = store ? 'stateFlowStore' : 'stateFlowClose';
+        const endpoint = access.site === undefined ? owner : key(owner, access.site);
+        for (const graph of [data, behavior]) {
+          put(graph, slot, 'StateFlowSlot', { type: snapshot.args[0], field: flow.state.slice('old.data.'.length) });
+        }
+        const attrs = { key: flow.key, path: flow.value, state: flow.state, operation: target.id };
+        connect(behavior, store ? endpoint : slot, kind, store ? slot : endpoint, rule, attrs);
+        const value = owner + '::' + flow.value;
+        put(data, value, 'Path', { path: flow.value, source: rule.source });
+        connect(data, store ? endpoint : value, store ? 'produces' : 'supplies', store ? value : endpoint, rule);
+        connect(data, store ? value : slot, kind, store ? slot : value, rule, attrs);
+        connect(data, store ? slot : snapshot.id, 'stateFlowSnapshot', store ? snapshot.id : slot, rule, { state: flow.state });
+        for (const path of flow.key) {
+          const source = owner + '::' + path;
+          put(data, source, 'Path', { path, source: rule.source });
+          connect(data, source, 'stateFlowKey', slot, rule);
+        }
+      },
+    });
+  }
+
   checkOrder();
   // После регистрации всех шагов и порядка проверяем происхождение и направление данных.
   for (const r of ir.rules) {
@@ -741,15 +820,72 @@ export function analyzeSpec(ir: Spec): Analysis {
       }
     }
   }
-  for (const rules of transitions.values()) {
-    const { owner, args } = rules[0];
+  const transitionOutcomes: TransitionOutcome[] = [];
+  const outcomeGroups = new Map<string, { owner: string; state: string; anchor: Rule; applicable: boolean }>();
+  function addOutcomeGroup(owner: string, state: string, anchor: Rule, applicable: boolean) {
+    const group = key(owner, state), previous = outcomeGroups.get(group);
+    if (!previous || applicable && !previous.applicable) outcomeGroups.set(group, { owner, state, anchor, applicable });
+  }
+  for (const [group, rules] of declaredTransitions) {
+    if (transitions.has(group)) addOutcomeGroup(rules[0].owner, rules[0].args[0], transitions.get(group)![0], true);
+  }
+  for (const rules of outcomeDeclarations.values()) {
+    const allowed = rules.find(r => outcomePolicy(r)?.mode === 'allowed');
+    const first = allowed ?? rules[0];
+    addOutcomeGroup(first.owner, first.args[0], first, !!allowed);
+  }
+  for (const [owner, rules] of annotations) {
+    const invalid = new Set(invalidAnnotations.get(owner));
+    for (const r of rules) {
+      if (invalid.has(r)) continue;
+      for (const state of requiredStates(r)) {
+        const protocol = protocols.get(parent(state));
+        if (!protocol?.graph.hasNode(state) || protocol.terminal.has(state)) continue;
+        addOutcomeGroup(owner, state, r, true);
+      }
+    }
+  }
+  const booleans = new Map<string, Map<string, boolean>>();
+  const assess = outcomeCheck(index, (rule, path, outcome) => {
+    if (!booleans.has(rule.owner)) booleans.set(rule.owner, new Map());
+    const cache = booleans.get(rule.owner)!, slot = path.startsWith('result') ? outcome + ':' + path : path;
+    let answer = cache.get(slot);
+    if (answer === undefined) {
+      const types = checkPath(rule, path, 'probe', path, outcome);
+      answer = Array.isArray(types) && types.length > 0 && types.every(type => resultBooleans(index, type));
+      cache.set(slot, answer);
+    }
+    return answer;
+  });
+  const protocolStates = new Map([...protocols].map(([name, protocol]) => [name, protocol.graph.nodes()]));
+  const groupCounts = new Map<string, number>();
+  const relevantAnnotations = new Map<string, Map<string, Rule[]>>();
+  for (const { owner } of outcomeGroups.values()) groupCounts.set(owner, (groupCounts.get(owner) ?? 0) + 1);
+  for (const [group, { owner, state, anchor, applicable }] of outcomeGroups) {
+    const operation = ops.get(owner);
+    if (!operation) continue;
+    const name = parent(state), rules = transitions.get(group) ?? [];
+    if (!relevantAnnotations.has(owner)) relevantAnnotations.set(owner, new Map());
+    const byProtocol = relevantAnnotations.get(owner)!;
+    if (!byProtocol.has(name)) byProtocol.set(name, (annotations.get(owner) ?? []).filter(rule => {
+      const dependencies = annotationProtocols.get(rule);
+      return !dependencies || dependencies.size === 1 && dependencies.has(name);
+    }));
+    const { rows, rejected } = assess({ operation, state, states: protocolStates.get(name)!, anchor, applicable,
+      declarations: outcomeDeclarations.get(group) ?? [], annotations: byProtocol.get(name)!,
+      invalid: invalidAnnotations.get(owner) ?? [], contradictory: contradictoryAnnotations.get(owner) ?? [],
+      transitions: rules, declaredTransitions: declaredTransitions.get(group) ?? [], report,
+      limit: operation.returns.length * groupCounts.get(owner)! > 25_000 });
+    for (const row of rows) transitionOutcomes.push(row);
+    // Топология описывает объявленные дуги. Конфликт исхода учитывается
+    // при проверке полноты и охран, а симуляция сверяет сам вызов.
     const required = annotations.get(owner)!.filter(r => r.kind !== 'ensures').map(predicate);
-    const operation = ops.get(owner), invariants = new Map<string, unknown[]>();
+    const invariants = new Map<string, unknown[]>();
     for (const p of operation?.parameters ?? []) {
       const rows = rulesByOwner.get(owner + '::parameters.' + p.name);
       if (rows) invariants.set(p.name, rows.filter(r => r.subject && r.kind === 'invariant').map(predicate));
     }
-    checkTransitionGroup(rules, report, operation, types, required, snapshot(args[0]), mismatch, invariants);
+    checkTransitionGroup(rules.filter(rule => !rejected.has(rule)), report, operation, types, required, snapshot(state), mismatch, invariants);
   }
   for (const [name, { rule, graph, terminal }] of protocols) {
     const visited = reachable(graph, [rule.args[0]], 'out', 'skip');
@@ -765,9 +901,15 @@ export function analyzeSpec(ir: Spec): Analysis {
     }
     protocolMetrics.set(name, { ...graphMetrics(graph), unreachable, deadEnds });
   }
+  const recoveryRules = ir.rules.filter(rule => rule.kind === 'recoveryPlan');
+  const recoveryPlans = recoveryRules.length ? checkRecoveryPlans(recoveryRules, {
+    index, ops, snapshots, behavior, report, call: (owner, site) => calls.get(key(owner, site)),
+    invalid: new Set(diagnostics.filter(d => d.severity === 'error').map(d => d.rule)),
+  }) : undefined;
   const metrics = {
     structural: ir.structural ? graphMetrics(ir.structural) : null,
     data: graphMetrics(data), behavior: graphMetrics(behavior), protocols: Object.fromEntries(protocolMetrics),
   };
-  return { diagnostics, data, behavior, metrics };
+  return { diagnostics, data, behavior, metrics, ...(transitionOutcomes.length && { transitionOutcomes }),
+    ...(recoveryPlans && { recoveryPlans }) };
 }

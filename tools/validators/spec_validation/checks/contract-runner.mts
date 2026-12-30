@@ -90,7 +90,7 @@ function isReport(value: unknown): value is ContractReport {
     (!("diagnostics" in value) || Array.isArray(value.diagnostics));
 }
 
-function readResult(output: Awaited<ReturnType<typeof runNode>>, fd?: number, overrides?: string[]): Result {
+function readResult(output: Awaited<ReturnType<typeof runNode>>, fd?: number, overrides?: string[], text = false): Result {
   const { code, stdout, stderr } = output;
   const { errors } = progress(stderr);
   const { line, offset } = fd === undefined ? { line: stdout, offset: 0 } : readHeader(fd);
@@ -120,7 +120,7 @@ function readResult(output: Awaited<ReturnType<typeof runNode>>, fd?: number, ov
     result.code = timeout.code;
     result.phase = timeout.phase;
     result.timeoutSeconds = timeout.timeoutSeconds;
-    result.message = timeout.message;
+    if (!text) result.message = timeout.message;
   }
   if (code === 2) result.inputError = true;
   return result;
@@ -141,7 +141,7 @@ export async function check(root: string, options: ContractOptions, text = false
   try {
     if (reportPath !== undefined) fd = openSync(reportPath, "wx+", 0o600);
     const output = await run(args, { phase: "contracts", timeout, stdout: fd, env });
-    const result = readResult(output, fd, options.overrides);
+    const result = readResult(output, fd, options.overrides, text);
     remaining();
     return result;
   } catch (error) {

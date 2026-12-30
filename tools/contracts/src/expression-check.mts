@@ -92,37 +92,36 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     fixedTruths?: WeakMap<object, boolean | null>): Inspection {
   const diagnostics: Inspection['diagnostics'] = [], paths = new Set<string>();
   let observedPaths = paths;
+  let activePath = '$';
   const collectPath = (path: string) => observedPaths.add(path);
-  const live = typeResolver(options.resolvePath, collectPath, options);
-  const inactive = typeResolver(options.resolvePath, undefined, options, 'kinds');
+  const live = typeResolver(options.resolvePath, collectPath, options, undefined, () => activePath);
+  const inactive = typeResolver(options.resolvePath, undefined, options, 'kinds', () => activePath);
   const meter = budget();
   // Проверка наличия и чтение значения могут по-разному разрешать один
   // и тот же путь. У каждой проекции свой кеш, список путей общий.
   const presence = options.resolvePresence
-    ? typeResolver(options.resolvePresence, collectPath, options).project : live.project;
+    ? typeResolver(options.resolvePresence, collectPath, options, undefined, () => activePath).project : live.project;
   const nodeThreshold = 2048, workThreshold = 100000, depthThreshold = 64;
   let nodes = nodeThreshold, work = workThreshold;
   // При сборе границ интересны только достижимые специализации тела
   // функции. Синтаксис и типы проверяются и при первом общем обходе.
   let suppressed = 0;
-  let activePath = '$';
   function check(x: unknown, path: string, depth: number, scope: Scope, literal = false, expanded = false,
       readPresence = false): ExpressionInfo {
-    if (!visitor?.atPath) {
+    const parent = activePath;
+    activePath = path;
+    visitor?.atPath?.(path);
+    try {
       const info = inspectNode(x, path, depth, scope, literal, expanded, readPresence);
-      if (fixedTruths && !literal && record(x)) {
+      if (!visitor?.atPath && fixedTruths && !literal && record(x)) {
         const value = info.fixed?.value, previous = fixedTruths.get(x);
         // Один объект дерева может встретиться в разных областях видимости.
         fixedTruths.set(x, typeof value === 'boolean' && (previous === undefined || previous === value) ? value : null);
       }
       return info;
-    }
-    const parent = activePath;
-    visitor.atPath(activePath = path);
-    try {
-      return inspectNode(x, path, depth, scope, literal, expanded, readPresence);
     } finally {
-      visitor.atPath(activePath = parent);
+      activePath = parent;
+      visitor?.atPath?.(parent);
     }
   }
   function inspectNode(x: unknown, path: string, depth: number, scope: Scope, literal: boolean, expanded: boolean,

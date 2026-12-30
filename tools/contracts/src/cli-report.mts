@@ -2,16 +2,19 @@ import { Console } from "node:console";
 import type { Writable } from "node:stream";
 import { writeJsonReport } from "./json-report.mjs";
 import { metrics as coverageMetrics } from "./coverage.mjs";
-import type { Diagnostic } from "./model.mjs";
+import { diagnosticLines } from "./diagnostic-groups.mjs";
 import type { GraphMetrics } from "./analysis.mjs";
 import type { Numeric } from "./exact.mjs";
 import type { FormalizationSection } from "./formalization.mjs";
+import { formalizationMatrixLines } from "./formalization-matrix.mjs";
 import type { CompletenessMetric, CompletenessReport } from "./completeness.mjs";
 import type { DataFlowReport } from "./dataflow.mjs";
 import type { ImpactReport } from "./impact-model.mjs";
 import type { MutationReport, MutationResult, MutationSummary } from "./mutation-model.mjs";
 import { skipLines, type SkipName } from "./skip-plan.mjs";
 import type { ReportFormat, ValidationReport } from "./validation-report.mjs";
+import { validationSummaryLines, validationVerdictLines } from "./validation-summary.mjs";
+import { diagnosticReferences, type OmissionDiagnostic } from "./validation-omissions.mjs";
 
 const graphNames = ["structural", "data", "behavior", "scenarios"] as const;
 type Formalization = NonNullable<ValidationReport["formalization"]>;
@@ -34,55 +37,38 @@ function mutationReport(console: Console, report: MutationReport, details: boole
   }
 }
 
-function formalizationReport(console: Console, report: Formalization) {
-  if (report.status !== "evaluated") return console.log("Формализация — " + report.reason);
+function formalizationReport(console: Console, report: Formalization, counts: boolean, diagnostics: readonly OmissionDiagnostic[]) {
+  if (report.status !== "evaluated") {
+    if (counts) console.log("Формализация — " + report.reason);
+    return;
+  }
+  const reasons = diagnosticReferences(diagnostics);
   for (const [key, name] of [["operations", "операции"], ["models", "модели"], ["properties", "свойства"]] as const) {
     const { covered, total, percent, missing, exempt, unchecked = [] } = report[key];
     const rate = percent === null ? "нет требований" : percent.toFixed(2) + "%";
-    console.log("Формализация, " + name + " — " + covered + "/" + total + " (" + rate +
+    if (counts) console.log("Формализация, " + name + " — " + covered + "/" + total + " (" + rate +
       "), пропущено " + missing.length + ", исключено " + exempt.length +
       (unchecked.length ? ", не проверено " + unchecked.length : ""));
     for (const { id, reason } of exempt.slice(0, 5)) console.log("  Исключение " + id + " — " + reason);
     for (const { id, source, reason, dependsOn } of missing.slice(0, 5)) {
       const location = source ? [source.file, source.line, source.column].join(":") : "";
       const label = dependsOn?.length ? "Правила отклонены у " : reason === "no-checkable-rule" ? "Нет применимого правила у " : "Нет правила у ";
-      console.log("  " + label + id + " " + location);
+      console.log("  " + label + id + " " + location + reasons(dependsOn));
     }
-    for (const { id, rule } of unchecked.slice(0, 5)) console.log("  Не проверено " + id + " — предел анализа правила " + rule);
+    for (const { id, rule, dependsOn } of unchecked.slice(0, 5)) {
+      console.log("  Не проверено " + id + " — предел анализа правила " + rule + reasons(dependsOn));
+    }
     if (missing.length > 5 || exempt.length > 5 || unchecked.length > 5) console.log("  Все записи — --format json");
-  }
-}
-
-function* diagnosticLines(diagnostics: readonly Diagnostic[]) {
-  interface Group { first: Diagnostic; cause?: string; owners: Set<string | undefined>; unchecked: number }
-  const groups = new Map<string | number, Group>();
-  for (const [index, d] of diagnostics.entries()) {
-    const {owner, source, message, severity, code} = d;
-    const prefix = owner + " — ";
-    const cause = owner && message.startsWith(prefix) ? message.slice(prefix.length) : undefined;
-    const key = cause && source?.file && source.line && source.column
-      ? JSON.stringify([severity, code, source.file, source.line, source.column, cause]) : index;
-    let group = groups.get(key);
-    if (!group) {
-      group = {first:d, cause, owners:new Set(), unchecked:0};
-      groups.set(key, group);
-    }
-    group.owners.add(owner);
-    group.unchecked += d.uncheckedPaths?.length ?? 0;
-  }
-  for (const {first, cause, owners, unchecked} of groups.values()) {
-    const {source, severity, code} = first;
-    const place = source ? [source.file, source.line, source.column].filter(Boolean).join(":") : "";
-    let message = owners.size > 1 ? cause + ". Специализаций " + owners.size + ", пример — " + first.owner : first.message;
-    if (unchecked) message += ". Непроверенных путей " + unchecked;
-    yield [severity, code, place, message].filter(Boolean).join(" ");
   }
 }
 
 function textReport(console: Console, report: ValidationReport) {
   const {ok, diagnostics, metrics, stage, coverage, scenarios, sensitivity} = report;
   console.log((ok ? "OK " : "FAIL ") + stage);
-  for (const line of skipLines(report)) console.log(line);
+  if (report.summary && stage !== "clear-cache") {
+    for (const line of validationVerdictLines(report.summary, diagnostics)) console.log(line);
+  }
+  for (const line of skipLines(report, report.summary?.omissions)) console.log(line);
   if (report.cache) {
     const {status, file} = report.cache;
     console.log("Кеш (" + status + ") — " + file);
@@ -91,7 +77,13 @@ function textReport(console: Console, report: ValidationReport) {
   if (metrics.operations !== undefined) {
     console.log("Операций " + metrics.operations + ", типов " + metrics.types + ", правил " + metrics.rules);
   }
-  if (report.formalization && !report.skipReasons?.formalization) formalizationReport(console, report.formalization);
+  if (report.summary) for (const line of validationSummaryLines(report.summary, diagnostics)) console.log(line);
+  if (report.formalization && !report.skipReasons?.formalization) {
+    formalizationReport(console, report.formalization, !report.summary, diagnostics);
+    if (stage === "formalization" && report.formalization.status === "evaluated") {
+      for (const line of formalizationMatrixLines(report.formalization.matrix)) console.log(line);
+    }
+  }
   const graphLine = (label: string, m: GraphMetrics) => console.log(label + " — узлов " + m.nodes + ", рёбер " + m.edges +
     ", ветвлений " + m.branches + ", циклических компонент " + m.cyclic + ", ранг " + m.rank);
   for (const kind of graphNames) {
@@ -99,15 +91,19 @@ function textReport(console: Console, report: ValidationReport) {
   }
   for (const [name, m] of Object.entries(metrics.protocols ?? {})) graphLine("Протокол " + name, m);
   if (scenarios.length) console.log("Сценариев " + scenarios.length);
-  for (const line of diagnosticLines(diagnostics)) console.error(line);
+  for (const line of diagnosticLines(diagnostics, report.conditionGroups)) console.error(line);
   if (coverage.status === "evaluated") {
     for (const metric of coverageMetrics) {
       const value = coverage[metric];
-      const percent = value.percent === null ? "нет требований" : value.percent.toFixed(2) + "%";
-      console.log(metric + " — " + value.covered + "/" + value.total + " (" + percent + ")");
-      if (value.missing.length) console.log("  Пропущено — " + value.missing.join(", "));
+      if (!report.summary) {
+        const percent = value.percent === null ? "нет требований" : value.percent.toFixed(2) + "%";
+        console.log(metric + " — " + value.covered + "/" + value.total + " (" + percent + ")");
+      }
+      if (value.missing.length && report.summary?.scenarioCoverage.status !== "not-evaluated") {
+        console.log((report.summary ? "  Пропущено (" + metric + ") — " : "  Пропущено — ") + value.missing.join(", "));
+      }
     }
-  } else if (!report.skipReasons?.coverage) console.log("Покрытие не оценивалось");
+  } else if (!report.summary && !report.skipReasons?.coverage) console.log("Покрытие не оценивалось");
   if (sensitivity.status !== "not-evaluated") {
     console.log("Подмены состояний (" + sensitivity.status + ") — обнаружено " + sensitivity.detected + " из " + sensitivity.total +
       ", пропущено " + sensitivity.survived + ", без проверки " + sensitivity.untested);
@@ -133,6 +129,7 @@ function textReport(console: Console, report: ValidationReport) {
   if (report.strong || (report.gherkin && "reason" in report.gherkin && report.gherkin.reason === "spec-only")) {
     for (const key of ["gherkin","coverage","mutations","sensitivity"] as const) {
       const section = report[key];
+      if (report.summary && (key === "coverage" || report.summary.verification.checks[key])) continue;
       if (!report.skipReasons?.[key] && section && "reason" in section && section.reason) console.log(key+" — "+section.reason);
     }
   }
@@ -272,6 +269,7 @@ function designSummary(console: Console, report: ValidationReport) {
   const {impact, complexity, termination, reachability, counterexamples, boundaries, minimize} = report;
   function line(name: SkipName, data: {status: string; reason?: string}, info?: string) {
     if (report.skipReasons?.[name]) return;
+    if (!info && report.summary?.verification.checks[name] && data.status === "not-evaluated") return;
     const status = [data.status, data.reason].filter(Boolean).join(", ");
     console.log(name + " (" + status + ")" + (info ? " — " + info : ""));
   }
@@ -291,7 +289,8 @@ function designSummary(console: Console, report: ValidationReport) {
   if (system) line("system", system, "scenarios" in system ?
     "протоколов " + system.initial.length + ", сценариев " + system.scenarios.length +
     ", изменений " + system.changes + ", события ресурсов — " + system.resourceEvents : undefined);
-  if (completeness) line("completeness", completeness, "structural" in completeness ? completenessSummary(completeness) : undefined);
+  if (completeness && !report.summary) line("completeness", completeness,
+    "structural" in completeness ? completenessSummary(completeness) : undefined);
   // Даже при отсутствии целей impact указывает формат вывода и число операций.
   if (impact) line("impact", impact, "mode" in impact ?
     "обработано целей " + impact.processed + "/" + impact.total + ", формат " + impact.mode +
@@ -357,12 +356,15 @@ function bridgeSummary(report: ValidationReport) {
     for (const key of coverageMetrics) coverageCounts[key] = counts(coverage[key]);
   }
   return {
-    ok, stage, strong, metrics:graphCounts, coverage:coverageCounts,
+    ok, stage, strong, metrics:graphCounts, coverage:coverageCounts, summary:report.summary,
     skipped:report.skipped, skipReasons:report.skipReasons,
-    diagnostics: diagnostics.map(({severity, code, message, source, owner, id, dependsOn, conditionLimit,
-      uncheckedPaths, stage, phase, timeoutSeconds}) =>
-      ({severity, code, message, source, owner, id, dependsOn, conditionLimit, uncheckedCount:uncheckedPaths?.length,
-        stage, phase, timeoutSeconds})),
+    conditionGroups: report.conditionGroups,
+    diagnostics: diagnostics.map(({severity, code, message, source, owner, id, dependsOn, conditionLimit, conditionOrigin, conditionPath,
+      uncheckedPaths, stage, phase, timeoutSeconds, transitionOverlap, transitionMissing, witness, reason, limit, checked,
+      operation, protocol, state, value}) =>
+      ({severity, code, message, source, owner, id, dependsOn, conditionLimit, conditionOrigin, conditionPath,
+        uncheckedCount:uncheckedPaths?.length, stage, phase, timeoutSeconds, transitionOverlap, transitionMissing, witness, reason, limit, checked,
+        ...(transitionMissing && {operation, protocol, state}), ...(code === "transition.gap" && reason === "incomplete-input" && {value})})),
     cache: report.cache && counts(report.cache),
     gherkin: report.gherkin && counts(report.gherkin),
     sensitivity: counts(report.sensitivity),
@@ -387,6 +389,9 @@ function bridgeSummary(report: ValidationReport) {
     boundaries: report.boundaries && counts(report.boundaries),
     minimize: minimize && {...counts(minimize), ...("kept" in minimize && {keptCount:minimize.kept.length})},
     formalization: formalization && formalizationSummary(formalization),
+    ...(stage === "formalization" && formalization?.status === "evaluated" && {
+      formalizationMatrix: formalizationMatrixLines(formalization.matrix),
+    }),
   };
 }
 

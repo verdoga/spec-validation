@@ -24,7 +24,7 @@ node tools/validators/validate.mjs --list-stages --format json
 |---|---|
 | `compile` | Компиляция и извлечение структуры |
 | `check` | `compile`, проверка правил, метрики графов |
-| `formalization` | `check` и [наличие обязательств](formalization.md) у операций, моделей и свойств |
+| `formalization` | `check`, [наличие обязательств](formalization.md) у операций, моделей и свойств и свидетельства по каждой операции |
 | `structural` | `compile` и экспорт структуры |
 | `data` | `check` и экспорт потоков данных |
 | `behavior` | `check` и экспорт поведения |
@@ -68,7 +68,7 @@ node tools/validators/validate.mjs --list-stages --format json
 Этапы `dataflow`, `resources`, `system` и `completeness` входят в `all` и `strong`.
 Для отдельного `--stage system` события ресурсов вычисляются внутри этапа.
 За подробностями и диагностикой ресурсов запустите `--stage resources`.
-В обоих CLI доступна [сводка и полный отчёт JSON](report.md#данные-и-состояние-системы).
+В обоих CLI доступны [сводка](summary.md) и [полный отчёт JSON](report.md).
 
 Для [экспорта графов](../graphs/README.md) добавьте `--graphs`.
 Флаг `--require-formalization` добавляет проверку правил и полноты

@@ -46,6 +46,8 @@ test('пересечение получает собственное свиде�
   assert.equal(gap.code, 'transition.gap');
   assert.equal(overlap.code, 'transition.overlap');
   assert.equal(overlap.severity, 'warning');
+  assert.equal(overlap.transitionOverlap.status, 'confirmed');
+  assert.equal(overlap.transitionOverlap.reason, 'common-input');
   assert.deepEqual(overlap.witness, { arg: { a: true, b: true } });
   assert.deepEqual(check(pair, [a, b], { required: [{ xor: [a, b] }] }), []);
   assert.deepEqual(check(pair, [a, { eq: [{ div: [1, 0] }, 1] }]), []);
@@ -54,6 +56,22 @@ test('пересечение получает собственное свиде�
   assert.equal(always.severity, 'error');
   assert.deepEqual(always.witness, { path: 'arg.s', value: 'abc' });
   assert.deepEqual(check([{ name: 's', type: 'string', maxLength: 2 }], [true, eq('s', 'abc')]), []);
+});
+
+test('общий вход включает обязательные аргументы за пределами охран', () => {
+  const [gap, overlap] = check([...pair, bool('required')], [a, b]);
+  assert.equal(gap.code, 'transition.gap');
+  assert.deepEqual(gap.witness, { arg: { a: false, b: false, required: false } });
+  assert.equal(overlap.transitionOverlap.status, 'confirmed');
+  assert.deepEqual(overlap.witness, { arg: { a: true, b: true, required: false } });
+  const types = [{ id: 'Document', kind: 'Model', properties: [{ name: 'name', type: 'string' }] }];
+  const [possibleGap, unresolved] = check([...pair, { name: 'document', type: 'Document' }], [a, b], { types });
+  assert.equal(possibleGap.code, 'transition.gap');
+  assert.equal(possibleGap.reason, 'incomplete-input');
+  assert.equal(possibleGap.witness, undefined);
+  assert.deepEqual(possibleGap.value, { arg: { a: false, b: false } });
+  assert.equal(unresolved.transitionOverlap.status, 'unknown');
+  assert.equal(unresolved.witness, undefined);
 });
 
 test('перечисление со значениями, объединение, литерал и унаследованные границы целого', () => {
@@ -114,12 +132,14 @@ test('вне конечных доменов сохраняется провер
   const unknown = { path: 'vars.flag' };
   const [conflict] = check([], [unknown, true]);
   assert.equal(conflict.code, 'transition.overlap');
-  assert.equal(conflict.severity, 'error');
+  assert.equal(conflict.severity, 'warning');
+  assert.equal(conflict.transitionOverlap.status, 'unknown');
   assert.ok(!conflict.witness);
   assert.deepEqual(check([], [unknown, { not: unknown }]), []);
   const [maybe] = check([], [unknown, { path: 'vars.other' }]);
   assert.equal(maybe.code, 'transition.overlap');
   assert.equal(maybe.severity, 'warning');
+  assert.equal(maybe.transitionOverlap.reason, 'enumeration-unavailable');
   assert.ok(!maybe.witness);
 });
 

@@ -1,6 +1,9 @@
 import { timingPolicy } from './timing.mjs';
+import { predicate } from './rule-predicate.mjs';
 import type { Diagnostic, Rule, Spec, SpecType } from './model.mjs';
 import type { Scenario } from './scenario-model.mjs';
+
+export { predicate } from './rule-predicate.mjs';
 
 export const metrics = [
   'operations', 'outcomes', 'transitions', 'states', 'calls', 'flows', 'conditions', 'branches',
@@ -23,25 +26,10 @@ export function byMetric<T>(create: (name: Metric) => T): Record<Metric, T> {
   return Object.fromEntries(metrics.map(name => [name, create(name)])) as Record<Metric, T>;
 }
 
-const optionPositions = new Map([
-  ['call', 2], ['transition', 3], ['flow', 4], ['derive', 5], ['inputFlow', 3], ['returnFlow', 3],
-]);
 const ruleMetrics = new Map<string, Metric>([
   ['call', 'calls'], ['transition', 'transitions'], ['flow', 'flows'], ['derive', 'flows'],
-  ['inputFlow', 'flows'], ['returnFlow', 'flows'],
+  ['inputFlow', 'flows'], ['returnFlow', 'flows'], ['stateFlow', 'flows'],
 ]);
-const conditional = new Set([
-  'reads', 'writes', 'creates', 'invalidates', 'consumes', 'acquires', 'releases', 'exclusive',
-  'atomic', 'emits', 'handles', 'trigger', 'authorizedBy', 'forbids', 'finally', 'waitsFor', 'compensates',
-]);
-
-export function predicate({ kind, args }: Rule): unknown {
-  if (['requires', 'ensures', 'invariant'].includes(kind)) return args[0];
-  const i = optionPositions.get(kind);
-  if (i !== undefined) return args[i + 1] === undefined ? args[i]?.when : args[i + 1];
-  if (conditional.has(kind)) return args[1];
-}
-
 export const hasBranches = (rule: Rule) => !['ensures', 'invariant'].includes(rule.kind);
 export const outcomeId = (operation: string, type: string) => operation + ' -> ' + type;
 export const branchId = (rule: Rule, value: boolean) => rule.id + ' = ' + value;

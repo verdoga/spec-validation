@@ -47,7 +47,7 @@ async function fixture(t: TestContext) {
   return root;
 }
 
-test("CLI группирует только одинаковые ошибки одного объявления, JSON сохраняет все правила", async t => {
+test("CLI разделяет ошибки разных путей, определений и специализаций", async t => {
   const root = await fixture(t);
   await writeFile(join(root, "main.tsp"), `import "@spec-validation/contracts"; using Spec; namespace Pages;
 @invariant(#{and: #[#{exists: #{path:"self.unset"}}, #{exists: #{path:"self.other"}}]})
@@ -55,18 +55,24 @@ test("CLI группирует только одинаковые ошибки о
 model Page<T> { value:T; }
 alias Text = Page<string>;
 alias Flag = Page<boolean>;`);
-  const {diagnostics} = command(root, 1, "--stage", "check");
+  const {diagnostics, conditionGroups} = command(root, 1, "--stage", "check");
   assert.deepEqual(diagnostics.map(d => d.code), Array(6).fill("condition.path"));
   assert.equal(new Set(diagnostics.map(d => d.rule)).size, 4);
   assert.deepEqual(new Set(diagnostics.map(d => d.owner)), new Set(["Pages.Page<string>", "Pages.Page<boolean>"]));
+  assert.deepEqual(conditionGroups, diagnostics.map(({ conditionOrigin }, index) => ({
+    definition: conditionOrigin.definition, diagnosticIndices: [index],
+  })));
+  const api = await runValidation({ root, stage: "check" });
+  assert.deepEqual(api.conditionGroups, conditionGroups);
+  assert.deepEqual(api.diagnostics, diagnostics);
   const proc = spawnSync(process.execPath, [cli, "--root", root, "--stage", "check", "--format", "text"],
     {encoding:"utf8", timeout:30000});
   assert.equal(proc.status, 1);
   const lines = proc.stderr.trim().split("\n");
-  assert.equal(lines.length, 3);
-  for (const [number, name] of [[2, "unset"], [2, "other"], [3, "unset"]]) {
-    assert.ok(lines.some(s => s.includes("condition.path main.tsp:" + number + ":1 Неизвестный путь self." + name) &&
-      s.includes("Специализаций 2, пример — Pages.Page<")), proc.stderr);
+  assert.equal(lines.length, 12);
+  for (const [index, {conditionOrigin: {definition, use, expressionPath}, conditionPath, owner}] of diagnostics.entries()) {
+    assert.equal(lines[index * 2], `error condition.path main.tsp:${definition.line}:${definition.column} Неизвестный путь ${conditionPath.path}`);
+    assert.equal(lines[index * 2 + 1], `  Применение main.tsp:${use.line}:${use.column} (${expressionPath}) — ${owner}`);
   }
 });
 
@@ -201,7 +207,7 @@ test("отчёт различает пропущенную мутацию, ис�
   const broken = await runValidation({root, stage:"all"});
   assert.equal(broken.ok, false);
   assert.ok(broken.diagnostics.some(d => d.code === "INVALID_OUTCOME"));
-  assert.deepEqual(broken.mutations, {status:"not-evaluated"});
+  assert.deepEqual(broken.mutations, {status:"not-evaluated", reason:"scenario-error"});
 });
 
 test("параметры мутаций требуют корректного этапа, списка и лимита", async t => {

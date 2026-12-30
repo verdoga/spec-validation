@@ -11,7 +11,7 @@ export { unknown } from './expression-values.mjs';
 const reverse = { eq: 'eq', ne: 'ne', gt: 'lt', lt: 'gt', ge: 'le', le: 'ge' } as const;
 type Comparison = keyof typeof reverse;
 type Bound = string | number;
-type Restriction =
+export type Restriction =
   | { op: 'eq'; value: Primitive }
   | { op: 'ne'; value: Primitive }
   | { op: 'gt' | 'ge' | 'lt' | 'le'; value: Bound };
@@ -26,7 +26,7 @@ const unwrap = (x: unknown) => own(x, 'literal') && primitive(x.literal) ? x.lit
 const comparison = (name: string): name is Comparison => Object.hasOwn(reverse, name);
 const ordered = (x: Primitive): x is Bound => typeof x === 'string' || typeof x === 'number';
 
-function compatible(rules: Restriction[]) {
+export function compatibleComparisons(rules: Restriction[]) {
   let value: Primitive | undefined, lower: Bound | undefined, upper: Bound | undefined;
   let strictMin = false, strictMax = false;
   const excluded = new Set<Primitive>();
@@ -108,7 +108,7 @@ export function analyzeCondition(expr: unknown, options?: ExpressionOptions): In
     return impossible('Встретились условие и его отрицание');
   }
   for (const { label, rules } of limits.values()) {
-    if (!compatible(rules)) return impossible('Нет совместного значения для ' + label);
+    if (!compatibleComparisons(rules)) return impossible('Нет совместного значения для ' + label);
   }
   return [];
 }

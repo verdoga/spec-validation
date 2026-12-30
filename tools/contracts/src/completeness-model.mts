@@ -2,6 +2,7 @@ import type { DataFlowReport } from './dataflow.mjs';
 import type { Diagnostic } from './model.mjs';
 import type { ResourceReport } from './resources.mjs';
 import type { Scenario, ScenarioGraph } from './scenario-model.mjs';
+import type { TransitionOutcome } from './transition-outcomes.mjs';
 
 export interface CompletenessOptions {
   scenarios?: readonly Scenario[];
@@ -9,6 +10,7 @@ export interface CompletenessOptions {
   dataflow?: DataFlowReport;
   resources?: ResourceReport;
   diagnostics?: readonly Diagnostic[];
+  transitionOutcomes?: readonly TransitionOutcome[];
   skip?: readonly string[];
   specOnly?: boolean;
   checkError?: boolean;

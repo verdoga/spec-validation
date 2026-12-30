@@ -63,11 +63,14 @@ op run(quantity: int32): void;
 |---|---|
 | Ограничить входы и результаты | [`@requires`, `@ensures`, `@invariant`](../conditions/README.md) |
 | Задать допустимые изменения состояния | [`@protocol`, `@transition`](protocol.md) |
+| Разрешить или запретить исход из конкретного состояния | [`@outcome`](protocol.md#какие-исходы-возможны-из-состояния) |
 | Проверить изменение данных или их сохранность при отказе | [`@snapshot`, `@atomic`](snapshots.md) |
+| Проверить сбои до и после фиксации, откат и восстановление | [`@recoveryPlan`](recovery.md) |
 | Проверить значение модели, свойства или параметра | [`@invariant`](invariants.md), [наследование и выбор полей](owners.md), [пересечения](intersections.md) |
 | Указать, кто, кого и когда вызывает | [`@call`, `@forbids`](calls.md), [кратность и `forEach`](iterations.md) |
 | Проверить порядок разных действий, остановку, паузу и журнал | [Общий план `sequence`](sequence.md) |
 | Проследить происхождение данных | [`@flow`, `@derive`](calls.md), [`@inputFlow`, `@returnFlow`](parent-flow.md) |
+| Проследить передачу через снимок между вызовами | [`@stateFlow`](state-flow.md) |
 | Описать ресурсы, события, сроки и параллельность | [Дополнительные связи](effects.md) |
 | Обосновать исключение из оценки | [`@formalizationException`](formalization.md) |
 

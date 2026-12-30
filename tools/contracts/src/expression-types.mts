@@ -207,12 +207,12 @@ export const projectionKey = (selector: string, outcome?: string) =>
 // схемы отдельно передаём шаблон, где * отличает любой элемент от первого.
 export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: ((path: string) => void) | undefined,
     { skipPath, variantPath, discriminatorPaths }: Pick<ExpressionOptions, 'skipPath' | 'variantPath' | 'discriminatorPaths'>,
-    mode?: 'kinds') {
+    mode?: 'kinds', expressionPath?: () => string) {
   // Одинаковый путь в разных операциях может иметь разные типы.
   const caches = new Map<string | undefined, Map<string, ExpressionInfo>>();
   const inactiveCaches = new Map<string | undefined, Map<string, ExpressionInfo>>();
   function read(path: string, optional: boolean, selector: string, outcome?: string, guards?: PathGuard[], event?: string) {
-    const value = resolvePath?.(path, optional ? 'kinds' : undefined, selector, outcome, guards, event);
+    const value = resolvePath?.(path, optional ? 'kinds' : undefined, selector, outcome, guards, event, expressionPath?.());
     return resolved(optional && Array.isArray(value) && value.length === 1 ? value[0] : value);
   }
   // Уточнения относятся к префиксам исходного пути даже после let,

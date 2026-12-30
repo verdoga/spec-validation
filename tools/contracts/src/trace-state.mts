@@ -117,11 +117,15 @@ export function traceState(ir: Spec, index: TypeIndex, stop: Stop, checkValue: V
     ctx.new = view(tree, instances, call.keys, ctx.index + 1, call.snapshot?.next);
   }
 
-  function current(call: Call, name: string) {
+  function current(call: Call, name: string, rule?: Rule) {
     const protocol = protocols.get(name);
     if (!protocol) stop('UNKNOWN_PROTOCOL', 'Протокол не зарегистрирован ' + name, call.step);
     const { scope } = protocol;
-    if (protocol.multiple) return at(instances, protocol, call.keys?.get(protocol.scope));
+    if (protocol.multiple) {
+      const token = call.keys?.get(protocol.scope);
+      if (token === undefined) stop('CONDITION_UNKNOWN', 'Нет однозначного значения ключа ' + protocol.scope, call.step, rule);
+      return at(instances, protocol, token);
+    }
     if (scope) {
       const fields = call.op.parameters.filter(p => p.type === scope && Object.hasOwn(call.context.arg, p.name));
       if (fields.length > 1) stop('CONDITION_UNKNOWN', 'Неоднозначный ключ ' + scope, call.step);

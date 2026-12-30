@@ -39,6 +39,10 @@ function timeout(report: ValidationReport, stage: string, phase: string) {
   assert.deepEqual(diagnostic, {severity:"error", code:"TIMEOUT", stage, phase, timeoutSeconds:1});
   assert.ok(message.includes(phase) && message.includes("1 с"), message);
   assert.equal(report.coverage.status, "not-evaluated");
+  const omission = report.summary?.omissions?.find(item => item.reason === "timeout");
+  assert.equal(omission?.phase, phase);
+  assert.equal(omission?.timeoutSeconds, 1);
+  assert.deepEqual(omission?.diagnosticIndices, [0]);
 }
 
 test("секунды, имена, повторы и совместные фазы проверяются до запуска", async () => {
@@ -151,6 +155,8 @@ test("отдельный экспорт графа прерывается по �
   const proc = command(root, ["--stage=structural", "--format=text", "--timeout=graphs=30",
     "--timeout=structural=1"], 1);
   assert.match(proc.stdout, /^FAIL structural/);
+  assert.match(proc.stdout, /compile — not-evaluated, report-unavailable/);
+  assert.match(proc.stdout, /\(timeout, фаза graphs, 1 с\) — graphs/);
   assert.match(proc.stderr, /error TIMEOUT .*graphs.*1 с/);
   assert.doesNotMatch(proc.stderr, /SPEC_VALIDATION_PHASE/);
 });

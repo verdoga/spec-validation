@@ -12,6 +12,7 @@ type Check = Decoded | Rejected;
 export type NormalizationMemo = Map<string, Map<unknown, Check>>;
 export type Normalized = Omit<Decoded, 'ambiguity'> | Rejected;
 export type TypeIndex = ReturnType<typeof typeIndex>;
+export type ResultValueKind = 'number' | 'string' | 'boolean' | 'null' | 'array' | 'object' | 'opaque';
 
 export interface Binding {
   type: string;
@@ -172,6 +173,30 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     return unions.get(type)!;
   }
   const variants = (type: string) => union(type).leaves;
+
+  const valueKinds = new Map<string, ResultValueKind | undefined>();
+  function valueKind(type: string): ResultValueKind | undefined {
+    const chain = new Set<string>();
+    while (!valueKinds.has(type) && !chain.has(type)) {
+      chain.add(type);
+      const def = types.get(type), name = baseName(type);
+      if (def?.kind !== 'Scalar' || !def.base || builtins.has(name)) break;
+      type = def.base;
+    }
+    const def = types.get(type), name = baseName(type);
+    let kind = valueKinds.get(type);
+    if (!valueKinds.has(type)) {
+      if (name === 'null') kind = 'null';
+      else if (name === 'true' || name === 'false' || name === 'boolean') kind = 'boolean';
+      else if (name.startsWith('"') && literal(name) || name === 'string' || dates.has(name)) kind = 'string';
+      else if (literal(name) || integer.has(name) || numerics.has(name)) kind = 'number';
+      else if (def?.kind === 'Model' || def?.kind === 'Record') kind = 'object';
+      else if (def?.kind === 'Tuple' || def?.kind === 'Array' || arrayType(name)) kind = 'array';
+      else if (def?.kind === 'Scalar' && !def.base && !builtins.has(name)) kind = 'opaque';
+    }
+    for (const id of chain) valueKinds.set(id, kind);
+    return kind;
+  }
 
   // Передать объединение целиком можно только при совместимости всех
   // вариантов. Пустое объединение или цикл без листьев не даёт значения.
@@ -459,5 +484,5 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     if (record.alternatives?.length && record.alternatives.every(id => accepts(expected, id))) return expected;
   }
 
-  return { known, accepts, normalize, mismatch, project, flowTypes, referenceType, assignable, types, variants, properties };
+  return { known, accepts, normalize, mismatch, project, flowTypes, referenceType, assignable, types, variants, properties, valueKind };
 }

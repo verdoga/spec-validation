@@ -85,6 +85,8 @@ interface EdgeAttributes extends Located {
   argument?: string;
   field?: string;
   parameter?: string;
+  reference?: string;
+  slot?: string;
   result?: string;
   returnCount?: number;
   limit?: number;

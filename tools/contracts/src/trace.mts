@@ -8,7 +8,10 @@ import { registerCall, variables } from './trace-children.mjs';
 import { argumentReference, returnEdges, returnReferences } from './trace-references.mjs';
 import { protocolIndex, traceState } from './trace-state.mjs';
 import { snapshotEdges, violationTarget } from './trace-snapshots.mjs';
+import { stateFlowEdges, stateFlowFailures, verifyStateFlows } from './state-flow-trace.mjs';
+import { recoveryTrace } from './recovery-trace.mjs';
 import { protocolOf } from './termination.mjs';
+import { outcomePolicy } from './transition-outcomes.mjs';
 import { orderCache, type EvaluationContext, type OrderCache } from './expression-time.mjs';
 import { observeTiming, timingEdges, timingFailures, timingPolicy, verifyTiming } from './timing.mjs';
 import type { Numeric } from './exact.mjs';
@@ -58,7 +61,7 @@ class SimulationFailure extends Error {
 const rejectable = new Set([
   'PRECONDITION_FAILED', 'POSTCONDITION_FAILED', 'INVARIANT_FAILED',
   'TRANSITION_FORBIDDEN', 'CALL_FORBIDDEN', 'RESOURCE_REUSED', 'WAIT_REQUIRED',
-  ...timingFailures,
+  ...timingFailures, ...stateFlowFailures,
 ]);
 const isLiteral = (type: string) => /^(?:true|false|null|-?\d+(?:\.\d+)?|".*")$/.test(type);
 
@@ -281,7 +284,8 @@ function transitions(call: Call, states: States, test: TestRule, hit: Hit, stop:
   }
 }
 
-function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status: SimulationStatus) {
+function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status: SimulationStatus,
+    stateFlows?: ReturnType<typeof verifyStateFlows>) {
   prepareGraph(graph);
   graph.addNode(item.id, { kind: 'scenario', name: item.name, status, source: item.source });
   const edge: AddEdge = (from, kind, to, attrs = {}) =>
@@ -335,6 +339,7 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
   }
   for (const call of calls) snapshotEdges(call, confirmed, edge, key, graph);
   returnEdges(calls, confirmed, edge, key);
+  if (confirmed) stateFlowEdges(stateFlows, edge, key);
 }
 
 // Каждая проверка создаёт собственное состояние. replay не изменяет item, IR или проект.
@@ -345,11 +350,12 @@ export function simulate(ir: Spec, item: Scenario, graph: ScenarioGraph = contra
 
 function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Scenario, graph: G,
     observations?: Trace[], change?: Replay, observeInvalid = false,
-    resource?: (rule: Rule, call: Call) => void): ScenarioResult<G> {
+    resource?: (rule: Rule, call: Call) => void, complete = true): ScenarioResult<G> {
   const { ir, index, catalog, invariants } = runtime;
   const diagnostics: Diagnostic[] = [], checked = new Set<Call>();
   let status: SimulationStatus = 'passed', hits = emptyHits(), calls: Call[] = [];
   let trace: CallContext[] | undefined, afterTrace: CallContext[] | undefined, rejection: Rejection | undefined;
+  let stateFlows: ReturnType<typeof verifyStateFlows>;
   const pending: [Rule, Call][] = [], emptyIterations = new Set<string>();
   const hit: Hit = (metric, id) => hits[metric].push(id);
   const lastStep = item.steps.at(-1);
@@ -433,7 +439,7 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
   if (target && before?.some(s => s.action === 'call')) {
     const prefix = execute(runtime, { ...item,
       steps: before.filter(s => s.action !== 'snapshot' || s.alias !== target.alias) },
-      undefined, undefined, change, false, resource);
+      undefined, undefined, change, false, resource, false);
     if (prefix.scenario.status !== 'passed') {
       const scenario = { ...item, status: prefix.scenario.status, hits: emptyHits() };
       if (graph) graphTrace(graph, item, [], scenario.status);
@@ -466,6 +472,15 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
           stop('INVARIANT_FAILED', 'Нарушен инвариант до вызова ' + r.id, step, r);
         }
       }
+      for (const r of current.rules) {
+        const policy = outcomePolicy(r);
+        if (policy?.mode !== 'forbidden' || policy.outcome !== current.type) continue;
+        const protocol = protocolOf(policy.state);
+        if (states.current(current, protocol, r) === policy.state) {
+          stop('OUTCOME_FORBIDDEN', 'Исход ' + policy.outcome + ' запрещён из ' + policy.state, step, r,
+            { operation: current.op.id, protocol, state: policy.state, value: policy.outcome });
+        }
+      }
       transitions(current, states, test, hit, stop, change);
       states.end(current);
       if (step.expected || current.snapshot || current.timing) checked.add(current);
@@ -477,7 +492,7 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
       if (!test(r, call)) stop(r.kind === 'requires' ? 'PRECONDITION_FAILED' : 'INVARIANT_FAILED',
         'Условие не выполнено ' + r.id, call.step, r);
     }
-    const consumed = new Set<string>(), previous = new Set<string>();
+    const consumed = new Set<string>(), previous = new Set<string>(), recovery = recoveryTrace(item.steps, index, stop);
     for (const call of calls) {
       for (const rule of call.rules) {
         if (rule.kind === 'ensures' && !test(rule, call, 'new')) {
@@ -489,10 +504,11 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
       }
       checkTiming(call);
       // В отрицательном сценарии учитываем только уже проверенный префикс.
-      verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations,
+      verifyRelations({ call, previous, consumed, test, hit, stop, index, emptyIterations, recovery,
         resource: target ? undefined : resource });
       previous.add(call.op.id);
     }
+    stateFlows = verifyStateFlows(calls, item, index, (rule, call) => test(rule, call, 'new'), hit, stop, complete && !expected);
     if (expected) stop('VIOLATION_MISSING', 'Не получено нарушение ' + expected.code, expected);
     for (const c of calls) if (!c.parent && !checked.has(c)) {
       stop('UNCHECKED_CALL', 'Нет проверки вызова ' + c.step.alias, c.step);
@@ -512,7 +528,7 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
         branches: hits.branches.filter(id => id === outcome.rule + ' = false') };
     }
   }
-  if (graph) graphTrace(graph, item, calls, status);
+  if (graph) graphTrace(graph, item, calls, status, stateFlows);
   const { rejection: previousRejection, ...input } = item;
   const scenario: EvaluatedScenario = { ...input, status, hits, ...(rejection && { rejection }) };
   if (observations && (status === 'passed' || status === 'negative' || observeInvalid && status === 'invalid')) {

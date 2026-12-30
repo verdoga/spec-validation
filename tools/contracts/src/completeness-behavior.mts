@@ -2,6 +2,7 @@ import { details, metric, section, type CompletenessGap } from './completeness-m
 import { applicable } from './formalization.mjs';
 import type { Diagnostic, Rule, Spec } from './model.mjs';
 import type { ResourceReport } from './resources.mjs';
+import type { TransitionOutcome } from './transition-outcomes.mjs';
 
 type Details = ReturnType<typeof details>;
 
@@ -58,16 +59,16 @@ function resourceMetric(ir: Spec, report: ResourceReport | undefined, output: De
   return metric(contexts.size, contexts.size - missing.size - unchecked, 'no-resource-context', partial, unchecked);
 }
 
-interface Branch { rule: Rule; outcomes: Set<string> }
+interface Branch { rule: Rule; outcomes: Set<string>; findings: Map<string, TransitionOutcome> }
 
 export function behaviorCompleteness(ir: Spec, diagnostics: readonly Diagnostic[], resources: ResourceReport | undefined,
-    traces: boolean, gaps: CompletenessGap[]) {
+    traces: boolean, gaps: CompletenessGap[], transitionOutcomes: readonly TransitionOutcome[]) {
   const output = details(gaps), evidence = new Set<string>(), annotated = new Map<string, Rule>();
   const conflicts = new Set<string>(), invalid = new Map<string, Diagnostic>(), blocked = new Map<string, Diagnostic>();
   for (const d of diagnostics) {
     if (!d.rule || d.severity !== 'error') continue;
     if (d.code === 'condition.contradiction') conflicts.add(d.rule);
-    else if (d.code.startsWith('condition.') || d.code.startsWith('flow.') || d.code === 'call.callee') {
+    else if (d.code.startsWith('condition.') || d.code.startsWith('flow.') || d.code.startsWith('outcome.') || d.code === 'call.callee') {
       if (!invalid.has(d.rule)) invalid.set(d.rule, d);
     }
   }
@@ -75,6 +76,12 @@ export function behaviorCompleteness(ir: Spec, diagnostics: readonly Diagnostic[
   const states = new Map<string, Rule>(), declared = new Set<string>();
   const signatures = new Map(ir.operations.map(op => [op.id, new Set(op.returns)]));
   const branches = new Map<string, Map<string, Branch>>();
+  function branch(owner: string, state: string, rule: Rule) {
+    if (!branches.has(owner)) branches.set(owner, new Map());
+    const groups = branches.get(owner)!;
+    if (!groups.has(state)) groups.set(state, { rule, outcomes: new Set(), findings: new Map() });
+    return groups.get(state)!;
+  }
   for (const rule of ir.rules) {
     if (rule.kind !== 'protocol') continue;
     for (const state of types.get(rule.owner)?.members ?? []) states.set(state, rule);
@@ -98,10 +105,14 @@ export function behaviorCompleteness(ir: Spec, diagnostics: readonly Diagnostic[
     const [from, to, outcome] = args;
     if (!states.has(from) || states.get(from) !== states.get(to) || !signature.has(outcome)) continue;
     declared.add(from);
-    if (!branches.has(owner)) branches.set(owner, new Map());
-    const groups = branches.get(owner)!;
-    if (!groups.has(from)) groups.set(from, { rule, outcomes: new Set() });
-    groups.get(from)!.outcomes.add(outcome);
+    branch(owner, from, rule).outcomes.add(outcome);
+  }
+  if (transitionOutcomes.length) {
+    const rules = new Map(ir.rules.map(rule => [rule.id, rule]));
+    for (const row of transitionOutcomes) {
+      const rule = rules.get(row.rule);
+      if (row.applicable && rule) branch(row.operation, row.state, rule).findings.set(row.outcome, row);
+    }
   }
   for (const op of ir.operations) if (!evidence.has(op.id)) {
     const first = annotated.get(op.id), problem = blocked.get(op.id);
@@ -118,10 +129,19 @@ export function behaviorCompleteness(ir: Spec, diagnostics: readonly Diagnostic[
   for (const [owner, groups] of branches) {
     const signature = signatures.get(owner)!;
     for (const [state, branch] of groups) {
-      total += signature.size;
-      checked += branch.outcomes.size;
-      if (output.limited || signature.size === branch.outcomes.size) continue;
-      for (const outcome of signature) if (!branch.outcomes.has(outcome)) {
+      let expected = signature.size, present = branch.outcomes.size;
+      for (const [name, finding] of branch.findings) {
+        const before = branch.outcomes.has(name);
+        if (finding.status === 'forbidden') expected--;
+        if (before && !finding.transition) present--;
+        if (!before && finding.transition) present++;
+      }
+      total += expected;
+      checked += present;
+      if (output.limited || expected === present) continue;
+      for (const outcome of signature) {
+        const finding = branch.findings.get(outcome);
+        if (finding ? finding.status === 'forbidden' || finding.transition : branch.outcomes.has(outcome)) continue;
         output.add({ graph: 'behavior', check: 'outcomes', owner, state, outcome, rule: branch.rule.id,
           reason: 'no-transition', source: branch.rule.source,
           message: 'Нет перехода из ' + state + ' для ' + owner + ' с исходом ' + outcome });

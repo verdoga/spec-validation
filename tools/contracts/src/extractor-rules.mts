@@ -1,7 +1,10 @@
 import * as tsp from "@typespec/compiler";
 import { SyntaxKind, type IdentifierNode, type MemberExpressionNode, type Node } from "@typespec/compiler/ast";
 import { ruleKey, type CapturedRule } from "./decorators.mjs";
+import { conditionSources } from "./extractor-conditions.mjs";
 import { relatedDeclaration, TypeLimit, typeName, type SourceOf } from "./extractor-typespec.mjs";
+import { optionPositions, predicatePosition } from "./rule-predicate.mjs";
+import { timingPolicy } from "./timing.mjs";
 import type { FormalizationException, Rule, RuleSubject, Spec } from "./model.mjs";
 
 interface Context {
@@ -33,9 +36,8 @@ function literal(value: number | tsp.Numeric | null) {
   return value;
 }
 
-const optionIndex: Partial<Record<CapturedRule["kind"], number>> = {
-  protocol: 2, call: 2, transition: 3, flow: 4, derive: 5, inputFlow: 3, returnFlow: 3,
-};
+const optionIndex = (kind: CapturedRule["kind"]) => kind === "protocol" ? 2 : optionPositions.get(kind);
+
 function normalize({kind, args}: CapturedRule, reference: Context["reference"]): Argument[] {
   // Число узлов считаем с повторами. Модель, вложенная в два поля на
   // каждом уровне, даёт экспоненциальный JSON даже при малой глубине.
@@ -102,7 +104,7 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]):
   }
 
   return args.map((arg, i) => {
-    if (i === optionIndex[kind]) return convert(arg, true);
+    if (i === optionIndex(kind)) return convert(arg, true);
     if (isType(arg)) return reference(arg);
     return convert(arg);
   });
@@ -111,6 +113,7 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]):
 export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
   const { owners, opNames, parameterTypes, reach, visit, source, reference, typeArguments, edge } = context;
   const captured: Map<tsp.Type, CapturedRule[]> = program.stateMap(ruleKey);
+  const origins = conditionSources(program, source);
   // Компилятор выполняет декораторы и на промежуточных копиях, и на
   // внешнем шаблоне с незавершённым аргументом внутри другого шаблона.
   // В сигнатурах, объявлениях и псевдонимах ищем достижимые типы. При
@@ -122,7 +125,7 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
       reach(type.returnType);
       for (const {kind, args} of captured.get(type) ?? []) {
         for (const [i, arg] of args.entries()) {
-          if (i === optionIndex[kind] || !isType(arg)) continue;
+          if (i === optionIndex(kind) || !isType(arg)) continue;
           if (reach(arg)) visit(arg);
         }
       }
@@ -300,8 +303,17 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
           }
         }
         const id = owner + "@" + record.kind + ":" + loc.file + ":" + loc.line + ":" + loc.column;
-        if (!rules.has(id)) rules.set(id, {id, owner, kind: record.kind, args, source: loc,
-          ...(subject && record.kind === "invariant" && {subject})});
+        if (!rules.has(id)) {
+          const position = timingPolicy(record.kind) ? [0] as const : predicatePosition(record.kind, args);
+          const [i, member] = position ?? [];
+          const argument = i === undefined ? undefined : args[i];
+          const condition = member === undefined ? argument : object(argument) ? argument[member] : undefined;
+          const root = condition === undefined || i === undefined ? undefined
+            : origins.collect(record.node.arguments?.[i], member !== undefined);
+          rules.set(id, {id, owner, kind: record.kind, args, source: loc,
+            ...(root !== undefined && {conditionSource: {root, ...(member !== undefined && {member})}}),
+            ...(subject && record.kind === "invariant" && {subject})});
+        }
       } catch (error) {
         if (error instanceof TypeLimit) {
           error.node ??= record.node;
@@ -313,6 +325,7 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
     }
   }
   ir.formalizationExceptions = [...exceptions.values()];
+  if (origins.sources.length) ir.conditionSources = origins.sources;
   ir.rules = [...rules.values()].sort((a,b) => a.source.file.localeCompare(b.source.file) ||
     a.source.line - b.source.line || a.source.column - b.source.column);
 }

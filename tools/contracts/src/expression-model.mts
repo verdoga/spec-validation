@@ -64,7 +64,7 @@ export interface ExpressionInfo {
 
 export type SkipPath = (path: string, selector: string) => boolean;
 export type ResolvePath = (path: string, mode?: PathMode, selector?: string, outcome?: string,
-  guards?: PathGuard[], event?: string) => string | string[] | boolean | undefined;
+  guards?: PathGuard[], event?: string, expressionPath?: string) => string | string[] | boolean | undefined;
 export type ExpressionFailure = (message: string, code?: string) => ExpressionInfo;
 
 export interface ExpressionOptions {

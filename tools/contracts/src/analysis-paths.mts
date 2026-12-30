@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { restrictVariants } from './expression-types.mjs';
 import { sitePath } from './iterations.mjs';
 import type { PathGuard, PathMode } from './expression-model.mjs';
@@ -10,6 +11,11 @@ interface Context {
   snapshots: ReadonlyMap<string, Rule>;
   call(owner: string, site: string): Rule | undefined;
   report: ReportRule;
+}
+
+interface ProjectionFailure {
+  depth: number;
+  types: Set<string>;
 }
 
 export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, protocols, snapshots, call, report }: Context) {
@@ -31,7 +37,8 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
     return 'dynamic';
   };
   const projection = { base, properties, accepts, types };
-  function project(type: string, parts: string[], mode: PathMode, guards?: PathGuard[]): string[] {
+  function project(type: string, parts: string[], mode: PathMode, guards?: PathGuard[],
+      failure?: ProjectionFailure): string[] {
     let current = new Set([type]);
     // Каждую пару (тип, позиция в пути) посещаем один раз. Варианты
     // объединения могут иметь общие подтипы или циклические ссылки.
@@ -49,15 +56,22 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
         if (restricted?.length && !restrictVariants(current, id, t, mode, restricted, projection)) continue;
         if (part === undefined) {
           next.add(mode === 'probe' ? id : mode === 'record' && t?.kind === 'Record' ? 'record' : base(id));
-        } else if (t?.kind === 'Tuple') {
-          if (part === '*') {
+        } else {
+          if (t?.kind === 'Tuple' && part === '*') {
             if (!t.elements.length) return ['dynamic'];
             for (const element of t.elements) next.add(element);
-          } else if (index && Number(part) < t.elements.length) next.add(t.elements[Number(part)]);
-        } else {
-          const field = properties(id).get(part);
-          if (field) next.add(field.type);
-          else if (t?.element && (t.kind === 'Record' || index || part === '*')) next.add(t.element);
+            continue;
+          }
+          const target = t?.kind === 'Tuple' ? index ? t.elements[Number(part)] : undefined :
+            properties(id).get(part)?.type ?? (t?.kind === 'Record' || index || part === '*' ? t?.element : undefined);
+          if (target !== undefined) next.add(target);
+          else if (failure && i >= failure.depth) {
+            if (i > failure.depth) {
+              failure.depth = i;
+              failure.types.clear();
+            }
+            failure.types.add(id);
+          }
         }
       }
       current = next;
@@ -65,10 +79,18 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
     return [...current];
   }
   function checkPath(rule: Rule, path: string, mode: PathMode, selector = path, outcome?: string, guards?: PathGuard[],
-      owner = rule.owner) {
+      owner = rule.owner, expressionPath?: string) {
+    const failure: ProjectionFailure | undefined = expressionPath !== undefined && mode === undefined
+      ? { depth: -1, types: new Set() } : undefined;
     const invalid = () => {
       if (mode === 'probe') return;
-      report(rule, 'condition.path', 'Неизвестный путь ' + path);
+      // Другие результаты операции могут отсеяться раньше. Для сравнения
+      // причин нужны типы, дошедшие до самого глубокого ошибочного сегмента.
+      const context = failure?.types.size ? createHash('sha256')
+        .update(JSON.stringify([failure.depth, [...failure.types].sort()])).digest('hex') : undefined;
+      report(rule, 'condition.path', 'Неизвестный путь ' + path, 'error', {
+        expressionPath, conditionPath: { path, selector, ...(context !== undefined && { context }) },
+      });
       return 'dynamic';
     };
     let op = ops.get(owner);
@@ -103,15 +125,16 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
     }
     let candidates;
     if (dataPath) {
-      candidates = project(dataPath.args[0], parts.slice(1), mode, guards);
+      candidates = project(dataPath.args[0], parts.slice(1), mode, guards, failure);
     } else if (root === 'self' && rule.subject) {
-      candidates = project(rule.subject.type, parts, mode, guards);
+      candidates = project(rule.subject.type, parts, mode, guards, failure);
     } else if (root === 'arg') {
       if (!parts.length) return 'object';
       const p = op?.parameters.find(p => p.name === parts[0]);
-      candidates = p ? project(p.type, parts.slice(1), mode, guards) : [];
+      candidates = p ? project(p.type, parts.slice(1), mode, guards, failure) : [];
     } else if (root === 'result') {
-      candidates = op?.returns.flatMap(t => outcome === undefined || outcome === t ? project(t, parts, mode, guards) : []) ?? [];
+      candidates = op?.returns.flatMap(t => outcome === undefined || outcome === t
+        ? project(t, parts, mode, guards, failure) : []) ?? [];
     } else return 'dynamic';
     if (mode === 'probe') return candidates;
     if (mode === 'kinds') return [...new Set(candidates)];

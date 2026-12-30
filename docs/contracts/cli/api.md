@@ -65,7 +65,8 @@ console.log(data.order, data.size);
 |---|---|
 | `await compileSpec({root, entries})` | [Модель](../decorators/structure.md) и структурный граф. В `entries` нужны конкретные файлы |
 | `analyzeSpec(ir)` | `diagnostics`, `metrics`, графы `data`, `behavior` |
-| `analyzeFormalization(ir, diagnostics)` | [Полнота формализации](formalization.md). Передайте диагностику `analyzeSpec` для исключения ошибочных правил |
+| `groupConditionDiagnostics(diagnostics)` | [Группы ошибок условий](report.md), ссылающиеся по индексам на переданные диагностики. В `runValidation` эти группы уже доступны в поле `conditionGroups` |
+| `analyzeFormalization(ir, diagnostics)` | [Полнота формализации и матрица свидетельств](formalization.md). Передайте диагностику `analyzeSpec` для исключения ошибочных правил |
 | `importGraph(data)` | Направленный мультиграф из [экспорта отчёта](../graphs/README.md). Передайте один граф, например `report.graphs.data` |
 | `graphMetrics(graph)` | Размеры и показатели структуры графа |
 | `parseFeature(content, file)` | Сценарии и диагностика одного текста |

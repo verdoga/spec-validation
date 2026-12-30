@@ -27,8 +27,11 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage a
 |---|---|
 | Подключить `Spec` к проекту | [Декораторы TypeSpec](decorators/README.md) |
 | Задать ограничения на входы и результаты | [Формальные условия и выражения](conditions/README.md) |
+| Задать переходы и допустимые исходы из состояния | [`@transition`](decorators/protocol.md) и [`@outcome`](decorators/protocol.md#какие-исходы-возможны-из-состояния) |
+| Проверить происхождение данных, переданных через снимок | [`@stateFlow`](decorators/state-flow.md) |
+| Проверить публикацию, откат и восстановление при сбое | [`@recoveryPlan`](decorators/recovery.md) |
 | Проверить повторы, остановку и сверку с журналом | [`forEach` и `stopOn`](decorators/iterations.md), [общий план `sequence`](decorators/sequence.md) |
-| Проверить наличие правил у операций | [Формализация](cli/formalization.md) и [обоснованные исключения](decorators/formalization.md) |
+| Проверить наличие правил у операций | [Формализация](cli/formalization.md), [матрица свидетельств](cli/formalization.md#свидетельства-по-операциям) и [обоснованные исключения](decorators/formalization.md) |
 | Найти пробелы в проверках структуры, данных и поведения | [Полнота проверок](design/completeness.md) |
 | Объяснить связи между типами, действиями и данными | [Графы и диагностика](graphs/README.md) |
 | Проследить передачу значений и изменения состояния | [Потоки данных](design/dataflow.md), [ресурсы](design/resources.md) и [журнал состояний](design/system.md) |
@@ -40,6 +43,6 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage a
 
 - [Команды](cli/README.md), [этапы проверки](cli/stages.md), [строгая проверка](cli/strong.md) и [отключения](cli/skips.md).
 - [Общий валидатор](cli/validator.md), [набор JSON](cli/suite.md) и [API Node.js](cli/api.md).
-- [Отчёт и пороги](cli/report.md), [подготовка модели](cli/cache.md) и [тайм-ауты](cli/timeouts.md).
+- [Заключение и сводка проверки](cli/summary.md), [отчёт и пороги](cli/report.md), [подготовка модели](cli/cache.md) и [тайм-ауты](cli/timeouts.md).
 
 [К началу](../../README.md)

@@ -86,9 +86,10 @@ test('check разделяет охраны снимка и находит пе�
     .replace('[level, "normal"]', '[level, "low"]'));
   assert.deepEqual(broken.diagnostics.map(d => [d.owner, d.code, d.severity]), [
     ['Sensor.switchOn', 'transition.overlap', 'warning'],
-    ['Sensor.classify', 'transition.overlap', 'error'],
+    ['Sensor.classify', 'transition.overlap', 'warning'],
   ]);
-  assert.equal(broken.ok, false);
+  assert.ok(broken.diagnostics.every(d => d.transitionOverlap.status === 'unknown'));
+  assert.equal(broken.ok, true);
 });
 
 test('пределы проверки составных охран не доказывают несовместимость', () => {

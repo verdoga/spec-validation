@@ -2,9 +2,12 @@ import { evaluateCondition, validateExpression } from './conditions.mjs';
 import { predicate } from './coverage.mjs';
 import { inspect } from './expression-check.mjs';
 import { possibleAnswers } from './formalization-conditions.mjs';
+import { operationFormalization, type OperationFormalization, type FormalizationRuleStatus } from './formalization-matrix.mjs';
 import { orderOps } from './expression-operators.mjs';
+import { outcomeTypeTests } from './outcome-conditions.mjs';
 import { timingPolicy } from './timing.mjs';
-import type { Diagnostic, FormalizationException, Rule, SourceLocation, Spec, SpecType } from './model.mjs';
+import { typeIndex } from './trace-types.mjs';
+import type { Diagnostic, FormalizationException, Parameter, Rule, SourceLocation, Spec, SpecType } from './model.mjs';
 
 type MissingReason = 'no-invariant' | 'no-checkable-rule' | 'no-rule';
 interface Item { id: string; source?: SourceLocation }
@@ -28,11 +31,13 @@ export interface FormalizationReport {
   operations: FormalizationSection;
   models: FormalizationSection;
   properties: FormalizationSection;
+  matrix: OperationFormalization[];
 }
 
 // Только отношения с проверкой на трассе. Новый маркер или заявленный
 // эффект не создаёт обязательства автоматически.
-const relations = new Set(['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow', 'forbids', 'finally', 'waitsFor', 'consumes']);
+const relations = new Set(['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow', 'stateFlow', 'recoveryPlan',
+  'forbids', 'finally', 'waitsFor', 'consumes']);
 const assertions = new Set(['requires', 'ensures', 'invariant']);
 
 function usesTrace(expr: unknown) {
@@ -51,18 +56,18 @@ function usesTrace(expr: unknown) {
 export function behavioralRule(rule: Rule) {
   // Числовая запись допускает старые сценарии без проверки измерений.
   if (timingPolicy(rule.kind)) return typeof rule.args[0] !== 'number';
-  return relations.has(rule.kind) || assertions.has(rule.kind);
+  return relations.has(rule.kind) || assertions.has(rule.kind) || rule.kind === 'outcome';
 }
 
-function applicability(rule: Rule, countFalseAssertion: boolean) {
+function applicability(rule: Rule, countFalseAssertion: boolean, fixedTruths = new WeakMap<object, boolean | null>()) {
   if (!behavioralRule(rule)) return 'inapplicable';
+  if (rule.kind === 'outcome') return rule.args[2] === 'forbidden' ? 'applicable' : 'inapplicable';
   if (timingPolicy(rule.kind)) {
     return validateExpression(rule.args[0]).some(d => d.code === 'condition.limit') ? 'unchecked' : 'applicable';
   }
   const relation = relations.has(rule.kind);
   const expr = predicate(rule);
   if (expr === undefined) return relation ? 'applicable' : 'inapplicable';
-  const fixedTruths = new WeakMap<object, boolean | null>();
   const { diagnostics: issues, paths } = inspect(expr, { valueOnly: !!rule.subject }, true, undefined, fixedTruths);
   if (issues.length) return issues.some(d => d.code === 'condition.limit') ? 'unchecked' : 'invalid';
   const value = evaluateCondition(expr);
@@ -134,12 +139,42 @@ export function analyzeFormalization(ir: Spec, diagnostics: readonly Diagnostic[
   const limitedBehavior = new Map<string, LimitedRule>(), limitedFields = new Map<string, LimitedRule>();
   const limitedInvariants = new Map<string, LimitedRule | undefined>();
   const rejected = new Map<string, Set<string>>();
+  let testResult: ReturnType<typeof outcomeTypeTests> | undefined;
+  const testOutcome: ReturnType<typeof outcomeTypeTests> = (...args) =>
+    (testResult ??= outcomeTypeTests(typeIndex(ir)))(...args);
+  const matrix = ir.operations.map(operation => operationFormalization(operation, types, ir.conditionSources, testOutcome));
+  const byOperation = new Map(matrix.map(entry => [entry.row.id, entry]));
+  const byParameter = new Map<string, { entry: typeof matrix[number]; parameter: Parameter }>();
+  for (const entry of matrix) for (const parameter of entry.row.inputs.parameters) {
+    byParameter.set(entry.row.id + '::parameters.' + parameter.name, { entry, parameter });
+  }
+  const snapshots = new Map<string, string>();
+  for (const rule of ir.rules) if (rule.kind === 'snapshot' && !ruleErrors(rule).length) {
+    snapshots.set(rule.owner, rule.args[0]);
+  }
   for (const rule of ir.rules) {
     const { id, owner, subject } = rule;
     annotated.add(owner);
-    if (!behavioralRule(rule) || !subject && behavior.has(owner)) continue;
+    const parameterEntry = subject?.kind === 'ModelProperty' ? byParameter.get(owner) : undefined;
+    const operation = subject ? parameterEntry?.entry : byOperation.get(owner);
+    const behavioral = behavioralRule(rule);
+    if (!operation && (!behavioral || !subject && behavior.has(owner))) continue;
     const problems = ruleErrors(rule), limits = problems.filter(d => d.code === 'condition.limit');
-    const status = limits.length ? 'unchecked' : applicability(rule, false);
+    const fixedTruths = new WeakMap<object, boolean | null>();
+    const status = limits.length ? 'unchecked' : applicability(rule, false, fixedTruths);
+    const conflict = impossible.get(owner);
+    if (operation) {
+      const checkedAtomic = rule.kind === 'atomic' && typeof rule.args[0] === 'string' && snapshots.get(owner) === rule.args[0] &&
+        operation.row.rejections.types.length > 0;
+      const ruleStatus: FormalizationRuleStatus = status === 'unchecked' ? 'unchecked'
+        : status === 'invalid' || problems.length || (behavioral || checkedAtomic) && conflict ? 'rejected'
+        : status === 'applicable' || checkedAtomic ? 'checkable'
+        : behavioral && !(rule.kind === 'outcome' && rule.args[2] === 'allowed') ? 'inapplicable' : 'declared';
+      const causes = problems.flatMap(d => d.id ? [d.id] : []);
+      const conflictCause = causes.length || ruleStatus !== 'rejected' ? undefined : conflict?.values().next().value;
+      operation.add(rule, ruleStatus, conflictCause ? [conflictCause] : causes, fixedTruths, parameterEntry?.parameter);
+    }
+    if (!behavioral || !subject && behavior.has(owner)) continue;
     if (status === 'unchecked') {
       const dependsOn = limits.flatMap(d => d.id === undefined ? [] : [d.id]);
       const limited = { rule: id, reason: 'condition.limit', ...(dependsOn.length && { dependsOn }) } as const;
@@ -151,7 +186,6 @@ export function analyzeFormalization(ir: Spec, diagnostics: readonly Diagnostic[
       continue;
     }
     if (status === 'inapplicable') continue;
-    const conflict = impossible.get(owner);
     if (status === 'invalid' || problems.length || conflict) {
       if (!subject) {
         if (!rejected.has(owner)) rejected.set(owner, new Set());
@@ -205,5 +239,5 @@ export function analyzeFormalization(ir: Spec, diagnostics: readonly Diagnostic[
     }
   }
   return { status: 'evaluated', operations: summarize(operations),
-    models: summarize(models), properties: summarize(properties) };
+    models: summarize(models), properties: summarize(properties), matrix: matrix.map(entry => entry.row) };
 }

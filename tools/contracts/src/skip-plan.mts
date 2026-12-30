@@ -1,3 +1,5 @@
+import type { ValidationOmission } from "./validation-omissions.mjs";
+
 /** Общий каталог API и обоих CLI. Для справки и проверки флагов загрузка TypeSpec не нужна. */
 const descriptions = {
   strong: "Обычный режим all без строгих порогов и неявного требования формализации",
@@ -92,9 +94,17 @@ export function validationMode(options: ModeOptions, skip = buildSkipPlan(option
 }
 
 /** Зависимые пропуски с общей причиной печатаем одной строкой в обоих CLI. */
-export function* skipLines(report: {skipped?: readonly string[]; skipReasons?: Readonly<Record<string, string>>}) {
+export function* skipLines(report: {skipped?: readonly string[]; skipReasons?: Readonly<Record<string, string>>},
+    omissions: readonly ValidationOmission[] = []) {
   const groups = Map.groupBy(report.skipped ?? [], key => report.skipReasons?.[key]);
+  const additional = new Map<string, string[]>();
+  for (const {kind, reason, sections} of omissions) if (kind === "dependent-skip") {
+    const nested = sections.filter(section => !report.skipReasons?.[section]);
+    if (nested.length) additional.set(reason, nested);
+  }
   for (const [reason, names] of groups) {
-    yield "Пропущено — " + names.join(", ") + (reason ? " (not-evaluated, " + reason + ")" : "");
+    const nested = reason && additional.get(reason);
+    yield "Пропущено — " + names.join(", ") + (reason ? " (not-evaluated, " + reason + ")" : "") +
+      (nested ? ". Также " + nested.join(", ") : "");
   }
 }

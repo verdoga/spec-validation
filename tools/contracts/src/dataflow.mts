@@ -182,7 +182,7 @@ export function analyzeDataFlow(ir: Spec, options: Options = {}): DataFlowReport
       message: 'Превышен лимит анализа исходов преобразования или обхода.' });
   }
   const reason = index.limited ? 'limit' : observed.incomplete ? 'incomplete-graph'
-    : !index.scopes.size ? 'no-calls' : undefined;
+    : !index.scopes.size && !observed.total ? 'no-calls' : undefined;
   return { status: reason === 'no-calls' ? 'not-evaluated' : reason ? 'partial' : 'evaluated',
     ...(reason && { reason }), mode: compact ? 'compact' : 'detailed', ...(compact && { missingIndex: missing }),
     ...(gaps.limited && { gapSearchLimited: true }), inputs, results, transfers, findings, diagnostics };

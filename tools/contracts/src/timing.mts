@@ -57,15 +57,17 @@ export function checkTiming(rule: Rule, options: ExpressionOptions, report: Repo
   const [expr] = rule.args;
   const { type, paths, diagnostics } = inspect(expr, options);
   for (const { code, path, message, conditionLimit } of diagnostics) {
-    if (conditionLimit) report(rule, code, message, 'error', { path, conditionLimit });
-    else report(rule, code, path + ' ' + message);
+    if (conditionLimit) report(rule, code, message, 'error', { path, conditionLimit, expressionPath: conditionLimit.path });
+    else report(rule, code, path + ' ' + message, 'error', { expressionPath: path });
   }
   if (!diagnostics.length) {
-    if (type !== 'number' && type !== 'dynamic') report(rule, 'condition.type', requirement(rule.kind));
+    if (type !== 'number' && type !== 'dynamic') {
+      report(rule, 'condition.type', requirement(rule.kind), 'error', { expressionPath: '$' });
+    }
     else {
       const value = evaluateExpression(expr);
       if (unavailable(value) ? !paths.length && !needsTrace(expr) : !valid(value)) {
-        report(rule, 'rule.argument', requirement(rule.kind));
+        report(rule, 'rule.argument', requirement(rule.kind), 'error', { expressionPath: '$' });
       }
     }
   }

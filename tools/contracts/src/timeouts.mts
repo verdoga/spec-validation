@@ -1,12 +1,15 @@
 import { closeSync } from "node:fs";
 import { resolve as absolute } from "node:path";
 import { startWorker } from "./start-worker.mjs";
-import { fullStages, InputError, type ValidationOptions } from "./pipeline-options.mjs";
+import { InputError, type ValidationOptions } from "./pipeline-options.mjs";
 import { createTemporary, discardTemporary, type TemporaryFile } from "./prepared-cache.mjs";
 import { graphPlan, graphStages, traceAnalysisStages } from "./stages.mjs";
 import { restoreTypes } from "./report-transfer.mjs";
 import { skipNames, validationMode } from "./skip-plan.mjs";
 import { recordSkips, type RenderedReport, type ReportFormat, type ValidationReport } from "./validation-report.mjs";
+import { summarizeValidation } from "./validation-summary.mjs";
+import { selectedSections } from "./validation-omissions.mjs";
+import { designFields } from "./quality.mjs";
 import type { ParentMessage, WorkerMessage, WorkerRequest } from "./worker-protocol.mjs";
 
 type Limits = Record<string, number>;
@@ -75,20 +78,31 @@ export function phaseLimits(options: ValidationOptions): Limits | undefined {
   if (Object.keys(limits).length) return limits;
 }
 
-function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds: number): ValidationReport {
-  const {stage, skip} = validationMode(options);
+function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds: number,
+    completedPhases: ReadonlySet<string>): ValidationReport {
+  const {stage, skip, requireFormalization} = validationMode(options);
   const message = "Этап " + stage + ", фаза " + phase + " — превышено время проверки (" + timeoutSeconds + " с)";
-  const skipped = {status:"not-evaluated", reason:"timeout"} as const;
+  const selected = selectedSections(stage, requireFormalization);
+  const completed = new Set<string>();
+  for (const key of completedPhases) {
+    completed.add(key);
+    for (const section of aliases[key] ?? []) completed.add(section);
+    if (key === "cache" && options.prepared) {
+      completed.add("compile");
+      completed.add("check");
+    }
+  }
+  const skipped = (key: string, scenario = false) => ({status:"not-evaluated", reason:!selected.has(key) ? "stage"
+    : scenario && options.specOnly ? "spec-only" : completed.has(key) ? "report-unavailable" : "timeout"} as const);
   const report: ValidationReport = {
     ok:false, stage, strong:stage === "strong",
     diagnostics:[{severity:"error", code:"TIMEOUT", stage, phase, timeoutSeconds, message}],
     metrics:{}, entries:[], features:[], scenarios:[],
-    coverage:skipped, sensitivity:skipped, mutations:skipped,
+    coverage:skipped("coverage", true), sensitivity:skipped("sensitivity", true), mutations:skipped("mutations", true),
   };
-  for (const key of traceAnalysisStages) {
-    if (stage === key || fullStages.some(name => stage === name)) report[key] = skipped;
-  }
+  for (const key of designFields) if (selected.has(key)) report[key] = skipped(key, key === "minimize");
   recordSkips(report, skip);
+  report.summary = summarizeValidation(report, {blocker:"timeout", completed, requireFormalization, specOnly:options.specOnly});
   return report;
 }
 
@@ -109,6 +123,8 @@ export function runTimed(options: ValidationOptions, limits: Limits = {}, format
   const reply = (message: ParentMessage) => worker.postMessage(message);
   return new Promise((resolve, reject) => {
     const remaining = new Map<string, number>();
+    const completed = new Set<string>();
+    let previous: string | undefined;
     let active: Deadline | undefined, timer: NodeJS.Timeout | undefined;
     let result: ValidationReport | RenderedReport | undefined, failure: Error | undefined;
     let temporary: TemporaryFile | undefined, writing = false;
@@ -117,7 +133,7 @@ export function runTimed(options: ValidationOptions, limits: Limits = {}, format
       void worker.terminate();
     }
     function expire(phase: string) {
-      result = timeoutReport(options, phase, limits[phase]);
+      result = timeoutReport(options, phase, limits[phase], completed);
       void worker.terminate();
     }
     function watch(id: number) {
@@ -150,6 +166,8 @@ export function runTimed(options: ValidationOptions, limits: Limits = {}, format
           // Проверка исходников и запись кеша расходуют один общий лимит.
           remaining.set(active.phase, active.expires - at);
         }
+        if (previous && !message.failed) completed.add(previous);
+        previous = phase;
         if (!message.failed && (phase || format)) progress?.(phase ?? "report");
         active = phase && limits[phase]
           ? {phase, expires:at + (remaining.get(phase) ?? limits[phase] * 1000)}

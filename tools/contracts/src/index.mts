@@ -5,7 +5,7 @@ import { runScenarios } from "./gherkin.mjs";
 import { assessSensitivity } from "./sensitivity.mjs";
 import { assessMutations, mutationKinds } from "./mutations.mjs";
 import { discoveryStages, fullStages, scoringStages, input } from "./pipeline-options.mjs";
-import { graphPlan, graphStages, traceAnalysisStages } from "./stages.mjs";
+import { analysisStages, graphPlan, graphStages } from "./stages.mjs";
 import { designFields, qualityChecks } from "./quality.mjs";
 import { exploreBehavior } from "./exploration.mjs";
 import { analyzeBoundaries } from "./boundaries.mjs";
@@ -35,20 +35,28 @@ export { importGraph } from "./contract-graph.mjs";
 export { vocabulary } from "./vocabulary.mjs";
 
 import { assertAvailable, clearPrepared, fingerprint, readPrepared, writePrepared } from "./prepared-cache.mjs";
+import { groupConditionDiagnostics } from "./diagnostic-groups.mjs";
 import type { PreparedData, TemporaryFile } from "./prepared-cache.mjs";
 import type { CompiledSpec, Diagnostic, Spec } from "./model.mjs";
 import type { AnalysisStage } from "./stages.mjs";
 import type { ValidationOptions } from "./pipeline-options.mjs";
 import { recordSkips, type GraphName, type ValidationGraphs, type ValidationReport } from "./validation-report.mjs";
+import { summarizeValidation } from "./validation-summary.mjs";
+import { selectedSections } from "./validation-omissions.mjs";
 import type { SensitivityReport, MutationReport } from "./mutation-model.mjs";
 
 export { skipCatalog, skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
 export type { Analysis, GraphMetrics, ProtocolMetrics } from "./analysis.mjs";
+export type { TransitionOutcome } from "./transition-outcomes.mjs";
 export type { CompileOptions } from "./compiler.mjs";
-export type { CompiledSpec, ConditionLimit, Diagnostic, Operation, Parameter, Rule, SourceLocation, Spec, SpecType } from "./model.mjs";
+export type { CompiledSpec, ConditionLimit, ConditionOrigin, ConditionPath, Diagnostic, Operation, Parameter, Rule,
+  SourceLocation, Spec, SpecType, TransitionBranch, TransitionMissing, TransitionOverlap } from "./model.mjs";
+export { groupConditionDiagnostics, type ConditionDiagnosticGroup } from "./diagnostic-groups.mjs";
 export type { AnalysisStage, GraphStage, Stage } from "./stages.mjs";
 export type { CacheOptions, ProjectOptions, ValidationOptions, ValidationThresholds } from "./pipeline-options.mjs";
 export type { ExportedGraphs, GraphName, ReportFormat, Skipped, ValidationMetrics, ValidationReport } from "./validation-report.mjs";
+export type { ValidationSummary, VerificationCheck, VerificationFinding, VerificationSummary } from "./validation-summary.mjs";
+export type { ValidationOmission, ValidationOmissionKind } from "./validation-omissions.mjs";
 export type { Coverage, Metric, MetricCoverage } from "./coverage.mjs";
 export type { Scenario, ScenarioGraph, Step, ScenarioResult, EvaluatedScenario, ParsedScenario } from "./scenario-model.mjs";
 export type { DataFlowFinding, DataFlowReport } from "./dataflow.mjs";
@@ -59,6 +67,7 @@ export type { CompletenessOptions, CompletenessReport, CompletenessGap, Complete
 export type { MutationKind, MutationOptions, MutationReport, MutationResult, MutationSummary } from "./mutations.mjs";
 export type { SensitivityReport, SensitivityResult } from "./sensitivity.mjs";
 export type { FormalizationReport, FormalizationSection } from "./formalization.mjs";
+export type { FormalizationFacet, FormalizationRuleStatus, FormalizationWitness, OperationFormalization } from "./formalization-matrix.mjs";
 export type { ImpactDetail, ImpactReport } from "./impact-model.mjs";
 export type { ComplexityReport } from "./complexity.mjs";
 export type { ExplorationOptions, ExplorationReport, CounterexampleReport, ReachabilityReport } from "./exploration.mjs";
@@ -77,7 +86,7 @@ const skipped = (reason: string) => ({status: "not-evaluated", reason} as const)
 // Эти ошибки оставляют форму правил пригодной для подсчёта полноты.
 const completenessErrors = new Set([
   "condition.path", "condition.arity", "condition.type", "condition.event", "condition.contradiction",
-  "flow.type", "call.collection", "call.element", "transition.overlap",
+  "flow.type", "call.collection", "call.element", "transition.overlap", "transition.outcome-conflict",
 ]);
 
 function explainScore<T extends SensitivityReport | MutationReport>(section: T): T {
@@ -113,18 +122,21 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
     await clearPrepared(opts.clearCache, {root, beforeCommit});
     result.cache = {status:"cleared", file:opts.clearCache};
     result.ok = true;
+    result.summary = summarizeValidation(result);
     return result;
   }
 
-  const {targets, prepare, prepared, skip} = opts;
+  const {targets, prepare, prepared, skip, specOnly, requireFormalization} = opts;
   recordSkips(result, skip);
   const full = fullStages.some(id => id === stage);
   const wants = (key: AnalysisStage & keyof typeof skip) => (full || stage === key) && !skip[key];
   const score = scoringStages.some(id => id === stage);
+  const scenariosSelected = analysisStages.some(info => info.id === stage && info.features !== "none");
   const {compileOnly, projection} = graphPlan(stage, opts.requireFormalization);
   const formalize = wants("formalization") || opts.requireFormalization;
   const discover = discoveryStages.some(wants);
-  const withBoundaries = wants("boundaries") || stage === "minimize" || wants("reachability") || wants("counterexamples");
+  const selected = selectedSections(stage, opts.requireFormalization);
+  const withBoundaries = selected.has("boundaries") && !skip.boundaries;
   const exportGraph = (name: GraphName) => opts.graphs && (!projection || name === projection);
   // Метрики и диагностики читаются независимо от живых графов.
   const needsGraph = (name: GraphName) => exportGraph(name) || wants("impact") ||
@@ -133,6 +145,11 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
   const {diagnostics, metrics} = result;
   const graphs: Partial<ValidationGraphs> = {};
   const append = (items: Diagnostic[]) => { for (const item of items) diagnostics.push(item); };
+  let staticDiagnostics: readonly Diagnostic[] | undefined;
+  let blockingDiagnostics: readonly Diagnostic[] | undefined;
+  let scenarioDiagnostics: readonly Diagnostic[] | undefined;
+  let blocker: "compile-error" | "check-error" | undefined;
+  let compiled = false, gherkinRan = false, invalid = false;
   if (opts.graphs) result.graphs = {};
   function finish() {
     const out = result.graphs;
@@ -143,12 +160,19 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
       if (graphs.behavior && exportGraph("behavior")) out.behavior = graphs.behavior.export();
       if (graphs.scenarios && exportGraph("scenarios")) out.scenarios = graphs.scenarios.export();
     }
+    const scenarioReason = skip.scenarios ?? (specOnly ? "spec-only" :
+      !scenariosSelected ? "stage" : blocker ?? (stage === "gherkin" ? "no-spec" :
+        invalid ? "scenario-error" : !result.scenarios.length ? "no-scenarios" : undefined));
+    const gherkinReason = skip.gherkin ?? (specOnly ? "spec-only" :
+      !scenariosSelected ? "stage" : features.length && blocker ? blocker : "no-scenarios");
+    result.summary = summarizeValidation(result, {staticDiagnostics, blocker, blockingDiagnostics, gherkinRan, gherkinReason,
+      scenarioReason, scenarioDiagnostics, scenarioError:invalid, compiled, specOnly, requireFormalization});
+    const conditionGroups = groupConditionDiagnostics(diagnostics);
+    if (conditionGroups.length) result.conditionGroups = conditionGroups;
     return result;
   }
 
   let ir: Spec | undefined;
-  let staticDiagnostics: readonly Diagnostic[] = [];
-  let blocker: "compile-error" | "check-error" | undefined;
   let savePrepared: (() => Promise<void>) | undefined;
   if (stage !== "gherkin") {
     let source: PreparedData | {ir: CompiledSpec; key?: string} | undefined;
@@ -170,8 +194,12 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
       source = {ir:await compile(opts), key};
     }
     ir = source?.ir;
+    compiled = source !== undefined;
     if (ir) append(ir.diagnostics);
-    if (!source || !ir || failed(diagnostics)) blocker = "compile-error";
+    if (!source || !ir || failed(diagnostics)) {
+      blocker = "compile-error";
+      blockingDiagnostics = diagnostics.filter(d => d.severity === "error");
+    }
     else {
       metrics.operations = ir.operations.length;
       metrics.types = ir.types.length;
@@ -194,6 +222,8 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
           }
         }
         staticDiagnostics = analysis.diagnostics;
+        if (analysis.transitionOutcomes?.length) result.transitionOutcomes = analysis.transitionOutcomes;
+        if (analysis.recoveryPlans?.length) result.recoveryPlans = analysis.recoveryPlans;
         append(analysis.diagnostics);
         Object.assign(metrics, analysis.metrics);
         if (analysis.data) graphs.data = analysis.data;
@@ -201,9 +231,12 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
         // Логическое противоречие оставляет структуру связей пригодной
         // для поиска свидетельств. Ошибка всё равно блокирует успех.
         const inspect = strong || designFields.some(id => id === stage);
-        const unsafe = diagnostics.some(d => d.severity === "error" &&
-          (!inspect || !["condition.contradiction","transition.overlap"].includes(d.code)));
-        if (unsafe) blocker = "check-error";
+        const unsafe = analysis.diagnostics.filter(d => d.severity === "error" &&
+          (!inspect || !["condition.contradiction","transition.overlap","transition.outcome-conflict"].includes(d.code)));
+        if (unsafe.length) {
+          blocker = "check-error";
+          blockingDiagnostics = unsafe;
+        }
       }
     }
   }
@@ -221,12 +254,19 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
     }
   }
   const finishBlocked = (reason: "compile-error" | "check-error") => {
-    for (const key of strong ? designFields : traceAnalysisStages) if (wants(key)) result[key] = skipped(reason);
+    for (const key of designFields) if (selected.has(key) && !skip[key]) result[key] = skipped(reason);
+    for (const key of ["coverage", "sensitivity", "mutations"] as const) {
+      const section = result[key];
+      if (selected.has(key) && !skip[key] && section.status === "not-evaluated" && !("reason" in section && section.reason)) {
+        result[key] = skipped(specOnly ? "spec-only" : reason);
+      }
+    }
     if (ir && reason === "check-error" && wants("completeness") &&
-        staticDiagnostics.every(d => d.severity !== "error" || completenessErrors.has(d.code))) {
+        staticDiagnostics?.every(d => d.severity !== "error" || completenessErrors.has(d.code))) {
       phase("completeness");
       result.completeness = analyzeCompleteness(ir, {
         checkError:true, diagnostics:staticDiagnostics, skip:result.skipped, specOnly:opts.specOnly,
+        transitionOutcomes:result.transitionOutcomes ?? [],
       });
     }
     return finish();
@@ -234,32 +274,33 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
   if (blocker && !strong) return finishBlocked(blocker);
   const {sensitivity, mutations, boundaries, ...thresholds} = opts.thresholds;
   const needsTrace = !skip.gherkin && (score || features.length > 0);
-  let invalid = false;
   if (needsTrace) {
     phase(skip.scenarios ? "gherkin" : "scenarios");
     const run = await runScenarios(blocker || skip.scenarios ? null : ir, {
       root, features, thresholds: blocker ? {} : thresholds, measureCoverage: !skip.coverage,
     });
+    gherkinRan = features.length > 0;
     append(run.diagnostics);
     result.scenarios = run.scenarios;
     if (!skip.coverage) result.coverage = run.coverage;
-    invalid = run.diagnostics.some(d => d.severity === "error" &&
+    scenarioDiagnostics = run.diagnostics.filter(d => d.severity === "error" &&
       !["COVERAGE_LOW","COVERAGE_EMPTY","COVERAGE_MISSING"].includes(d.code));
+    invalid = scenarioDiagnostics.length > 0;
     if (features.length && ir && !blocker && !skip.scenarios) {
       metrics.scenarios = graphMetrics(run.graph);
       graphs.scenarios = run.graph;
     }
   }
-  const reason = opts.specOnly ? "spec-only" : blocker ?? (invalid ? "scenario-error" : !features.length ? "no-scenarios" : undefined);
+  const reason = opts.specOnly ? "spec-only" : blocker ?? (invalid ? "scenario-error" : !result.scenarios.length ? "no-scenarios" : undefined);
   if (!skip.gherkin) {
     if (opts.specOnly) result.gherkin = skipped("spec-only");
     else if (strong || skip.scenarios) result.gherkin = !features.length ? skipped("no-scenarios") :
       {status: invalid ? "failed" : "evaluated", linked: !blocker && !skip.scenarios};
   }
-  if ((strong || opts.specOnly) && reason) {
-    if (!skip.coverage && (opts.specOnly || blocker || !features.length)) result.coverage = skipped(reason);
-    if (!skip.sensitivity) result.sensitivity = skipped(reason);
-    if (!skip.mutations) result.mutations = skipped(reason);
+  if (reason) {
+    if (selected.has("coverage") && !skip.coverage && result.coverage.status === "not-evaluated") result.coverage = skipped(reason);
+    if (selected.has("sensitivity") && !skip.sensitivity) result.sensitivity = skipped(reason);
+    if (selected.has("mutations") && !skip.mutations) result.mutations = skipped(reason);
   }
   if (blocker) return finishBlocked(blocker);
   if (ir) {
@@ -302,6 +343,7 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
       const {dataflow, resources} = result;
       result.completeness = analyzeCompleteness(ir, {
         ...traces, skip:result.skipped, diagnostics:staticDiagnostics, specOnly:opts.specOnly,
+        transitionOutcomes:result.transitionOutcomes ?? [],
         dataflow:dataflow && "inputs" in dataflow ? dataflow : undefined,
         resources:resources && "events" in resources ? resources : undefined,
       });

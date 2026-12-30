@@ -11,6 +11,7 @@ Spec Validation проверяет спецификации локально и 
 | [TypeSpec](docs/inputs/typespec.md) | Компилирует спецификации, проверяет импорты, структуру моделей и примеры значений |
 | [Контракты](docs/contracts/README.md) | Строит [три графа](docs/contracts/graphs/README.md) для анализа структуры, потоков данных и поведения. Проверяет достижимость состояний и ищет контрпримеры |
 | Данные и состояние системы | Проверяет [передачу данных между вызовами](docs/contracts/design/dataflow.md), ищет [утечки ресурсов](docs/contracts/design/resources.md) и показывает [изменения состояния](docs/contracts/design/system.md) по шагам сценария |
+| Правила состояния | Проверяет [происхождение данных в снимках](docs/contracts/decorators/state-flow.md), [исходы операций из заданного состояния](docs/contracts/decorators/protocol.md#какие-исходы-возможны-из-состояния) и [восстановление после сбоя публикации](docs/contracts/decorators/recovery.md) |
 | [Полнота проверок](docs/contracts/design/completeness.md) | Показывает, где не хватает сведений для проверки структуры, данных или поведения. Эта оценка не меняет итог `strong` |
 | [Gherkin на русском и английском](docs/contracts/gherkin/README.md) | Моделирует вызовы и смену состояний, измеряет покрытие и проверяет, заметят ли сценарии подмену правила |
 | [План действий](docs/contracts/decorators/sequence.md) | Проверяет порядок вызовов, источники аргументов, остановку или паузу и сверяет выполненные действия с журналом |
@@ -138,6 +139,7 @@ npm run --silent contracts -- --root tools/contracts/examples/counters --skip mu
 - [Установка и сборка](docs/install.md) · [Общий валидатор](tools/validators/README.md) · [Валидатор контрактов](tools/contracts/README.md)
 - [Входные данные и схемы JSON](docs/inputs.md) · [Язык контрактов](docs/contracts/README.md) · [Словарь Gherkin RU / EN](docs/contracts/gherkin/vocabulary.md)
 - [Команды](docs/contracts/cli/README.md) · [Анализ проекта](docs/contracts/design/README.md) · [Отчёт и пороги](docs/contracts/cli/report.md) · [Тайм-ауты](docs/timeouts.md) · [API Node.js](docs/contracts/cli/api.md)
+- [Матрица свидетельств по операциям](docs/contracts/cli/formalization.md#свидетельства-по-операциям) · [Заключение и сводка проверки](docs/contracts/cli/summary.md)
 
 ## Разработчику
 

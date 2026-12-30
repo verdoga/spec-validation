@@ -3,6 +3,8 @@ import { predicate } from './coverage.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
 import { dynamicReturnIndex, parameterName } from './parent-flow.mjs';
+import { checkStateFlows, type StateFlowLink } from './state-flow-analysis.mjs';
+import { validateCondition } from './conditions.mjs';
 import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import type { Diagnostic, Operation, ReportRule, Rule, Spec } from './model.mjs';
 
@@ -177,5 +179,26 @@ export function indexDataFlow(ir: Spec) {
       },
     });
   }
-  return { scopes, rules, accepts, limited, diagnostics };
+
+  const stateFlows = new Map<string, StateFlowLink>();
+  const stateRules = ir.rules.filter(rule => rule.kind === 'stateFlow');
+  if (stateRules.length) checkStateFlows(stateRules.filter(rule => {
+    const guard = predicate(rule);
+    return guard === undefined || !validateCondition(guard).length;
+  }), {
+    index: index(), ops, snapshots, report,
+    call: (owner, name) => scopes.get(owner)?.sites.get(name)?.rule,
+    link(info) {
+      stateFlows.set(info.rule.id, info);
+      const scope = scopes.get(info.rule.owner), name = info.access.site;
+      if (!scope || name === undefined) return;
+      const site = scope.sites.get(name)!;
+      const conditional = predicate(info.rule) !== undefined;
+      if (info.access.root === 'result') {
+        for (const outcome of info.outcomes) connect(site, 'results', outcome, conditional);
+      } else if (!info.access.fields.length) connect(site, 'inputs', info.access.parameter, conditional);
+      scope.connected = true;
+    },
+  });
+  return { scopes, rules, accepts, limited, diagnostics, stateFlows };
 }

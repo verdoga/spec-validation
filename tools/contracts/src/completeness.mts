@@ -1,4 +1,5 @@
 import { behaviorCompleteness } from './completeness-behavior.mjs';
+import { analyzeSpec } from './analysis.mjs';
 import { structuralCompleteness } from './completeness-structural.mjs';
 import { metric, section, type CompletenessGap, type CompletenessOptions,
   type CompletenessReport } from './completeness-model.mjs';
@@ -90,7 +91,10 @@ export function analyzeCompleteness(ir: Spec, options: CompletenessOptions = {})
     dataflow?.transfers.status !== 'partial';
   const structural = structuralCompleteness(ir, gaps);
   const data = dataCompleteness(dataflow, disabled ?? (absent ? 'no-scenarios' : undefined), gaps);
-  const behavior = behaviorCompleteness(ir, diagnostics, resources, !disabled, gaps);
+  const transitionOutcomes = options.transitionOutcomes ?? (ir.rules.some(r => r.kind === 'protocol') &&
+      ir.rules.some(r => !r.subject && ['outcome', 'requires', 'ensures', 'invariant'].includes(r.kind))
+    ? analyzeSpec(ir).transitionOutcomes ?? [] : []);
+  const behavior = behaviorCompleteness(ir, diagnostics, resources, !disabled, gaps, transitionOutcomes);
   const groups = [structural, data, behavior];
   const partial = groups.find(group => group.status === 'partial');
   const gapCount = structural.missing + data.missing + data.categories.transfers.missing + behavior.missing;

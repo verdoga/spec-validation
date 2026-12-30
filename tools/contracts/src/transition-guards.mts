@@ -2,7 +2,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { analyzeCondition, evaluateCondition, validateCondition } from './conditions.mjs';
 import { predicate } from './coverage.mjs';
 import { integerRange, type TypeIndex } from './trace-types.mjs';
-import type { Constraints, Operation, Parameter, ReportRule, Rule, SpecType } from './model.mjs';
+import type { Constraints, Operation, Parameter, ReportRule, Rule, SpecType, TransitionBranch, TransitionOverlap } from './model.mjs';
 
 type Primitive = null | string | boolean | number;
 type Types = ReadonlyMap<string, SpecType>;
@@ -152,9 +152,21 @@ function evidence(arg: Record<string, Primitive>, fields: Field[]): Witness {
     ? { path: 'arg.' + name, value: arg[name] } : { arg };
 }
 
-// Если входы нельзя перебрать, всё ещё видны безусловные и повторные
-// охраны. Остальные пересечения — только предположение без свидетельства.
-function structural(group: Rule[], guards: unknown[], required: unknown[], report: ReportRule, limited = false) {
+function reportOverlap(left: Rule, right: Rule, report: ReportRule, witness?: Witness, identical = false) {
+  const [from, , outcome] = left.args;
+  const branch = (rule: Rule): TransitionBranch => ({ target: rule.args[1], rule: rule.id, source: rule.source });
+  const transitionOverlap: TransitionOverlap = {
+    operation: left.owner, from, outcome, branches: [branch(left), branch(right)],
+    ...(witness ? { status: 'confirmed', reason: 'common-input' } : { status: 'unknown', reason: 'enumeration-unavailable' }),
+  };
+  const message = 'Ветви для ' + from + ' и ' + outcome;
+  report(right, 'transition.overlap', message + (witness ? ' пересекаются при ' + JSON.stringify(witness)
+    : ' могут пересекаться, перебор недоступен'), witness && identical ? 'error' : 'warning',
+    { otherRule: left.id, transitionOverlap, ...(witness && { witness }) });
+}
+
+// Совпадение охран само по себе не даёт входа, на котором они истинны.
+function structural(group: Rule[], guards: unknown[], required: unknown[], report: ReportRule) {
   const [from, , outcome] = group[0].args;
   const message = 'Ветви для ' + from + ' и ' + outcome;
   const always = guards.indexOf(true), signatures = new Map<string, number>();
@@ -169,28 +181,25 @@ function structural(group: Rule[], guards: unknown[], required: unknown[], repor
     const signature = JSON.stringify(field ? [field, pathOf(left) ? right : left] : guard);
     const first = always >= 0 ? always : signatures.get(signature);
     if (first !== undefined && first !== i && possible(first, i)) {
-      report(group[Math.max(i, first)], 'transition.overlap',
-        message + ' имеют совпадающую или безусловную охрану', 'error',
-        { otherRule: group[Math.min(i, first)].id });
+      reportOverlap(group[Math.min(i, first)], group[Math.max(i, first)], report);
       return;
     }
     signatures.set(signature, i);
     if (!field || path && path !== field) direct = false;
     path = field;
   }
-  if (limited || direct) return;
+  if (direct) return;
   let remaining = 128;
   for (let i = 0; i < guards.length - 1; i++) {
     for (let j = i + 1; j < guards.length; j++) {
       if (!remaining) {
         report(group[0], 'transition.limit', message + ' проверены частично, предел 128 пар',
-          'warning', { reason: 'pairs', limit: 128, checked: 128 });
+          'warning', { operation: group[0].owner, state: from, value: outcome, reason: 'pairs', limit: 128, checked: 128 });
         return;
       }
       remaining--;
       if (possible(i, j)) {
-        report(group[j], 'transition.overlap', message + ' могут пересекаться, перебор недоступен',
-          'warning', { otherRule: group[i].id });
+        reportOverlap(group[i], group[j], report);
         return;
       }
     }
@@ -231,11 +240,10 @@ function checkGroup(group: Rule[], operation: Operation | undefined, types: Type
   const params = operation.parameters.filter(p => plan.names.has(p.name));
   if (params.length !== plan.names.size) return;
   const limited = (reason: 'work' | 'combinations', limit: number) => {
-    structural(group, guards, required, report, true);
     report(first, 'transition.limit',
       'Пропущен перебор охран из ' + from + ' для ' + outcome + ', превышен лимит ' + limit +
       (reason === 'combinations' ? ' комбинаций' : ' шагов'),
-      'warning', { reason, limit, checked: 0 });
+      'warning', { operation: first.owner, state: from, value: outcome, reason, limit, checked: 0 });
   };
   // Одно индексированное равенство на значение не требует перебора пар.
   const simple = !required.length && buckets.size === 1 && other.every(i => guards[i] === true);
@@ -262,7 +270,8 @@ function checkGroup(group: Rule[], operation: Operation | undefined, types: Type
     count *= choices.length;
     fields.push({ name: param.name, choices });
   }
-  if (spent + count * (indexed ? 1 : plan.cost + buckets.size + fields.length) > work) return limited('work', work);
+  spent += count * (indexed ? 1 : plan.cost + buckets.size + fields.length);
+  if (spent > work) return limited('work', work);
 
   let gap: Witness | undefined, overlap: Overlap | undefined;
   // Один контекст на итерацию. Не материализуем декартово произведение.
@@ -299,22 +308,43 @@ function checkGroup(group: Rule[], operation: Operation | undefined, types: Type
     }
     if (gap && overlap?.certain) break;
   }
-  if (gap) report(first, 'transition.gap', 'Ни одна охрана не действует при ' +
-    ('path' in gap ? gap.path + '=' + JSON.stringify(gap.value) : JSON.stringify(gap.arg)) + ', исход ' + outcome,
-    'warning', { witness: gap });
-  if (overlap) {
-    const { a, b, certain, witness } = overlap;
-    report(group[b], 'transition.overlap', 'Ветви для ' + from + ' и ' + outcome + ' пересекаются при ' +
-      JSON.stringify(witness), certain ? 'error' : 'warning', { witness, otherRule: group[a].id });
+  if (!gap && !overlap) return;
+  // Проверка охран строит значения используемых параметров. Для свидетельства
+  // нужны также допустимые значения остальных обязательных аргументов.
+  const omitted = operation.parameters.filter(param => !param.optional && !plan.names.has(param.name));
+  const extra: Record<string, Primitive> = Object.create(null);
+  const strings = new Map<Primitive, number[]>([['', []]]);
+  for (const param of omitted) {
+    const choices = domain(param, types, plan.numbers, 1, mismatch, strings,
+      cost => (spent += cost + 1) <= work);
+    const value = choices?.[0];
+    if (value === undefined || spent > work) break;
+    extra[param.name] = value;
   }
+  function complete(candidate: Witness): Witness | undefined {
+    if (!omitted.length) return candidate;
+    if (Object.keys(extra).length < omitted.length) return;
+    const arg = 'arg' in candidate ? candidate.arg : { [candidate.path.slice(4)]: candidate.value };
+    return { arg: { ...arg, ...extra } };
+  }
+  if (gap) {
+    const witness = complete(gap);
+    if (witness) {
+      report(first, 'transition.gap', 'Ни одна охрана не действует при ' +
+        ('path' in witness ? witness.path + '=' + JSON.stringify(witness.value) : JSON.stringify(witness.arg)) + ', исход ' + outcome,
+        'warning', { witness });
+    } else {
+      report(first, 'transition.gap', 'Возможен пропуск охраны для исхода ' + outcome + ', полный допустимый вход не установлен',
+        'warning', { reason: 'incomplete-input', value: gap });
+    }
+  }
+  if (overlap) reportOverlap(group[overlap.a], group[overlap.b], report, complete(overlap.witness), overlap.certain);
+  if (spent > work) limited('work', work);
 }
 
 export function checkTransitionGroup(rules: Rule[], report: ReportRule, operation: Operation | undefined, types: Types,
     required: unknown[], old: unknown, mismatch: Mismatch, invariants: Invariants = new Map()) {
   const byOutcome = Map.groupBy(rules, (rule): string => rule.args[2]);
-  const uncovered = operation?.returns.filter(name => !byOutcome.has(name)) ?? [];
-  if (uncovered.length) report(rules[0], 'transition.missing',
-    'Нет явного перехода из ' + rules[0].args[0] + ' для ' + uncovered.join(', '), 'warning');
   for (const group of byOutcome.values()) {
     checkGroup(group, operation, types, required, old, mismatch, report, invariants);
   }

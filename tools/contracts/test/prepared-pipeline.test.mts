@@ -176,7 +176,11 @@ test("CLI не заменяет strong повторным --stage и не выб
     assert.match(error.message, new RegExp("--" + name + " только один раз"));
   }
   const proc = command(root, 0, ["--root=.", "--prepare=model.cache"], {SPEC_VALIDATION_PHASE_PROGRESS:"1"});
-  assert.match(proc.stdout, /^OK check\nКеш \(created\)/);
+  const lines = proc.stdout.split("\n");
+  assert.deepEqual(lines.slice(0, 2), ["OK check", "Заключение о рисках"]);
+  const limits = lines.findIndex(line => line.startsWith("  Пределы анализа — "));
+  const cache = lines.indexOf(`Кеш (created) — ${join(root, "model.cache")}`);
+  assert.ok(limits > 1 && cache > limits, proc.stdout);
   assert.deepEqual(proc.stderr.trim().split("\n"), ["input", "cache", "compile", "check", "quality", "cache", "report"]
     .map(name => "SPEC_VALIDATION_PHASE=" + name));
 });

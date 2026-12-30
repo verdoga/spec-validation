@@ -9,7 +9,8 @@ import type { MultiDirectedGraph } from "graphology";
 import { contractGraph } from "./contract-graph.mjs";
 import type { CompilerHost } from "@typespec/compiler";
 import type { Analysis, GraphMetrics, ProtocolMetrics } from "./analysis.mjs";
-import type { CompiledSpec, Diagnostic, FormalizationException, Operation, Rule, Spec, SpecType, StructuralGraph } from "./model.mjs";
+import type { CompiledSpec, ConditionSource, Diagnostic, FormalizationException, Operation, Rule, Spec, SpecType,
+  StructuralGraph } from "./model.mjs";
 import { InputError, sources } from "./pipeline-options.mjs";
 import type { GraphStage } from "./stages.mjs";
 
@@ -53,12 +54,14 @@ export interface PreparedData {
   ir: Spec;
   analysis: {
     diagnostics: Diagnostic[];
+    transitionOutcomes?: Analysis["transitionOutcomes"];
+    recoveryPlans?: Analysis["recoveryPlans"];
     metrics: Analysis["metrics"] & { structural: GraphMetrics };
   } & Partial<Pick<Analysis, "data" | "behavior">>;
 }
 
 const magic = "@spec-validation/contracts/prepared";
-const version = 1;
+const version = 3;
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const compiler = fileURLToPath(import.meta.resolve("@typespec/compiler/package.json"));
@@ -222,7 +225,8 @@ function row<T extends object>(value: T, ...keys: Row) {
   return keys;
 }
 
-const irLists = ["operations", "types", "rules", "formalizationExceptions", "diagnostics", "analysis"] as const;
+const irLists = ["operations", "types", "rules", "formalizationExceptions", "diagnostics", "analysis", "transitionOutcomes",
+  "recoveryPlans"] as const;
 const graphNames = ["structural", "data", "behavior"] as const satisfies readonly GraphStage[];
 
 function* records(ir: CompiledSpec, analysis: Analysis, inputs: ImportRecord[]): Generator<Row> {
@@ -234,8 +238,13 @@ function* records(ir: CompiledSpec, analysis: Analysis, inputs: ImportRecord[]):
     yield [section, keys.length];
     for (const key of keys) yield [key, dict[key]];
   }
+  const sources = ir.conditionSources ?? [];
+  yield ["conditionSources", sources.length];
+  for (const value of sources) yield row(value);
   for (const name of irLists) {
-    const list = name === "analysis" ? analysis.diagnostics : ir[name];
+    const list = name === "analysis" ? analysis.diagnostics :
+      name === "transitionOutcomes" ? analysis.transitionOutcomes ?? [] :
+      name === "recoveryPlans" ? analysis.recoveryPlans ?? [] : ir[name];
     yield [name, list.length];
     for (const value of list) yield row(value);
   }
@@ -370,24 +379,63 @@ async function restore(next: ReadRow): Promise<PreparedData> {
   const structural = await metric("structural"), data = await metric("data"), behavior = await metric("behavior");
   const operationAliases = await dictionary("operationAliases", string);
   const protocols = await dictionary("protocols", protocolMetrics);
+  const source = (v: unknown) => object(v) && string(v.file) && count(v.line) && v.line > 0 && count(v.column) && v.column > 0;
+  const sources: ConditionSource[] = [];
+  let highestReference = -1;
+  const reference = (v: unknown): v is number => {
+    if (!count(v)) return false;
+    highestReference = Math.max(highestReference, v);
+    return true;
+  };
+  await collection("conditionSources", item => {
+    const value = unpack(item);
+    requireValid(source(value.source) && (value.target === undefined || reference(value.target)) &&
+      (value.parameter === undefined || reference(value.parameter)) &&
+      (value.children === undefined || Array.isArray(value.children) && value.children.every(child =>
+        Array.isArray(child) && child.length === 2 && (child[0] === null || string(child[0])) && reference(child[1]))) &&
+      (value.bindings === undefined || Array.isArray(value.bindings) && value.bindings.every(binding =>
+        Array.isArray(binding) && binding.length === 3 && reference(binding[0]) && reference(binding[1]) &&
+        typeof binding[2] === "boolean")));
+    sources.push(value as unknown as ConditionSource);
+  });
+  requireValid(highestReference < sources.length);
   const limit = (v: unknown) => object(v) && string(v.kind) && count(v.threshold) && count(v.observed) && string(v.path);
+  const origin = (v: unknown) => object(v) && source(v.definition) && source(v.use) && string(v.expressionPath) &&
+    Array.isArray(v.references) && v.references.every(source);
+  const path = (v: unknown) => object(v) && string(v.path) && string(v.selector) && (v.context === undefined || string(v.context));
   const diagnostic = (v: unknown): v is Diagnostic => object(v) && string(v.code) && string(v.message) &&
     (v.severity === "error" || v.severity === "warning") && (v.conditionLimit === undefined || limit(v.conditionLimit)) &&
+    (v.conditionOrigin === undefined || origin(v.conditionOrigin)) && (v.conditionPath === undefined || path(v.conditionPath)) &&
     (v.dependsOn === undefined || Array.isArray(v.dependsOn) && v.dependsOn.every(string));
   const ir: Spec = {
     operationAliases,
+    ...(sources.length && {conditionSources: sources}),
     operations: await list("operations", (v): v is Operation =>
       object(v) && string(v.id) && Array.isArray(v.parameters) && Array.isArray(v.returns)),
     types: await list("types", (v): v is SpecType => object(v) && string(v.id) && string(v.kind)),
     rules: await list("rules", (v): v is Rule =>
-      object(v) && string(v.id) && string(v.kind) && string(v.owner) && Array.isArray(v.args)),
+      object(v) && string(v.id) && string(v.kind) && string(v.owner) && Array.isArray(v.args) &&
+      (v.conditionSource === undefined || object(v.conditionSource) && count(v.conditionSource.root) &&
+        v.conditionSource.root < sources.length && (v.conditionSource.member === undefined || string(v.conditionSource.member)))),
     formalizationExceptions: await list("formalizationExceptions", (v): v is FormalizationException =>
       object(v) && string(v.owner) && string(v.reason)),
     diagnostics: await list("diagnostics", diagnostic),
   };
+  const diagnostics = await list("analysis", diagnostic);
+  const transitionOutcomes = await list("transitionOutcomes", (v): v is NonNullable<Analysis["transitionOutcomes"]>[number] =>
+      object(v) && string(v.operation) && string(v.protocol) && string(v.state) && string(v.outcome) && string(v.rule) &&
+      typeof v.applicable === "boolean" && ["forbidden", "allowed", "unknown", "contradiction"].some(s => s === v.status) &&
+      string(v.reason) && Array.isArray(v.rules) && v.rules.every(string) && (v.transition === undefined || string(v.transition)));
+  const recoveryPlans = await list("recoveryPlans", (v): v is NonNullable<Analysis["recoveryPlans"]>[number] =>
+    object(v) && string(v.operation) && string(v.rule) && (v.status === "unchecked"
+      ? v.faultPoints === undefined && (v.reason === "invalid-plan" || v.reason === "invalid-dependency")
+      : count(v.faultPoints) && v.faultPoints >= 4 && v.faultPoints % 2 === 0 &&
+        (v.status === "verified" && v.reason === "abstract-fault-model" ||
+         v.status === "violated" && v.reason === "recovery-violation")));
   return {ir, analysis:{
-    metrics:{structural, data, behavior, protocols},
-    diagnostics:await list("analysis", diagnostic),
+    metrics:{structural, data, behavior, protocols}, diagnostics,
+    ...(transitionOutcomes.length && {transitionOutcomes}),
+    ...(recoveryPlans.length && {recoveryPlans}),
   }};
 }
 

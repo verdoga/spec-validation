@@ -3,8 +3,9 @@ import { fstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
+import { runValidation } from "@spec-validation/contracts";
 import { check } from "../spec_validation/checks/contract-runner.mjs";
-import { summary } from "../spec_validation/checks/summary.mjs";
+import { summary, type ContractReport } from "../spec_validation/checks/summary.mjs";
 import { writeResults, type Result } from "../spec_validation/cli.mjs";
 import type { ContractOptions, Timeouts } from "../spec_validation/plan.mjs";
 import { runNode, temporaryDirectory, TimedOut } from "../spec_validation/process.mjs";
@@ -79,20 +80,27 @@ test("Проценты округляются до чётной сотой то�
   assert.deepEqual(text.match(/\d+\.\d+%/g), ["0.03%", "0.12%", "0.62%", "0.38%"]);
 });
 
-test("Группировка одинакова в трёх форматах и сохраняет обе ошибки в JSON", async t => {
+test("Три формата показывают одно определение и оба применения, JSON сохраняет исходные ошибки", async t => {
   const root = directory(t);
   writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
-@Spec.invariant(#{exists:#{path:"self.noSuchField"}})
-model Row<T> { value:T; }
-alias Text = Row<string>;
-alias Flag = Row<boolean>;`);
-  const { full } = await compareFormats(t, root, { stage: "check" });
+const Bad = #{add: #[1, 2, 3]};
+const Compare = #{eq: #[Bad, 6]};
+@Spec.ensures(Compare) op first(): void;
+@Spec.ensures(#{and: #[true, Compare]}) op second(): void;
+@Spec.ensures(#{eq: #[#{add: #[1, 2]}, 3]}) op fixed(): void;`);
+  const { full, compact } = await compareFormats(t, root, { stage: "check" });
   assert.equal(full.ok, false);
   const diagnostics = full.report?.diagnostics;
   assert.ok(Array.isArray(diagnostics));
   assert.equal(diagnostics.length, 2);
-  assert.equal(full.message.match(/condition\.path/g)?.length, 1);
-  assert.match(full.message, /main\.tsp:2:1 .*Специализаций 2, пример — Row</);
+  const groups = [{ definition: { file: "main.tsp", line: 2, column: 13 }, diagnosticIndices: [0, 1] }];
+  assert.deepEqual(full.report?.conditionGroups, groups);
+  assert.deepEqual(compact.report?.conditionGroups, groups);
+  assert.equal(full.message.match(/condition\.arity/g)?.length, 1);
+  assert.match(full.message, /condition\.arity main\.tsp:2:13 Неверное количество операндов add\. Сообщений 2/);
+  assert.match(full.message, /Применение main\.tsp:4:1 .*first, ссылки main\.tsp:4:\d+/);
+  assert.match(full.message, /Применение main\.tsp:5:1 .*second, ссылки main\.tsp:5:\d+/);
+  assert.match(full.message, /Общая часть цепочек ссылок — main\.tsp:3:\d+/);
 });
 
 test("Частичная полнота сохраняет причину и полный счётчик при сокращении примеров", async t => {
@@ -107,8 +115,11 @@ ${sites.map(site => "@call(S." + site + ",consume)").join("\n")}
 op run():void;`);
   const { full, compact } = await compareFormats(t, root, { stage: "completeness" });
   assert.equal(full.ok, false);
-  assert.match(full.message, /condition\.path main\.tsp:4:1/);
+  assert.match(full.message, /condition\.path main\.tsp:4:\d+ Неизвестный путь arg\.missing/);
+  assert.match(full.message, /Применение main\.tsp:4:1/);
   assert.match(full.message, /completeness — partial, check-error, .*gapCount=10101, примеры сокращены/);
+  assert.match(full.message, /Покрытие сценариями — not-evaluated, check-error/);
+  assert.deepEqual(compact.report?.summary, full.report?.summary);
   assert.match(full.message, /Ещё пропусков 10081/);
   const section = compact.report?.completeness;
   assert.ok(section && typeof section === "object" && "gaps" in section && Array.isArray(section.gaps) && "gapCount" in section);
@@ -151,11 +162,25 @@ test("В strong сводка опускает точки границ, полн�
   assert.match(full.message, /resources — not-evaluated, no-resource-rules/);
   assert.match(full.message, /system — evaluated, protocols=1, scenarios=4, resourceEvents=included, changes=\d+/);
   assert.match(full.message, /completeness — evaluated, structural=.*data=.*transfers=.*behavior=/);
+  assert.match(full.message, /Наличие правил — evaluated\n  Формализация, операции — 2\/5 \(40\.00%\)/);
+  assert.match(full.message, /Фактические проверки\n  compile — evaluated\n  check — evaluated/);
+  assert.match(full.message, /Покрытие сценариями — evaluated\n  operations — 5\/5 \(100\.00%\)/);
+  assert.deepEqual(compact.report?.summary, full.report?.summary);
   for (const [name, field] of [["dataflow", "findings"], ["resources", "events"], ["system", "scenarios"], ["completeness", "gaps"]]) {
     const fullSection = full.report?.[name], compactSection = compact.report?.[name];
     assert.ok(fullSection && typeof fullSection === "object" && Object.hasOwn(fullSection, field));
     assert.ok(compactSection && typeof compactSection === "object" && !Object.hasOwn(compactSection, field));
   }
+});
+
+test("Этап formalization показывает матрицу в полной, компактной и потоковой сводках", async t => {
+  const { full, compact } = await compareFormats(t, join(examples, "approval"), { stage: "formalization" });
+  const complete = full.report as ContractReport | undefined, abbreviated = compact.report as ContractReport | undefined;
+  assert.ok(full.ok, full.message);
+  assert.match(full.message, /Свидетельства по операциям — 5/);
+  assert.equal(complete?.formalization?.status === "evaluated" && complete.formalization.matrix?.length, 5);
+  assert.equal(abbreviated?.formalizationMatrix?.length, 7);
+  assert.ok(abbreviated?.formalization?.status === "evaluated" && !abbreviated.formalization.matrix);
 });
 
 test("Формализация ограничивает примеры пятью, оставляя полные счётчики и диагностики", async t => {
@@ -189,10 +214,68 @@ op absent():void;`);
   assert.match(compact.message, /пропущено 3, исключено 0, не проверено 1/);
   assert.match(compact.message, /Не проверено Example\.unchecked — предел анализа правила/);
   assert.match(compact.message, /condition\.limit.*порог 64, обнаружено 65, фрагмент \$\.not/);
+  assert.match(compact.message, /Пределы анализа — Условия, анализ которых достиг предела \(1\)/);
+  assert.match(compact.message, /Другие ошибки статической проверки \(1\)/);
   assert.match(compact.message, /Правила отклонены у Example\.rejected/);
   assert.match(compact.message, /Нет применимого правила у Example\.inapplicable/);
   assert.match(compact.message, /Нет правила у Example\.absent/);
   assert.doesNotMatch(compact.message, /formalization\.missing.*Example\.unchecked/);
+});
+
+test("Заключение показывает обе ветви пересечения и сохраняется в форматах отчёта и кеше", async t => {
+  const root = directory(t);
+  const source = `import "@spec-validation/contracts";
+using Spec;
+namespace Workshop;
+@protocol(Phase.Pending, string, {terminal: [Phase.Done]}) enum Phase {Pending, Done}
+model Sample { stay: boolean; proceed: boolean; }
+@error model Refused { message: string; }
+@snapshot(Sample)
+@transition(Phase.Pending, Phase.Pending, void, {}, #{path: "old.data.stay"})
+@transition(Phase.Pending, Phase.Done, void, {}, #{path: "old.data.proceed"})
+@outcome(Phase.Pending, Refused, "forbidden")
+op advance(): void | Refused;`;
+  const file = join(root, "main.tsp");
+  const cache = join(root, "prepared.cache");
+  writeFileSync(file, source);
+  const prepared = await runValidation({root, prepare:cache});
+  assert.ok(prepared.ok, JSON.stringify(prepared.diagnostics));
+  const reused = await runValidation({root, stage:"check", prepared:cache});
+  assert.deepEqual(reused.diagnostics, prepared.diagnostics);
+  assert.deepEqual(reused.summary, prepared.summary);
+
+  writeFileSync(file, source + '\n@requires(#{path:"arg.unknown"}) op invalid(): void;');
+  const { full, compact } = await compareFormats(t, root, {stage:"all"});
+  assert.equal(full.ok, false);
+  const fullReport = full.report as ContractReport;
+  const compactReport = compact.report as ContractReport;
+  const verification = fullReport.summary?.verification;
+  assert.deepEqual(verification?.checks.termination, {status:"not-evaluated", reason:"check-error"});
+  assert.ok(verification?.confirmed.some(item => item.label === "Исключённые исходы переходов" && item.count === 1));
+  assert.ok(verification?.confirmed.every(item => item.check !== "termination"));
+  assert.ok(verification?.violations.every(item => item.reason !== "common-input"));
+  const indices = verification?.unknown.find(item => item.reason === "enumeration-unavailable")?.diagnosticIndices;
+  assert.equal(indices?.length, 1);
+  const index = indices![0];
+  const pair = fullReport.diagnostics?.[index].transitionOverlap;
+  assert.equal(pair?.status, "unknown");
+  assert.equal(pair?.from, "Workshop.Phase.Pending");
+  assert.equal(pair?.outcome, "void");
+  assert.deepEqual(pair?.branches.map(branch => [branch.target, branch.source?.line]), [
+    ["Workshop.Phase.Pending", 8], ["Workshop.Phase.Done", 9],
+  ]);
+  assert.deepEqual(compactReport.summary, fullReport.summary);
+  assert.deepEqual(compactReport.diagnostics?.[index].transitionOverlap, pair);
+
+  const contractCli = join(import.meta.dirname, "../../contracts/src/cli.mjs");
+  const text = await runNode([contractCli, "--root", root, "--stage", "all"], {phase:"cli"});
+  assert.equal(text.code, 1, text.stderr);
+  for (const message of [full.message, text.stdout]) {
+    const firstLines = message.split("\n").slice(0, 10).join("\n");
+    assert.match(firstLines, /Заключение о рисках/);
+    assert.match(firstLines, /Открытые вопросы.*Возможные пересечения охран/);
+    assert.match(firstLines, /Workshop\.Phase\.Pending \(main\.tsp:8:\d+\) или Workshop\.Phase\.Done \(main\.tsp:9:\d+\) — перебор недоступен/);
+  }
 });
 
 test("Большая сводка UTF-8 задаёт байтовое смещение перед глубоко вложенным JSON", async t => {
