@@ -4,7 +4,7 @@ import type { BoundaryReport } from "./boundaries.mjs";
 import type { ChangesReport } from "./changes.mjs";
 import type { CompletenessReport } from "./completeness.mjs";
 import type { ComputeLimits, ComputeUsage } from "./compute-limits.mjs";
-import type { ComplexityReport } from "./complexity.mjs";
+import type { ComplexityInputs, ComplexityReport } from "./complexity.mjs";
 import type { Coverage } from "./coverage.mjs";
 import type { DataFlowReport } from "./dataflow.mjs";
 import type { ConditionDiagnosticGroup } from "./diagnostic-groups.mjs";
@@ -88,7 +88,7 @@ export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagn
   feasibility?: FeasibilityReport | Skipped;
   changes?: ChangesReport | Skipped;
   impact?: ImpactReport | Skipped;
-  complexity?: ComplexityReport | Skipped;
+  complexity?: ComplexityReport | (Skipped & Partial<ComplexityInputs>);
   minimize?: MinimizeReport | Skipped;
   priorities?: PrioritiesReport | Skipped;
   overrides?: string[];

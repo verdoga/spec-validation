@@ -1,16 +1,18 @@
-import { prepareCondition } from './expression-run.mjs';
+import { prepareCondition, type ConditionEvaluation } from './expression-run.mjs';
 import { budget, primitive, read, record, unknown } from './expression-values.mjs';
 import { fixtureType } from './fixture-values.mjs';
 import { sameSnapshot, type EvaluationContext } from './expression-time.mjs';
 import { predicate } from './rule-predicate.mjs';
-import { valueInvariants, type InvariantIndex } from './value-invariants.mjs';
+import { valueInvariants, type InvariantIndex, type InvariantViolationCode, type InvariantViolationDetails } from './value-invariants.mjs';
 import { protocolOf } from './termination.mjs';
 import { timingPolicy } from './timing.mjs';
 import { constraintKey } from './feasibility-fixtures.mjs';
+import { evaluationLimits, feasibilityCaps as caps, type feasibilityDiagnosis, type FeasibilityLimitCode } from './feasibility-diagnosis.mjs';
 import type { Constraints, Operation, Rule, Spec } from './model.mjs';
 import { arrayType, type TypeIndex } from './trace-types.mjs';
 import type { Spend } from './outcome-solver.mjs';
-import type { FeasibilityReason, FeasibilityWitness } from './feasibility-model.mjs';
+import type { FeasibilityConditionObservation, FeasibilityReason, FeasibilityWitness } from './feasibility-model.mjs';
+import type { ObserveCondition } from './feasibility-observations.mjs';
 import type { feasibilitySamples, Transfer } from './feasibility-samples.mjs';
 
 export type Check = ReturnType<typeof prepareCondition>;
@@ -60,25 +62,46 @@ export function* combinations<T>(domains: readonly (readonly T[])[], limit: numb
 }
 
 class InvalidValue extends Error {
-  constructor(readonly code: string) { super(code); }
+  constructor(readonly code: InvariantViolationCode, readonly rule?: Rule,
+      readonly details?: InvariantViolationDetails) { super(code); }
 }
 
+const invariantVerdicts = { CONDITION_UNKNOWN: 'unknown', INVALID_CONDITION: 'invalid', INVARIANT_FAILED: 'false' } as const;
+
 export function valueChecker(ir: Spec, index: TypeIndex, invariants: InvariantIndex) {
-  const check = valueInvariants(ir, index, code => { throw new InvalidValue(code); }, () => {}, invariants);
-  type Verdict = { value: unknown; error?: never } | { error: true; reason?: FeasibilityReason };
+  const check = valueInvariants(ir, index, (code, _message, _step, rule, details) => {
+    throw new InvalidValue(code, rule, details);
+  }, () => {}, invariants, undefined, true);
+  type Verdict = { value: unknown; error?: never } | { error: true; reason?: FeasibilityReason;
+    violations?: { rule: Rule; expressionPath?: string; alternative?: string;
+      verdict: typeof invariantVerdicts[InvariantViolationCode] }[];
+    violationsTruncated?: true; limits?: FeasibilityLimitCode[]; invalid?: true };
   const objects = new WeakMap<object, Map<string, Verdict>>();
   const scalars = new Map<string, Verdict>();
   function confirm(value: unknown, type: string, path: string, constraints: Constraints,
       param?: { model: string; name: string }): Verdict {
-    if (!budget(24_000).fits(value)) return { error: true, reason: 'limit' };
+    const limits: FeasibilityLimitCode[] = [];
+    const meter = budget(caps.candidateWork, code => { limits.push(code === 'work' ? 'candidate-value-work' : code); });
+    if (!meter.fits(value)) {
+      if (meter.exhausted()) limits.push('candidate-value-work');
+      return { error: true, reason: 'limit', limits };
+    }
     const match = index.normalize(value, type, constraints, path);
-    if (match.error !== undefined) return { error: true, reason: match.reason ? 'limit' : undefined };
+    if (match.error !== undefined) return { error: true, reason: match.reason ? 'limit' : undefined,
+      ...(match.resource && { limits: [match.resource] }), ...(match.reason && !match.resource && { invalid: true as const }) };
     try { check(match.value, type, path, undefined, param); }
     catch (error) {
       if (!(error instanceof InvalidValue)) throw error;
-      if (error.code === 'CONDITION_UNKNOWN') return { error: true, reason: 'condition-unknown' };
-      if (error.code === 'INVALID_CONDITION') return { error: true, reason: 'invalid-condition' };
-      return { error: true };
+      const reason = error.code === 'CONDITION_UNKNOWN' ? 'condition-unknown'
+        : error.code === 'INVALID_CONDITION' ? 'invalid-condition' : undefined;
+      const { expressionPath, evaluation, alternatives } = error.details ?? {};
+      const violations = alternatives ? alternatives.entries.map(({ code, ...entry }) => ({ ...entry, verdict: invariantVerdicts[code] }))
+        : error.rule ? [{ rule: error.rule, expressionPath, verdict: invariantVerdicts[error.code] }] : undefined;
+      const limits = new Set<FeasibilityLimitCode>();
+      if (evaluation) for (const code of evaluationLimits(evaluation)) limits.add(code);
+      for (const observed of alternatives?.evaluations ?? []) for (const code of evaluationLimits(observed)) limits.add(code);
+      return { error: true, reason, violations, violationsTruncated: alternatives?.truncated,
+        ...(limits.size && { limits: [...limits] }) };
     }
     return { value: match.value };
   }
@@ -103,7 +126,8 @@ export function valueChecker(ir: Spec, index: TypeIndex, invariants: InvariantIn
   };
 }
 
-function transferredResult(transfers: Transfer[], outcome: string, index: TypeIndex, hitLimit: () => void) {
+function transferredResult(transfers: Transfer[], outcome: string, index: TypeIndex,
+    hitLimit: (code?: FeasibilityLimitCode) => void) {
   const memo = new Map<unknown, Map<string, unknown>>();
   const paths = new Map<unknown, Transfer[]>();
   const matches = new WeakMap<object, Map<string, boolean>>();
@@ -113,19 +137,19 @@ function transferredResult(transfers: Transfer[], outcome: string, index: TypeIn
     const results = matches.get(value)!;
     if (!results.has(type)) {
       const normalized = index.normalize(value, type);
-      if (normalized.reason) hitLimit();
+      if (normalized.reason) hitLimit(normalized.resource);
       results.set(type, normalized.error === undefined);
     }
     return results.get(type)!;
   }
   function hasField(raw: unknown, path: string[]) {
     const stack = [{ value: raw, type: outcome, at: 0, branch: false }];
-    let remaining = 64;
+    let remaining = caps.transferWork;
     while (stack.length && remaining-- > 0) {
       const { value, type, at, branch } = stack.pop()!;
       const schema = index.types.get(type);
       if (schema?.kind === 'Union') {
-        if (schema.variants.length > remaining) { hitLimit(); continue; }
+        if (schema.variants.length > remaining) { hitLimit('transfer-field-work'); continue; }
         for (const variant of schema.variants.toReversed()) stack.push({ value, type: variant, at, branch: true });
         continue;
       }
@@ -141,7 +165,7 @@ function transferredResult(transfers: Transfer[], outcome: string, index: TypeIn
       if (at + 1 === path.length) return true;
       stack.push({ value: (value as Record<string, unknown>)[field], type: child, at: at + 1, branch: false });
     }
-    if (stack.length) hitLimit();
+    if (stack.length) hitLimit('transfer-field-work');
     return false;
   }
   function assign(root: unknown, path: string[], at: number, value: unknown): unknown {
@@ -160,7 +184,7 @@ function transferredResult(transfers: Transfer[], outcome: string, index: TypeIn
     const sources = { arg, old: { data: old }, new: { data: after } };
     const values = applicable.map(({ from }) => {
       const value = read(sources, from);
-      if (typeof value === 'string' && value.length > 1024) { hitLimit(); return undefined; }
+      if (typeof value === 'string' && value.length > caps.transferString) { hitLimit('transfer-string'); return undefined; }
       return primitive(value) ? value : undefined;
     });
     if (values.every(value => value === undefined)) return raw;
@@ -191,45 +215,71 @@ function view(states: Record<string, string>, data: unknown): Record<string, unk
 export function findWitness(operation: Operation, outcome: string, target: Target,
     samples: ReturnType<typeof feasibilitySamples>, choices: string[][], results: unknown[],
     index: TypeIndex, checkValue: ReturnType<typeof valueChecker>, spend: Spend,
-    reportReason: (reason: FeasibilityReason) => void): FeasibilityWitness | undefined {
+    reportReason: (reason: FeasibilityReason) => void, observe: ObserveCondition,
+    diagnosis: ReturnType<typeof feasibilityDiagnosis>): FeasibilityWitness | undefined {
   const { protocols, conditions, before, after, snapshot, additional } = target;
   if (protocols.some(p => !p.members.length)) return;
-  const attemptLimit = 192;
+  const attemptLimit = caps.attempts;
   const states = [...combinations(choices, attemptLimit + 1)];
   const argCache = new Map<unknown, { arg: Record<string, unknown>; metadata: Record<string, unknown> } | null>();
   const resultCache = new Map<unknown, { value: unknown } | null>();
-  const snapshotCache = new Map<unknown, { value: unknown } | null>();
-  const transfer = transferredResult(samples.transfers, outcome, index, () => reportReason('limit'));
-  const scope = (type: unknown, arg: Record<string, unknown>, required: boolean) => {
+  const snapshotCache = new Map<unknown, ReturnType<typeof checkValue>>();
+  const transfer = transferredResult(samples.transfers, outcome, index, code => {
+    reportReason('limit');
+    if (code) diagnosis.limit(code, 'transfer');
+    else diagnosis.invalid();
+  });
+  type Phase = FeasibilityConditionObservation['phase'];
+  const contextBudget = (phase: Phase) => budget(undefined, code =>
+    diagnosis.limit(code === 'work' ? 'context-value-work' : code, phase));
+  const scope = (type: unknown, arg: Record<string, unknown>, required: boolean, phase: Phase) => {
     if (typeof type !== 'string') return !required;
     const fields = operation.parameters.filter(p => p.type === type && Object.hasOwn(arg, p.name));
     if (fields.length > 1) return false;
     if (!required) return true;
-    return fields.length === 1 && budget().key(arg[fields[0].name]) !== unknown;
+    if (fields.length !== 1) return false;
+    const meter = contextBudget(phase), key = meter.key(arg[fields[0].name]);
+    if (meter.exhausted()) diagnosis.limit('context-value-work', phase);
+    return key !== unknown;
   };
-  const validate = (value: unknown, type: string, path: string, constraints: Constraints = {},
-      param?: { model: string; name: string }) => {
-    const match = checkValue(value, type, path, constraints, param);
-    if (match.error) {
-      if (match.reason) reportReason(match.reason);
-      return null;
+  const acceptValue = (match: ReturnType<typeof checkValue>, phase: Phase) => {
+    if (!match.error) return match;
+    if (match.reason) reportReason(match.reason);
+    if (match.invalid) diagnosis.invalid();
+    for (const code of match.limits ?? []) diagnosis.limit(code, phase);
+    for (const { expressionPath, ...violation } of match.violations ?? []) {
+      observe({ phase, ...violation, expressionPath: expressionPath ?? '$' });
     }
-    return match;
+    if (match.violationsTruncated) observe({ truncated: true });
+    return null;
   };
 
-  function test(rule: Rule, ctx: EvaluationContext) {
+  type Trial = ConditionEvaluation & { invalid?: true };
+  function test(rule: Rule, ctx: EvaluationContext, trial: Trial, phase: Phase) {
     const check = conditions.get(rule);
     if (check === undefined) {
       if (predicate(rule) === undefined) return true;
+      trial.invalid = true;
       reportReason('invalid-condition');
       return false;
     }
-    const answer = check.test(ctx);
+    const answer = check.test(ctx, trial);
     if (answer === unknown) {
+      for (const code of evaluationLimits(trial)) diagnosis.limit(code, phase);
       reportReason('condition-unknown');
       return undefined;
     }
     return answer === true;
+  }
+
+  function check(rule: Rule, ctx: EvaluationContext, phase: Phase, conditional = false) {
+    const trial: Trial = {}, answer = test(rule, ctx, trial, phase);
+    if (answer === false && !trial.invalid && !conditional) diagnosis.reject();
+    if (trial.invalid || answer === undefined || answer === false && !conditional) {
+      observe({ phase, rule, expressionPath: trial.path ?? '$',
+        verdict: trial.invalid ? 'invalid' : answer === undefined ? 'unknown' : 'false' });
+    }
+    return answer;
   }
 
   const old = snapshot ? samples.old : [undefined], next = snapshot ? samples.new : [undefined];
@@ -238,6 +288,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
   if (dims.some(items => !items.length)) { reportReason('no-values'); return; }
   let attempts = 0;
   for (const [members, rawArg, originalResult, rawOld, rawNew, repair] of combinations(dims, attemptLimit + 1)) {
+    if (attempts === attemptLimit) diagnosis.limit('candidate-combinations', 'search');
     if (attempts++ === attemptLimit || !spend(16 + before.length * 4 + after.length * 4 + additional.length * 4 +
         operation.parameters.length + protocols.length)) {
       reportReason('limit');
@@ -251,7 +302,8 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
         const { name, type, optional } = parameter;
         if (!Object.hasOwn(row, name) && optional) continue;
         const path = 'arg.' + name;
-        const match = validate(row[name], type, path, parameter, { model: operation.id + '::parameters', name });
+        const match = acceptValue(checkValue(row[name], type, path, parameter,
+          { model: operation.id + '::parameters', name }), 'argument');
         if (!match) { valid = false; break; }
         arg[name] = match.value;
         metadata[path] = { type };
@@ -266,7 +318,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     const metadata = { ...accepted.metadata, result: { type: outcome, origin: unknown } };
     const rawResult = repair ? transfer(originalResult, rawArg, rawOld, rawNew) : originalResult;
     if (!resultCache.has(rawResult)) {
-      const match = outcome === 'void' ? { value: undefined } : validate(rawResult, outcome, 'result');
+      const match = outcome === 'void' ? { value: undefined } : acceptValue(checkValue(rawResult, outcome, 'result'), 'result');
       resultCache.set(rawResult, match);
     }
     const result = resultCache.get(rawResult);
@@ -275,10 +327,15 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     let beforeData: unknown, afterData: unknown;
     if (snapshot) {
       const [type, key] = snapshot.args;
-      if (key !== undefined && !scope(key, arg, true)) { reportReason('condition-unknown'); continue; }
-      const normalized = (raw: unknown, phase: string) => {
-        if (!snapshotCache.has(raw)) snapshotCache.set(raw, validate(raw, type, phase + '.data'));
-        return snapshotCache.get(raw);
+      if (key !== undefined && !scope(key, arg, true, 'snapshot-before')) {
+        reportReason('condition-unknown');
+        observe({ phase: 'snapshot-before', rule: snapshot, verdict: 'scope-unavailable' });
+        continue;
+      }
+      const normalized = (raw: unknown, phase: 'old' | 'new') => {
+        const stage = phase === 'old' ? 'snapshot-before' : 'snapshot-after';
+        if (!snapshotCache.has(raw)) snapshotCache.set(raw, checkValue(raw, type, phase + '.data'));
+        return acceptValue(snapshotCache.get(raw)!, stage);
       };
       const prior = normalized(rawOld, 'old'), following = normalized(rawNew, 'new');
       if (!prior || !following) continue;
@@ -296,51 +353,80 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     const previous = view(initial, beforeData);
     const ctx: EvaluationContext = { event: operation.id, arg, result: value, metadata,
       old: previous, state: previous, assignable: index.assignable };
-    if (!before.every(rule => test(rule, ctx) === true)) continue;
+    if (!before.every(rule => check(rule, ctx, 'before') === true)) continue;
     let valid = true;
     for (const protocol of protocols) {
       const { rule, name } = protocol, member = initial[name];
       const branch = protocol.states.get(member);
       if (branch?.forbidden) { valid = false; break; }
       const multiple = rule.args[2]?.instances === true;
-      if (!scope(rule.args[1], arg, multiple)) { reportReason('condition-unknown'); valid = false; break; }
+      if (!scope(rule.args[1], arg, multiple, 'state')) {
+        reportReason('condition-unknown');
+        observe({ phase: 'state', rule, verdict: 'scope-unavailable', protocol: name, from: member });
+        valid = false;
+        break;
+      }
       if (!protocol.controlled && !branch?.allowed) continue;
       if (!branch?.edges.length) { reportReason('missing-transition'); valid = false; break; }
-      const possible: Rule[] = [];
-      for (const edge of branch.edges) {
+      let edge: Rule | undefined;
+      const rejected: { rule: Rule; trial: Trial }[] = [];
+      for (const candidate of branch.edges) {
         if (!spend(8)) { reportReason('limit'); return; }
-        const answer = test(edge, ctx);
-        if (answer === undefined) { valid = false; break; }
-        if (answer) possible.push(edge);
-        if (possible.length > 1) { valid = false; break; }
+        const trial: Trial = {}, answer = test(candidate, ctx, trial, 'guard');
+        if (answer === undefined) {
+          observe({ phase: 'guard', rule: candidate, verdict: 'unknown', expressionPath: trial.path ?? '$',
+            protocol: name, from: member, to: candidate.args[1] });
+          valid = false;
+          break;
+        }
+        if (!answer) rejected.push({ rule: candidate, trial });
+        else if (edge) {
+          diagnosis.reject();
+          observe({ phase: 'guard', rule: edge, otherRule: candidate, verdict: 'overlapping-guards',
+            expressionPath: predicate(edge) === undefined ? undefined : '$', protocol: name, from: member, to: edge.args[1] });
+          valid = false;
+          break;
+        } else edge = candidate;
       }
-      if (!valid || possible.length !== 1) { valid = false; break; }
-      const [edge] = possible;
+      if (!valid) break;
+      if (!edge) {
+        if (rejected.length && rejected.every(({ trial }) => !trial.invalid)) diagnosis.reject();
+        for (const { rule, trial } of rejected) observe({ phase: 'guard', rule,
+          verdict: trial.invalid ? 'invalid' : 'false', expressionPath: trial.path ?? '$',
+          protocol: name, from: member, to: rule.args[1] });
+        valid = false;
+        break;
+      }
       following[name] = edge.args[1];
       selected.push(edge);
     }
     if (!valid) continue;
     const updated = view(following, afterData);
     const relations = { ...ctx, new: updated }, post = { ...relations, state: updated };
-    if (!after.every(rule => test(rule, post) === true)) continue;
+    if (!after.every(rule => check(rule, post, 'after') === true)) continue;
     const error = index.types.get(outcome)?.error;
     for (const rule of additional) {
       if (rule.kind === 'returnFlow' && rule.args[2] !== outcome) continue;
       // Как в трассе, охраны связей видят прежнее state и доступный new.
       const afterCall = rule.kind === 'stateFlow' || timingPolicy(rule.kind);
-      const enabled = test(rule, afterCall ? post : relations);
+      const enabled = check(rule, afterCall ? post : relations, 'obligation', true);
       if (enabled === false) continue;
       if (enabled === undefined) { valid = false; break; }
       if (rule.kind === 'atomic') {
         if (!snapshot || snapshot.args[0] !== rule.args[0] || !error) continue;
-        const unchanged = sameSnapshot(beforeData, afterData, budget());
+        const meter = contextBudget('obligation'), unchanged = sameSnapshot(beforeData, afterData, meter);
         if (unchanged === true) continue;
         if (unchanged === unknown) reportReason('limit');
+        if (meter.exhausted()) diagnosis.limit('context-value-work', 'obligation');
+        if (unchanged === false) diagnosis.reject();
+        observe({ phase: 'obligation', rule, verdict: unchanged === unknown ? 'unknown' : 'snapshot-changed' });
       } else {
         // Чистая охрана ресурса или события должна вычисляться, но её
         // истинность не требует дочернего вызова или наблюдения ресурса.
         if (!contextRules.has(rule.kind) && !timingPolicy(rule.kind)) continue;
         reportReason('additional-obligations');
+        observe({ phase: 'obligation', rule, verdict: 'obligation-required',
+          expressionPath: predicate(rule) === undefined ? undefined : '$' });
       }
       valid = false;
       break;

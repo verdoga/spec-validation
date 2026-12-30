@@ -48,7 +48,8 @@ const known = (info?: ExpressionInfo) => info?.fixed?.certain ? info.fixed.value
 const withFixed = (info: ExpressionInfo, fixed?: Fixed) => info.fixed === fixed ? info : { ...info, fixed };
 // Тело функции раскрывается на глубине её объявления, поэтому синтаксический
 // предел отдельно ограничен глубиной вызовов проверяющего обхода.
-const activeDepthLimit = 256;
+export const activeDepthLimit = 256;
+export const functionParameterLimit = 64;
 
 function fixedResult(op: string, inputs: ExpressionInfo[], logical: Truth, meter: Budget): Fixed | undefined {
   const [left, right] = inputs;
@@ -251,8 +252,8 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       if (!record(def) || !['name', 'params', 'body'].every(key => Object.hasOwn(def, key)) || !Array.isArray(def.params) ||
           Object.keys(def).length !== 3) return fail('Ожидалось описание функции с name, params и body');
       const { name, body } = def;
-      if (def.params.length > 64) {
-        diagnostics.push({ ...limitIssue('parameters', 64, def.params.length, path + '.define[0].params'), path });
+      if (def.params.length > functionParameterLimit) {
+        diagnostics.push({ ...limitIssue('parameters', functionParameterLimit, def.params.length, path + '.define[0].params'), path });
         return dynamic;
       }
       if (!validName(name)) return invalid();

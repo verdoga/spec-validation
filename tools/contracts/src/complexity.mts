@@ -1,9 +1,11 @@
 import type { MultiDirectedGraph } from 'graphology';
 import { contractGraph } from './contract-graph.mjs';
 import { graphMetrics } from './analysis.mjs';
+import { analyzeInputUsage } from './input-usage.mjs';
+import { analyzeInputWidth, type InputAnalysisScope } from './input-width.mjs';
 import { strongComponents, topology } from './termination.mjs';
 import type { CallOptions } from './iterations.mjs';
-import type { SourceLocation, Spec } from './model.mjs';
+import type { Operation, SourceLocation, Spec } from './model.mjs';
 
 type Multiplicity = Pick<CallOptions, 'count' | 'forEach' | 'stopOn' | 'sequence' | 'key' | 'pauseOn' | 'observed'>;
 interface Site extends Multiplicity {
@@ -13,6 +15,7 @@ interface Site extends Multiplicity {
 }
 type Centrality = 'maxFanIn' | 'maxFanOut' | 'articulation';
 export type ComplexityReport = ReturnType<typeof analyzeComplexity>;
+export type ComplexityInputs = ReturnType<typeof analyzeComplexityInputs>;
 
 // Точки сочленения в простой неориентированной проекции. Корень DFS
 // обрабатываем отдельно. Явный стек выдерживает длинные цепочки вызовов.
@@ -76,9 +79,19 @@ function projection(ir: Spec, behavior?: MultiDirectedGraph) {
   return graph;
 }
 
-/** Архитектурные метрики объявленных вызовов. Структурный импорт
- *  сам по себе не считается взаимодействием операций. */
-export function analyzeComplexity(ir: Spec, { graphs }: { graphs?: { behavior?: MultiDirectedGraph } } = {}) {
+/** Сигнатуры и обращения, доступные также при частичной проверке. */
+export function analyzeComplexityInputs(ir: Spec, { scope = 'full', supportOperations }: {
+  scope?: InputAnalysisScope; supportOperations?: readonly Operation[];
+} = {}) {
+  const usage = analyzeInputUsage(ir, { supportOperations });
+  return { inputWidth: analyzeInputWidth(ir, { usage, scope }),
+    inputUsage: { ...usage, scope, operationCount: usage.operations.length } };
+}
+
+/** Архитектурные метрики объявленных вызовов и входных сигнатур. */
+export function analyzeComplexity(ir: Spec, { graphs, inputs = analyzeComplexityInputs(ir) }: {
+  graphs?: { behavior?: MultiDirectedGraph }; inputs?: ComplexityInputs;
+} = {}) {
   const graph = projection(ir, graphs?.behavior);
   const { groups, cuts } = undirected(graph);
   const scc = strongComponents(graph), part = new Map<string, number>(), cyclic = new Set<number>();
@@ -136,5 +149,5 @@ export function analyzeComplexity(ir: Spec, { graphs }: { graphs?: { behavior?: 
     maxFanIn, maxFanOut, central, rank: calls - operations + components,
     pairRank: edges - operations + components,
     density: operations > 1 ? (edges - loops) / (operations * (operations - 1)) : 0,
-    nodes, sites, protocols };
+    nodes, sites, protocols, ...inputs };
 }

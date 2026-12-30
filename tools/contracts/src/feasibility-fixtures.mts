@@ -2,6 +2,7 @@ import { adjacentInteger, parseInteger } from './exact.mjs';
 import { stringDomain } from './string-domain.mjs';
 import { arrayType, type TypeIndex } from './trace-types.mjs';
 import type { Constraints, Parameter } from './model.mjs';
+import { feasibilityCaps as caps, type FeasibilityLimitCode } from './feasibility-diagnosis.mjs';
 
 const literal = /^(?:true|false|null|-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*")$/;
 const numeric = /^(?:u?int\d+|integer|safeint|float\d*|decimal\d*|numeric)$/;
@@ -16,16 +17,16 @@ export const constraintKey = (f: Constraints) => JSON.stringify([
 ]);
 
 type Candidate = { value: unknown; size: number; depth: number };
-const maxSize = 16_384, maxDepth = 20;
-type HitLimit = () => undefined;
+const { fixtureSize: maxSize, fixtureDepth: maxDepth } = caps;
+type HitLimit = (code: FeasibilityLimitCode) => undefined;
 function primitive(value: unknown, limit: HitLimit): Candidate | undefined {
   if (value === undefined) return;
   const size = JSON.stringify(value).length;
-  return size <= maxSize ? { value, size, depth: 0 } : limit();
+  return size <= maxSize ? { value, size, depth: 0 } : limit('fixture-size');
 }
 
 export function fixtureBuilder(index: TypeIndex) {
-  const cache = new Map<string, Candidate>();
+  const cache = new Map<string, { candidate: Candidate; limits: FeasibilityLimitCode[] }>();
   const scalars = new Map<string, { name: string; chain: Constraints[]; limited: boolean }>();
   const small = new Map<string, boolean>();
   const { types } = index;
@@ -34,14 +35,14 @@ export function fixtureBuilder(index: TypeIndex) {
     if (cached) return cached;
     let name = type;
     const chain: Constraints[] = [], seen = new Set<string>();
-    while (!seen.has(name) && chain.length < 48) {
+    while (!seen.has(name) && chain.length < caps.fixtureScalarChain) {
       seen.add(name);
       const item = types.get(name);
       if (item) chain.push(item);
       if (item?.kind !== 'Scalar' || !item.base) break;
       name = item.base;
     }
-    const entry = { name: name.replace(/^TypeSpec\./, ''), chain, limited: chain.length === 48 && !seen.has(name) };
+    const entry = { name: name.replace(/^TypeSpec\./, ''), chain, limited: chain.length === caps.fixtureScalarChain && !seen.has(name) };
     scalars.set(type, entry);
     return entry;
   }
@@ -49,18 +50,23 @@ export function fixtureBuilder(index: TypeIndex) {
   function defaultScalar(type: string, field: Constraints, name: string, chain: Constraints[], limit: HitLimit) {
     const allowed = (value: unknown) => {
       const result = index.normalize(value, type, field);
-      if (result.reason) limit();
+      if (result.resource) limit(result.resource);
       return result.error === undefined;
     };
     if (name === 'string') {
       const length = Math.max(1, ...chain.map(item => item.minLength ?? 0));
-      if (length > 1024 || chain.some(item => (item.pattern?.length ?? 0) > 512)) return limit();
+      const oversized = length > caps.fixtureString, longPattern = chain.some(item => (item.pattern?.length ?? 0) > caps.fixturePattern);
+      if (oversized) limit('fixture-string');
+      if (longPattern) limit('fixture-pattern');
+      if (oversized || longPattern) return;
       const options = ['a'.repeat(length), 'A'.repeat(length), '0'.repeat(length), ''];
       const match = options.find(allowed);
       if (match !== undefined) return primitive(match, limit);
       const probe = stringDomain(chain).probe();
-      if (probe.value !== undefined && probe.value.length <= 1024 && allowed(probe.value)) return primitive(probe.value, limit);
-      if ((probe.value?.length ?? 0) > 1024 || probe.reason === 'string-size' || probe.reason === 'pattern-limit') limit();
+      if (probe.value !== undefined && probe.value.length <= caps.fixtureString && allowed(probe.value)) return primitive(probe.value, limit);
+      if ((probe.value?.length ?? 0) > caps.fixtureString) limit('fixture-string');
+      if (probe.reason === 'string-size') limit('expanded-sample-string');
+      if (probe.reason === 'pattern-limit') limit('pattern-search');
       return;
     }
     if (numeric.test(name)) {
@@ -84,19 +90,30 @@ export function fixtureBuilder(index: TypeIndex) {
     if (types.get(type)?.kind === 'Scalar' && allowed({ $opaque: 'a' })) return primitive({ $opaque: 'a' }, limit);
   }
 
-  function build(type: string, field: Constraints = empty, hitLimit: () => void = () => {}) {
-    let work = 1024;
-    const limit: HitLimit = () => { hitLimit(); return undefined; };
+  function build(type: string, field: Constraints = empty, reportLimit: (code: FeasibilityLimitCode) => void) {
+    let work = caps.fixtureWork;
+    const observed: FeasibilityLimitCode[] = [];
+    const limit: HitLimit = code => { reportLimit(code); observed.push(code); return undefined; };
     const active = new Set<string>();
     function visit(type: string, field: Constraints, depth: number): Candidate | undefined {
-      if (--work < 0 || depth > maxDepth) return limit();
+      if (--work < 0) return limit('fixture-work');
+      if (depth > maxDepth) return limit('fixture-depth');
       if (active.has(type)) return;
       const key = type + '\0' + constraintKey(field), saved = cache.get(key);
-      if (saved && saved.depth + depth <= maxDepth) return saved;
+      if (saved && saved.candidate.depth + depth <= maxDepth) {
+        for (const code of saved.limits) limit(code);
+        return saved.candidate;
+      }
       active.add(type);
-      const answer = shape(type, field, depth);
+      const start = observed.length, answer = shape(type, field, depth);
       active.delete(type);
-      if (answer && cache.size < 4096) cache.set(key, answer);
+      if (answer && cache.size < 4096) {
+        const limits = observed.slice(start);
+        // В другом месте может хватить глубины или работы на предыдущую ветвь объединения.
+        if (!limits.includes('fixture-depth') && !limits.includes('fixture-work')) {
+          cache.set(key, { candidate: answer, limits: [...new Set(limits)] });
+        }
+      }
       return answer;
     }
     function shape(type: string, field: Constraints, depth: number): Candidate | undefined {
@@ -104,7 +121,7 @@ export function fixtureBuilder(index: TypeIndex) {
       if (item?.kind === 'Union') {
         for (const branch of item.variants) {
           const candidate = visit(branch, field, depth + 1);
-          if (candidate) return candidate;
+          if (candidate) return { ...candidate, depth: candidate.depth + 1 };
           if (work < 0) break;
         }
         return;
@@ -113,13 +130,13 @@ export function fixtureBuilder(index: TypeIndex) {
       if (item?.kind === 'Model' || item?.kind === 'Record') {
         const fields: [string, unknown][] = [];
         let size = 2, height = 0;
-        if ((work -= item.properties.length) < 0) return limit();
+        if ((work -= item.properties.length) < 0) return limit('fixture-work');
         for (const property of item.properties) {
           if (property.optional) continue;
           const child = visit(property.type, property, depth + 1);
           if (!child) return;
           size += JSON.stringify(property.name).length + 2 + child.size;
-          if (size > maxSize) return limit();
+          if (size > maxSize) return limit('fixture-size');
           height = Math.max(height, child.depth + 1);
           fields.push([property.name, child.value]);
         }
@@ -132,19 +149,19 @@ export function fixtureBuilder(index: TypeIndex) {
         const length = elements?.length ?? Math.max(field.minItems ?? 0, item?.minItems ?? 0);
         if (!Number.isSafeInteger(length) || length < 0 ||
             length > Math.min(field.maxItems ?? Infinity, item?.maxItems ?? Infinity)) return;
-        if (length > 32) return limit();
+        if (length > caps.fixtureItems) return limit('fixture-items');
         for (let i = 0; i < length; i++) {
           const child = visit(elements?.[i] ?? array!, empty, depth + 1);
           if (!child) return;
           value.push(child.value);
           size += child.size + 1;
-          if (size > maxSize) return limit();
+          if (size > maxSize) return limit('fixture-size');
           height = Math.max(height, child.depth + 1);
         }
         return { value, size, depth: height };
       }
       const { name, chain, limited } = scalar(type);
-      return limited ? limit() : defaultScalar(type, field, name, [field, ...chain], limit);
+      return limited ? limit('fixture-scalar-chain') : defaultScalar(type, field, name, [field, ...chain], limit);
     }
     return visit(type, field, 0)?.value;
   }

@@ -1,8 +1,28 @@
 import type { Diagnostic, SourceLocation } from './model.mjs';
+import type { FeasibilityDiagnosis, FeasibilityUnknownSummary } from './feasibility-diagnosis.mjs';
 
 export interface FeasibilityRule {
   id: string;
   source: SourceLocation;
+}
+
+export interface FeasibilityConditionObservation {
+  phase: 'prepare' | 'state' | 'argument' | 'result' | 'snapshot-before' | 'snapshot-after' |
+    'before' | 'guard' | 'after' | 'obligation';
+  verdict: 'false' | 'unknown' | 'invalid' | 'overlapping-guards' | 'missing-transition' |
+    'scope-unavailable' | 'obligation-required' | 'snapshot-changed';
+  rule: FeasibilityRule & { kind: string };
+  condition?: { argument: number; member?: string; expressionPath?: string };
+  alternative?: string;
+  protocol?: string;
+  from?: string;
+  to?: string;
+  otherRule?: FeasibilityRule & { kind: string };
+}
+
+export interface FeasibilityConditionObservations {
+  entries: FeasibilityConditionObservation[];
+  truncated?: true;
 }
 
 export interface FeasibilityState {
@@ -34,6 +54,8 @@ export interface FeasibilityOutcome {
   rules?: FeasibilityRule[];
   states?: FeasibilityState[];
   witness?: FeasibilityWitness;
+  conditionObservations?: FeasibilityConditionObservations;
+  diagnosis?: FeasibilityDiagnosis;
 }
 
 export interface FeasibilityReport {
@@ -46,4 +68,7 @@ export interface FeasibilityReport {
   results: FeasibilityOutcome[];
   diagnostics: Diagnostic[];
   examplesTruncated?: true;
+  conditionObservationsTruncated?: true;
+  unknownSummary?: FeasibilityUnknownSummary;
+  diagnosesTruncated?: true;
 }

@@ -47,18 +47,30 @@ export function read(obj: unknown, path: string, root = true): unknown {
 }
 
 // Один счётчик на всю проверку, в том числе на функции, ключи и вложенные обходы.
-export function budget(work = 100000) {
+export type ValueBudgetLimit = 'work' | 'value-depth' | 'value-string-length' | 'value-expanded-size';
+export const valueBudgetCaps = { work: 100_000, depth: 64, string: 65_536, expandedSize: 100_000 } as const;
+
+export function budget(work: number = valueBudgetCaps.work, observe?: (limit: ValueBudgetLimit) => void) {
   let left = work, skipped = false;
   const spend = (n = 1) => (left -= n) >= 0;
-  const text = (s: string) => s.length <= 65536 && spend(Math.floor(s.length / 64));
+  const text = (s: string) => {
+    if (s.length <= valueBudgetCaps.string) return spend(Math.floor(s.length / 64));
+    observe?.('value-string-length');
+    return false;
+  };
 
   // Общие поддеревья считаются по развёрнутому размеру. Повторный обход не нужен.
   // Например, reduce с acc = [acc, acc] может построить огромный JSON за 30 шагов.
   type Size = [count: number, height: number];
   const sizes = new WeakMap<object, Size | undefined>();
   function size(x: unknown, depth = 0): Size | undefined {
-    if (depth > 64 || unavailable(x)) return;
-    if (typeof x === 'string') return x.length <= 65536 ? [1 + Math.floor(x.length / 64), 0] : undefined;
+    if (depth > valueBudgetCaps.depth) { observe?.('value-depth'); return; }
+    if (unavailable(x)) return;
+    if (typeof x === 'string') {
+      if (x.length <= valueBudgetCaps.string) return [1 + Math.floor(x.length / 64), 0];
+      observe?.('value-string-length');
+      return;
+    }
     if (isNumeric(x)) return [1 + Math.floor(numberSize(x) / 64), 0];
     if (x === null || typeof x === 'boolean') return [1, 0];
     if (typeof x !== 'object') return;
@@ -76,7 +88,8 @@ export function budget(work = 100000) {
       if (!child) return;
       count += child[0] + (keys ? Math.floor(keys[i].length / 64) : 0);
       height = Math.max(height, child[1] + 1);
-      if (count > 100000 || height > 64) return;
+      if (count > valueBudgetCaps.expandedSize) { observe?.('value-expanded-size'); return; }
+      if (height > valueBudgetCaps.depth) { observe?.('value-depth'); return; }
     }
     const result: Size = [count, height];
     sizes.set(x, result);
@@ -92,7 +105,9 @@ export function budget(work = 100000) {
     // учитываем в общем бюджете, ограничивая место под сохранённые ключи.
     const keyText = options?.checkedExpression ? (s: string) => spend(Math.floor(s.length / 8)) : text;
     function append(v: unknown, depth: number): boolean {
-      if (!spend() || (!options?.checkedExpression && depth > 64) || unavailable(v)) return false;
+      if (!spend()) return false;
+      if (!options?.checkedExpression && depth > valueBudgetCaps.depth) { observe?.('value-depth'); return false; }
+      if (unavailable(v)) return false;
       if (isNumeric(v)) {
         const n = numberKey(v);
         // Потерянные разряды JS-целого нельзя восстановить даже для
@@ -118,6 +133,7 @@ export function budget(work = 100000) {
         const fields = Object.keys(v);
         if (fields.length > left) {
           skipped = true;
+          observe?.('work');
           return false;
         }
         if (!fields.every(keyText)) return false;

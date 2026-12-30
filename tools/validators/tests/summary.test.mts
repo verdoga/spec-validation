@@ -218,6 +218,35 @@ test("При лимите поиска общая сводка отделяет 
   assert.match(text, /completeness — partial, limit, .*не проверено 20, .*gapCount=1/);
 });
 
+test("Широкая модель даёт одинаковые строки о входах и границах во всех форматах", async t => {
+  const root = directory(t);
+  const fields = Array.from({length:8}, (_, i) => "@minValue(1) field" + i + ": int32;");
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+model Request { ${fields.join(" ")} }
+@Spec.requires(#{gt: #[#{path: "arg.body.field0"}, 0]})
+op save(body: Request): void;`);
+  const {full, compact} = await compareFormats(t, root, {stage:"all", specOnly:true});
+  assert.ok(full.ok, full.message);
+  const report = full.report as ContractReport;
+  const brief = compact.report as ContractReport;
+  assert.equal(report.boundaries?.status, "not-evaluated");
+  assert.equal(report.boundaries?.reason, "no-scenarios");
+  assert.equal(report.boundaries?.growth?.sourceCount, 1);
+  assert.ok(brief.boundaries?.lines?.some(line => line.includes("Рост путей границ")));
+  assert.equal(brief.complexity?.inputWidth?.wideOperations, 1);
+  assert.ok(brief.complexity?.inputWidth && !("byOperation" in brief.complexity.inputWidth));
+  assert.ok(report.complexity?.inputWidth && "byOperation" in report.complexity.inputWidth);
+  assert.equal(full.message.match(/^Входные контракты /gm)?.length, 1);
+  assert.equal(full.message.match(/^Рост путей границ /gm)?.length, 1);
+  assert.match(full.message, /Широкий вход save arg\.body — 8 полей/);
+  assert.match(full.message, /Кандидат на упрощение save arg\.body — 7 из 8/);
+  assert.match(full.message, /save arg\.body \(Model Request\) main\.tsp:4:\d+ — ветвей 8, пройдено 8/);
+
+  const impact = await compareFormats(t, root, {stage:"impact", specOnly:true, targets:["save"]});
+  assert.ok(impact.full.ok, impact.full.message);
+  assert.equal(impact.full.message.match(/^  save → /gm)?.length, 1);
+});
+
 test("Частичный отчёт обоих CLI сохраняет охват, причины и отдельное покрытие", async t => {
   const root = directory(t);
   writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";

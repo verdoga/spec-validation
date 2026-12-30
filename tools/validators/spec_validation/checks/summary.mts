@@ -1,4 +1,5 @@
 import { skipLines } from "../skips.mjs";
+import { analysisDetailLines, type AnalysisDetailData } from "@spec-validation/contracts/src/analysis-detail-lines.mjs";
 import { analysisPhaseLines, type AnalysisPhaseData } from "@spec-validation/contracts/src/analysis-phase-summary.mjs";
 import { analysisAreaLabels } from "@spec-validation/contracts/src/analysis-scope-summary.mjs";
 import { computationLines, validationSummaryLines, validationVerdictLines,
@@ -73,7 +74,6 @@ type Section = Partial<Record<typeof counters[number], number>> & {
   kept?: string[];
   mode?: string;
   processed?: number;
-  lines?: string[];
 };
 
 export interface ContractReport extends AnalysisPhaseData, Partial<Record<typeof sections[number], Section>> {
@@ -100,6 +100,9 @@ export interface ContractReport extends AnalysisPhaseData, Partial<Record<typeof
   };
   formalizationMatrix?: string[];
   gherkin?: { reason?: string };
+  impact?: Section & AnalysisDetailData["impact"];
+  complexity?: Section & AnalysisDetailData["complexity"];
+  boundaries?: Section & AnalysisDetailData["boundaries"];
   dataflow?: Section & Partial<Record<typeof links[number], {
     linked: number; total: number; missing: number; percent: number | null; reason?: string;
   }>>;
@@ -180,10 +183,8 @@ function* mutationLines(data: Mutations, details: boolean, strong = false) {
 }
 
 function* analysisLines(report: ContractReport) {
-  for (const name of sections) {
-    const section = report[name];
-    if (!section || report.skipReasons?.[name]) continue;
-    if (section.status === "not-evaluated" && report.summary?.verification.checks[name] && !section.mode) continue;
+  function* heading(name: typeof sections[number], section: Section) {
+    if (section.status === "not-evaluated" && report.summary?.verification.checks[name] && !section.mode) return;
     const labels = [section.status];
     if (section.reason) labels.push(section.reason);
     const scope = report.summary?.verification.checks[name]?.scope;
@@ -239,7 +240,12 @@ function* analysisLines(report: ContractReport) {
       const more = gapCount - Math.min(20, gaps.length);
       if (more > 0) yield "  Ещё пропусков " + more + ". Подробности — --format json";
     }
-    if (name === "impact" && section.lines) yield* section.lines;
+  }
+  for (const name of sections) {
+    const section = report[name];
+    if (!section || report.skipReasons?.[name]) continue;
+    yield* heading(name, section);
+    yield* analysisDetailLines(report, name);
   }
 }
 

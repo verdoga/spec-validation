@@ -110,4 +110,8 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch --stag
 и операции проверяются дальше. В [строгом режиме](../cli/strong.md)
 неполный анализ блокирует успех.
 
+Ветвления, вклад вложенных полей и места остановки показывает
+`boundaries.growth`, в том числе при обходе в пределах бюджета.
+[Как найти источники роста путей](boundary-growth.md).
+
 [Форматы строк](string-domain.md) · [Проектирование](README.md)

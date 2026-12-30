@@ -1,4 +1,6 @@
 import type { Field, PreparedField, SelectValues } from './boundary-types.mjs';
+import { boundaryCutCounts, boundaryCutReasons, GrowthExamples, type BoundaryCutReason, type BoundaryGrowth,
+  type BoundaryGrowthBranch, type BoundaryGrowthCut, type BoundaryGrowthPaths, type BoundaryGrowthSource } from './boundary-growth.mjs';
 import type { Operation, SourceLocation, SpecType } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
@@ -9,13 +11,41 @@ interface Options {
   constrained(field: Field): boolean;
   prepare(field: Field): PreparedField | undefined;
   narrow(field: Field, type: string): Field;
+  source(node: string): SourceLocation | undefined;
   index: TypeIndex;
   strong: boolean;
 }
 
+interface Site {
+  entry: Entry;
+  path: string;
+  node?: string;
+  source?: SourceLocation;
+}
+
+interface GrowthSource extends Site {
+  variants: number;
+  paths: BoundaryGrowthPaths;
+  branches: BoundaryGrowthBranch[];
+}
+
+type GrowthCut = Site & Pick<BoundaryGrowthCut, 'reason' | 'depth' | 'count' | 'limit'>;
+
 interface Projection {
   paths: { info: PreparedField; path: string; node?: string; read: ReadValues }[];
   cut?: { path: string; reason: string };
+  sources: GrowthExamples<GrowthSource>['items'];
+  cuts: GrowthCut[];
+  sourceCount: number;
+  cutCounts: BoundaryGrowth['cutCounts'];
+}
+
+interface Edge {
+  child: Entry;
+  suffix: string;
+  values: ReadValues;
+  node?: string;
+  source?: SourceLocation;
 }
 
 interface Entry {
@@ -23,9 +53,11 @@ interface Entry {
   origin: Field;
   schema?: SpecType;
   info?: PreparedField;
-  children: { child: Entry; suffix: string; values: ReadValues; node?: string }[];
+  children: Edge[];
   parents: Entry[];
   count: number;
+  planned: number;
+  saturated?: true;
   pending: number;
   excess?: boolean;
   projection?: Projection;
@@ -38,7 +70,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 // Граф строится от входов операций. Для поля с собственными декораторами
 // сохраняем его ограничения и источник даже при сужении ветвей объединения.
 export function boundaryFields(types: Map<string, SpecType>, operations: Operation[],
-    { constrained, prepare, narrow, index, strong }: Options) {
+    { constrained, prepare, narrow, source, index, strong }: Options) {
   const plain = new Map<string, Entry>(), overrides = new WeakMap<Field, Map<string, Entry>>();
   const nodes: Entry[] = [], relevant = new Set<Entry>();
   function plan(field: Field, origin = field): Entry {
@@ -55,7 +87,8 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
     // Сужение декорированного входа может исключить отдельную ветвь.
     // Узлы без локальных ограничений общие у всех входов данного типа.
     if (info && origin !== field && constrained(field)) info.union = origin;
-    const entry: Entry = { field, origin, schema, info, children: [], parents: [], count: info ? 1 : 0, pending: 0 };
+    const count = info ? 1 : 0;
+    const entry: Entry = { field, origin, schema, info, children: [], parents: [], count, planned: count, pending: 0 };
     cache.set(type, entry);
     nodes.push(entry);
     if (info) relevant.add(entry);
@@ -66,15 +99,15 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
   for (const entry of nodes) {
     const { field, origin, schema: t, info } = entry;
     if (!t || info?.emptyArray) continue;
-    function link(child: Entry, suffix: string, values: ReadValues, node?: string) {
+    function link(child: Entry, suffix: string, values: ReadValues, node?: string, source?: SourceLocation) {
       child.parents.push(entry);
-      entry.children.push({ child, suffix, values, node });
+      entry.children.push({ child, suffix, values, node, source });
     }
     if (t.kind === 'Model' || t.kind === 'Record') {
       for (const p of t.properties ?? []) {
         link(plan(p), '.' + p.name, function* (value) {
           if (isRecord(value) && Object.hasOwn(value, p.name)) yield value[p.name];
-        }, t.id + '.' + p.name);
+        }, t.id + '.' + p.name, (p as Field).source);
       }
     }
     if (t.kind === 'Array') {
@@ -120,51 +153,146 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
     entry.excess = entry.count > capacity;
     for (const parent of entry.parents) {
       parent.count += entry.excess ? 1 : entry.count;
+      // Для объяснения считаем также вклад до отсечек. Повторное ребро
+      // добавляет его снова. Ограничиваем число диапазоном целых JSON.
+      if (entry.saturated || parent.planned > Number.MAX_SAFE_INTEGER - entry.planned) {
+        parent.planned = Number.MAX_SAFE_INTEGER;
+        parent.saturated = true;
+      } else parent.planned += entry.planned;
       if (--parent.pending === 0) ready.push(parent);
+    }
+  }
+
+  function pathCounts(entry: Entry, visited: number, incomplete = false): BoundaryGrowthPaths {
+    return { visited, ...(!entry.pending && { planned: entry.planned, ...(entry.saturated && { saturated: true as const }) }),
+      ...(incomplete && { incomplete: true as const }) };
+  }
+
+  function sampleBranch(examples: GrowthExamples<BoundaryGrowthBranch>, {child, suffix}: Edge,
+      visited: number, incomplete: boolean) {
+    const score = child.pending ? visited : child.planned;
+    if (examples.accepts(score)) {
+      examples.add(score, {suffix, type: child.field.type, paths: pathCounts(child, visited, incomplete)});
     }
   }
 
   let limit: { source?: SourceLocation; message: string } | undefined;
   function expand(root: Entry): Projection {
     const paths: Projection['paths'] = [], ancestors = new Set<SpecType | undefined>();
+    const sources = new GrowthExamples<GrowthSource>(8), cuts: GrowthCut[] = [], cutCounts = boundaryCutCounts();
+    const sampled = new Set<Entry>();
     // У циклической части число путей зависит от предков. Её проверяем
     // во время обхода. У следующего параметра независимый запас.
-    let count = 0, cut: Projection['cut'];
-    function walk(entry: Entry, path: string, node: string | undefined, read: ReadValues): void {
+    let count = 0, sourceCount = 0, limited = 0, cut: Projection['cut'];
+    function stop(entry: Entry, path: string, node: string | undefined, source: SourceLocation | undefined,
+        reason: BoundaryCutReason, count?: number, limit?: number) {
+      if (reason !== 'cycle') limited++;
+      if (++cutCounts[reason] <= 2) cuts.push({entry, path, node, source, reason, depth: ancestors.size, count, limit});
+    }
+    function walk(entry: Entry, path: string, node: string | undefined, incoming: SourceLocation | undefined,
+        read: ReadValues): void {
       const { schema, info, children } = entry;
-      const end = !children.length || ancestors.has(schema) || entry.excess;
-      if ((info || end || ancestors.size >= depth) && ++count > capacity) {
+      const cycle = children.length > 0 && ancestors.has(schema);
+      const end = !children.length || cycle || entry.excess, deep = ancestors.size >= depth;
+      const start = count, limitedBefore = limited;
+      if ((info || end || deep) && ++count > capacity) {
         cut = { path, reason: excess };
+        stop(entry, path, node, incoming, 'capacity', count, capacity);
         return;
       }
-      if (entry.excess) cut ??= { path, reason: excess };
-      if (!end && ancestors.size >= depth) cut ??= { path, reason: 'глубина больше ' + depth };
-      if (info) paths.push({ info, path, node, read });
-      if (end || ancestors.size >= depth) return;
-      ancestors.add(schema);
-      for (const edge of children) {
-        walk(edge.child, path + edge.suffix, edge.node ?? node, function* (value) {
-          for (const parent of read(value)) yield* edge.values(parent);
-        });
-        if (count > capacity) break;
+      if (entry.excess) {
+        cut ??= { path, reason: excess };
+        stop(entry, path, node, incoming, 'estimated-capacity', entry.count, capacity);
+      } else if (cycle) {
+        stop(entry, path, node, incoming, 'cycle');
+      } else if (!end && deep) {
+        cut ??= { path, reason: 'глубина больше ' + depth };
+        stop(entry, path, node, incoming, 'depth', ancestors.size, depth);
       }
-      ancestors.delete(schema);
+      if (info) paths.push({ info, path, node, read });
+
+      let example: GrowthSource | undefined, branches: GrowthExamples<BoundaryGrowthBranch> | undefined;
+      if (!cycle && children.length > 1) {
+        sourceCount++;
+        const score = entry.pending ? children.length : entry.planned;
+        if (sources.accepts(score) && !sampled.has(entry)) {
+          example = {entry, path, node, source: incoming, variants: children.length, paths: {visited: 0}, branches: []};
+          const displaced = sources.add(score, example);
+          if (displaced) sampled.delete(displaced.entry);
+          sampled.add(entry);
+          branches = new GrowthExamples<BoundaryGrowthBranch>(5);
+        }
+      }
+      if (!end && !deep) {
+        ancestors.add(schema);
+        let i = 0;
+        for (; i < children.length; i++) {
+          const edge = children[i];
+          const start = count, limitedBefore = limited;
+          walk(edge.child, path + edge.suffix, edge.node ?? node, edge.node ? edge.source : incoming, function* (value) {
+            for (const parent of read(value)) yield* edge.values(parent);
+          });
+          if (branches) sampleBranch(branches, edge, count - start, limited > limitedBefore);
+          if (count > capacity) {
+            i++;
+            break;
+          }
+        }
+        ancestors.delete(schema);
+        if (branches) for (; i < children.length; i++) sampleBranch(branches, children[i], 0, true);
+      } else if (branches) {
+        for (const edge of children) sampleBranch(branches, edge, 0, true);
+      }
+      if (example) {
+        example.paths = pathCounts(entry, count - start, limited > limitedBefore);
+        example.branches = branches!.items.map(item => item.value);
+      }
     }
-    walk(root, '', undefined, value => [value]);
-    return { paths: count > capacity ? [] : paths, cut };
+    walk(root, '', undefined, undefined, value => [value]);
+    return { paths: count > capacity ? [] : paths, cut, sources: sources.items, cuts, sourceCount, cutCounts };
   }
 
+  const sources = new GrowthExamples<BoundaryGrowthSource>(32);
+  const cuts: BoundaryGrowthCut[] = [], cutCounts = boundaryCutCounts(), sampledCuts = boundaryCutCounts();
+  let parameterCount = 0, limitedParameters = 0, sourceCount = 0;
   function visit(op: Operation, inspect: Inspect) {
     for (const p of op.parameters) {
       const root = plan(p);
       if (!relevant.has(root)) continue;
-      const { paths, cut } = root.projection ??= expand(root);
+      const projection = root.projection ??= expand(root);
+      const { paths, cut } = projection;
       const prefix = 'arg.' + p.name;
-      if (cut) limit ??= { source: op.source, message: op.id + ' ' + prefix + cut.path + ' — ' + cut.reason };
+      const paramNode = op.id + '::parameters.' + p.name;
+      function site({ entry, path, node, source: incoming }: Site) {
+        const location = (node ? incoming : (p as Field).source) ?? source(node ?? paramNode) ?? entry.schema?.source ?? op.source;
+        return { operation: op.id, parameter: p.name, path: prefix + path, type: entry.field.type,
+          kind: entry.schema?.kind ?? 'intrinsic' as const, source: location };
+      }
+      parameterCount++;
+      sourceCount += projection.sourceCount;
+      for (const reason of boundaryCutReasons) cutCounts[reason] += projection.cutCounts[reason];
+      for (const {score, value} of projection.sources) if (sources.accepts(score)) {
+        sources.add(score, {...site(value), variants: value.variants, paths: value.paths, branches: value.branches});
+      }
+      for (const value of projection.cuts) {
+        const {reason, depth, count, limit} = value;
+        if (sampledCuts[reason] < 8) {
+          sampledCuts[reason]++;
+          cuts.push({...site(value), reason, depth, count, limit});
+        }
+      }
+      if (cut) {
+        limitedParameters++;
+        limit ??= { source: op.source, message: op.id + ' ' + prefix + cut.path + ' — ' + cut.reason };
+      }
       for (const { info, path, node, read } of paths) {
-        inspect(info, prefix + path, node ?? op.id + '::parameters.' + p.name, call => read(call.arg[p.name]));
+        inspect(info, prefix + path, node ?? paramNode, call => read(call.arg[p.name]));
       }
     }
   }
-  return { visit, limit: () => limit };
+  function growth(): BoundaryGrowth {
+    return { capacity, depthLimit: depth, parameterCount, limitedParameters, sourceCount, cutCounts,
+      sources: sources.items.map(item => item.value), cuts: boundaryCutReasons.flatMap(reason => cuts.filter(cut => cut.reason === reason)) };
+  }
+  return { visit, growth, limit: () => limit };
 }

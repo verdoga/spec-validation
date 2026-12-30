@@ -18,7 +18,8 @@ const dates = new Map([
   ['plainDate', '2000-01-01'], ['plainTime', '12:00:00'],
   ['utcDateTime', '2000-01-01T12:00:00Z'], ['offsetDateTime', '2000-01-01T12:00:00+01:00'],
 ]);
-const maxSize = 8192;
+export const basicSampleCaps = { combinations: 32, values: 12, depth: 4, size: 8192, work: 1024 } as const;
+const maxSize = basicSampleCaps.size;
 
 function matchesLength(value: unknown, size: number) {
   if (typeof value !== 'string') return false;
@@ -87,13 +88,15 @@ export function visitOperators(expr: unknown, visit: (name: string, argument: un
 }
 
 export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, strong: boolean, limited: Set<SearchLimit>,
-    observations: Observations = new Map(), details: SampleLimit[] = [], index = typeIndex(ir)) {
+    observations: Observations = new Map(), details: SampleLimit[] = [], index = typeIndex(ir),
+    observeLimit?: (code: SampleLimitCode, reason?: string, outcome?: string, resource?: string) => void) {
   const hints: Hints = new Map(), { types } = index;
   const domains = new Map<string, ReturnType<typeof stringDomain>>(), sizes = new Map<string, Set<number>>();
   const positions = new Map<string, Set<Position>>();
-  const combinations = strong ? 96 : 32, perField = strong ? 24 : 12;
-  const maxDepth = strong ? 6 : 4;
+  const combinations = strong ? 96 : basicSampleCaps.combinations, perField = strong ? 24 : basicSampleCaps.values;
+  const maxDepth = strong ? 6 : basicSampleCaps.depth;
   let remaining: number;
+  let outcome: string | undefined;
   function hint<T>(map: Map<string, Set<T>>, op: string, path: string, value: T) {
     const key = op + ':' + path;
     const values = map.get(key);
@@ -145,15 +148,17 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
   }
   const scoped = scopeSamples(ir, hints, observations, perField);
 
-  function limit(op: Operation, path: string, code: SampleLimitCode, info: LimitInfo = {}) {
+  function limit(op: Operation, path: string, code: SampleLimitCode, info: LimitInfo = {}, resource?: string) {
     limited.add(code);
     details.push({ limit: code, operation: op.id, source: op.source, path, ...info });
+    observeLimit?.(code, info.reason, outcome, resource);
   }
   function fields(operation: Operation, specs: (Field & { name: string })[], path: string, depth: number,
       schema = path, tuple = false): Arguments[] {
     const choices: Choices = [];
     for (const p of specs) {
       if (remaining < 0) {
+        observeLimit?.('value-size', 'field-count', outcome);
         if (!p.optional) return [];
         continue;
       }
@@ -166,6 +171,7 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
   function values(operation: Operation, spec: Field, path: string, depth: number, schema = path): unknown[] {
     if (--remaining < 0) {
       if (remaining === -1) limit(operation, path, 'value-size', { reason: 'field-count' });
+      else observeLimit?.('value-size', 'field-count', outcome);
       return [];
     }
     if (depth > maxDepth) { limit(operation, path, 'value-depth'); return []; }
@@ -176,10 +182,10 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     if (key !== bound) for (const value of hints.get(bound) ?? []) direct.add(value);
     const before = details.length, distinct = new Map<string, unknown>();
     const seenLimits = new Set<SampleLimitCode>();
-    function fail(code: SampleLimitCode, info?: LimitInfo) {
-      if (seenLimits.has(code)) return;
+    function fail(code: SampleLimitCode, info?: LimitInfo, resource?: string) {
+      if (seenLimits.has(code)) { observeLimit?.(code, info?.reason, outcome, resource); return; }
       seenLimits.add(code);
-      limit(operation, path, code, { type: original, ...info });
+      limit(operation, path, code, { type: original, ...info }, resource);
     }
     function offer(value: unknown) {
       if (value === undefined) return false;
@@ -193,7 +199,7 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
         }
       }
       const match = index.normalize(value, original, spec);
-      if (match.reason) fail('no-values', { reason: match.reason });
+      if (match.reason) fail('no-values', { reason: match.reason }, match.resource);
       if (match.error) return false;
       const encoded = JSON.stringify(value);
       if (encoded.length > maxSize) { fail('value-size', { reason: 'json-size' }); return false; }
@@ -343,9 +349,11 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
   }
 
   return (operation: Operation) => {
-    remaining = strong ? 4096 : 1024;
+    outcome = undefined;
+    remaining = strong ? 4096 : basicSampleCaps.work;
     const args = fields(operation, operation.parameters, 'arg', 0);
     const outcomes = operation.returns.flatMap<Outcome>(type => {
+      outcome = type;
       const results = values(operation, { type }, 'result', 0);
       if (!results.length) return [{ type }];
       return results.map(value => ({ type, value }));

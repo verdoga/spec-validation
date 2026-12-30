@@ -13,15 +13,16 @@ node tools/validators/validate.mjs --root tools/contracts/examples/counters \
   --stage feasibility --timeout feasibility=30 --format json
 ```
 
-Первый отчёт показывает счётчики и до пяти примеров исходов. Во втором
-откройте `results[].report.feasibility` у `id: "contracts"`. Смотрите
+Первый отчёт показывает счётчики и до пяти примеров исходов, включая
+достигнутые пределы и краткие наблюдения по условиям. Во втором откройте
+`results[].report.feasibility` у `id: "contracts"`. Смотрите
 `operation`, `outcome`, `error`, `status` и `reason` в `results`.
 
 | Статус исхода | Как читать |
 |---|---|
 | `possible` | `witness` содержит проверенные значения аргументов `arg` и результата `result`. При наличии протокола или снимка смотрите также `states`, `afterStates`, `guards` и `snapshot` с `old` и `new` |
 | `impossible` | Достаточное основание исключения в поддерживаемой части условий. `rules` указывает правила и координаты. При `all-states-exclude-outcome` смотрите `states` с причинами запрета по состояниям |
-| `unknown` | Причина в `reason`. Например, `no-witness`, `no-values`, `condition-unknown`, `missing-transition`, `conflicting-outcome`, `additional-obligations`, `invalid-condition`, `invalid-model` или `limit` |
+| `unknown` | Причина в `reason`. [Диагностика](feasibility-diagnosis.md) в `diagnosis` выделяет достигнутый предел, отсутствие контекста, ошибку объявления, проверенные отклонения или отсутствие примера. [Наблюдения](feasibility-conditions.md) находятся в `conditionObservations.entries` |
 
 Пример подтверждает один модельный вызов. Проверка учитывает типы и
 инварианты значений, предусловия, постусловия, инварианты операции и
@@ -67,7 +68,8 @@ op submit(): true | Refused;
 означает `unresolved-outcomes` или `limit`, а `not-evaluated` с причиной
 `empty` означает, что подходящих исходов нет. При `examplesTruncated: true`
 список `results` сокращён до 10 000 записей или примерно 8 миллионов
-символов JSON. Счётчики сохраняются.
+символов JSON. Счётчики сохраняются, включая категории и достигнутые
+пределы в `unknownSummary`.
 
 Поиск примеров использует конечные выборки, в том числе логические значения,
 члены перечислений и значения рядом с границами условий. Отсутствие примера
@@ -83,4 +85,4 @@ op submit(): true | Refused;
 пределы числа состояний и размера примеров действуют и при этом запуске.
 [`--timeout feasibility=30`](../cli/timeouts.md) отдельно ограничивает время.
 
-[Этапы](../cli/stages.md) · [Область после статической ошибки](../cli/partial-analysis.md)
+[Этапы](../cli/stages.md) · [Область после статической ошибки](../cli/partial-analysis.md) · [Ширина входов](input-width.md) · [Использование полей](input-usage.md) · [Рост путей границ](boundary-growth.md)

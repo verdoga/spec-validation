@@ -13,12 +13,18 @@ import { feasibilitySamples } from './feasibility-samples.mjs';
 import { fixtureBuilder } from './feasibility-fixtures.mjs';
 import { contextRules, findWitness, references, statePath, valueChecker,
   type Branch, type Protocol, type Target } from './feasibility-search.mjs';
-import type { FeasibilityOutcome, FeasibilityReason, FeasibilityReport, FeasibilityState } from './feasibility-model.mjs';
+import { conditionObservationOutput, conditionObservations, type ObserveCondition } from './feasibility-observations.mjs';
+import { conditionCheckLimit, feasibilityCaps, feasibilityDiagnosis, feasibilityDiagnosisOutput,
+  type FeasibilityDiagnosis, type FeasibilityLimitPhase, type ReportLimit } from './feasibility-diagnosis.mjs';
+import type { FeasibilityConditionObservations, FeasibilityOutcome, FeasibilityReason, FeasibilityReport,
+  FeasibilityState } from './feasibility-model.mjs';
 import type { Operation, Rule, Spec } from './model.mjs';
 import type { Spend } from './outcome-solver.mjs';
 
-export type { FeasibilityOutcome, FeasibilityReason, FeasibilityReport, FeasibilityRule, FeasibilityState,
-  FeasibilityWitness } from './feasibility-model.mjs';
+export type { FeasibilityConditionObservation, FeasibilityConditionObservations, FeasibilityOutcome, FeasibilityReason,
+  FeasibilityReport, FeasibilityRule, FeasibilityState, FeasibilityWitness } from './feasibility-model.mjs';
+export type { FeasibilityDiagnosis, FeasibilityDiagnosisCategory, FeasibilityLimit, FeasibilityLimitCode, FeasibilityLimitPhase,
+  FeasibilityUnknownSummary } from './feasibility-diagnosis.mjs';
 
 type ProtocolDeclaration = Omit<Protocol, 'controlled' | 'states'> & { terminal: ReadonlySet<string> };
 type Plan = Omit<Target, 'protocols'> & {
@@ -26,13 +32,15 @@ type Plan = Omit<Target, 'protocols'> & {
   branches: Map<string, Map<string, Map<string, Branch>>>;
   sampleRules: Rule[];
   oldOnly: Rule[];
-  incompleteStateView?: true;
+  stateRequirements: Map<string, Rule>;
+  incompleteStateView: Set<Rule>;
 };
-type Invalid = { reason: 'invalid-model' | 'invalid-condition' | 'limit'; rules?: Rule[] };
+type Invalid = { reason: 'invalid-model' | 'invalid-condition' | 'limit'; rules?: Rule[]; expressionPath?: string };
 type Proof = ReturnType<typeof checkOutcomeConditions>;
 
 const kinds = new Set(['requires', 'ensures', 'invariant', 'transition', 'outcome', 'snapshot', ...contextRules]);
-const maxRules = 256, maxParameters = 64, maxStateCases = 64, maxProtocols = 12, maxResultsPerOperation = 96;
+const { rules: maxRules, parameters: maxParameters, states: maxStateCases, protocols: maxProtocols,
+  outcomes: maxResultsPerOperation } = feasibilityCaps;
 const feasibilityRule = (rule: Rule) => !rule.subject &&
   (kinds.has(rule.kind) || timingPolicy(rule.kind) || predicate(rule) !== undefined);
 const setupWork = (operation: Operation, rules: readonly Rule[]) => rules.length + operation.parameters.length;
@@ -75,12 +83,14 @@ function stronger(current: FeasibilityReason, next: FeasibilityReason) {
 }
 
 function prepare(operation: Operation, rules: Rule[], catalog: Map<string, ProtocolDeclaration>, namespaces: Set<string>,
-    outcomes: Set<string>, spend: Spend): Plan | Invalid {
+    outcomes: Set<string>, spend: Spend, reportLimit: ReportLimit): Plan | Invalid {
+  if (rules.length > maxRules) reportLimit('operation-rules', 'prepare');
+  if (operation.parameters.length > maxParameters) reportLimit('operation-parameters', 'prepare');
   if (!supportedSize(operation, rules) || !spend(setupWork(operation, rules))) {
     return { reason: 'limit' };
   }
   const plan: Plan = { before: [], after: [], additional: [], protocols: new Map(), branches: new Map(),
-    conditions: new Map(), sampleRules: [], oldOnly: [] };
+    conditions: new Map(), sampleRules: [], oldOnly: [], stateRequirements: new Map(), incompleteStateView: new Set() };
   function addProtocol(name: string, controlled: boolean) {
     const protocol = catalog.get(name);
     if (!protocol?.known.has(protocol.rule.args[0])) return false;
@@ -127,13 +137,22 @@ function prepare(operation: Operation, rules: Rule[], catalog: Map<string, Proto
     if (contextRules.has(kind) || timingPolicy(kind) ||
         expr !== undefined && !['requires', 'ensures', 'invariant', 'transition'].includes(kind)) plan.additional.push(rule);
     if (expr === undefined) {
-      if (kind === 'requires' || kind === 'invariant' || kind === 'ensures') return { reason: 'invalid-condition', rules: [rule] };
+      if (kind === 'requires' || kind === 'invariant' || kind === 'ensures') {
+        return { reason: 'invalid-condition', rules: [rule], expressionPath: '$' };
+      }
       continue;
     }
     const check = prepareCondition(expr);
     if (!check) {
-      const limited = validateCondition(expr).some(item => item.conditionLimit !== undefined);
-      return { reason: limited ? 'limit' : 'invalid-condition', rules: [rule] };
+      const issues = validateCondition(expr);
+      const limited = issues.find(item => item.conditionLimit !== undefined);
+      for (const { conditionLimit } of issues) {
+        if (!conditionLimit) continue;
+        const code = conditionCheckLimit(conditionLimit);
+        if (code) reportLimit(code, 'prepare');
+      }
+      return { reason: limited ? 'limit' : 'invalid-condition', rules: [rule],
+        expressionPath: limited?.conditionLimit?.path ?? issues[0]?.path ?? '$' };
     }
     plan.conditions.set(rule, check);
     plan.sampleRules.push(rule);
@@ -148,32 +167,40 @@ function prepare(operation: Operation, rules: Rule[], catalog: Map<string, Proto
       } else if (operator === 'inState' || operator === 'entered' || operator === 'exited') invalidState = true;
       else if (name !== undefined && namespaces.has(name) ||
           catalog.size && operator === 'path' && typeof arg === 'string' && ['old', 'new', 'state'].includes(arg)) {
-        plan.incompleteStateView = true;
+        plan.incompleteStateView.add(rule);
       }
     });
-    if (invalidState) return { reason: 'invalid-model', rules: [rule] };
+    if (invalidState) return { reason: 'invalid-model', rules: [rule], expressionPath: '$' };
     if (!spend(work)) return { reason: 'limit', rules: [rule] };
     for (const member of requiredStates(rule)) {
       const name = protocolOf(member), protocol = catalog.get(name);
-      if (protocol?.known.has(member) && !protocol.terminal.has(member)) addProtocol(name, true);
+      if (protocol?.known.has(member) && !protocol.terminal.has(member) && addProtocol(name, true)) {
+        if (!plan.stateRequirements.has(member)) plan.stateRequirements.set(member, rule);
+      }
     }
     if (!readsAfter && (kind === 'ensures' || kind === 'invariant')) plan.oldOnly.push(rule);
   }
-  if (plan.protocols.size > maxProtocols) return { reason: 'limit' };
+  if (plan.protocols.size > maxProtocols) {
+    reportLimit('operation-protocols', 'prepare');
+    return { reason: 'limit' };
+  }
   if (plan.snapshot && [...plan.protocols.keys()].some(name => name === 'data' || name.startsWith('data.'))) {
     return { reason: 'invalid-model', rules: [plan.snapshot] };
   }
   return plan;
 }
 
-function stateCases(target: Target, oldOnly: Rule[],
-    check: (before: Rule[], after: Rule[], protocol?: string, from?: string, to?: string) => Proof, spend: Spend) {
+function stateCases(target: Target, oldOnly: Rule[], stateRequirements: Map<string, Rule>,
+    check: (before: Rule[], after: Rule[], protocol?: string, from?: string, to?: string) => Proof, spend: Spend,
+    observe: ObserveCondition, reportLimit: ReportLimit) {
   const states: FeasibilityState[] = [], choices: string[][] = [];
   let blocked: FeasibilityState[] | undefined, uncertain: FeasibilityReason = 'no-witness';
   for (const { name, members, rule, controlled, states: branches } of target.protocols) {
     const excluded: FeasibilityState[] = [], candidates: string[] = [];
     const preferred = new Set<string>();
+    let hasEdges = false;
     for (const [member, branch] of branches) {
+      hasEdges ||= branch.edges.length > 0;
       if (branch.edges.some(edge => edge.args[1] === member)) preferred.add(member);
     }
     for (const member of branches.keys()) preferred.add(member);
@@ -197,21 +224,32 @@ function stateCases(target: Target, oldOnly: Rule[],
         }
         return true;
       }
-      if (!controlled || branch?.edges.length) candidates.push(member);
-      else uncertain = stronger(uncertain, 'missing-transition');
+      const needsTransition = controlled && !branch?.edges.length;
+      if (!needsTransition) candidates.push(member);
 
       // При изменении состояния доказываем запрет только по условиям, не
       // зависящим от цели. Наличие перехода проверяется для самого примера.
       const after = controlled ? oldOnly : target.after;
-      if (!target.before.length && !after.length) return true;
-      const proof = check(target.before, after, name, member, member);
-      if (proof.status === 'limit') return false;
-      if (proof.status === 'impossible') {
-        if (candidates.at(-1) === member) candidates.pop();
-        const row: FeasibilityState = { protocol: name, state: member, reason: 'conditions-exclude-outcome',
-          rules: references(proof.rules) };
-        excluded.push(row);
-        states.push(row);
+      if (target.before.length || after.length) {
+        const proof = check(target.before, after, name, member, member);
+        if (proof.status === 'limit') return false;
+        if (proof.status === 'impossible') {
+          if (!needsTransition) candidates.pop();
+          const row: FeasibilityState = { protocol: name, state: member, reason: 'conditions-exclude-outcome',
+            rules: references(proof.rules) };
+          excluded.push(row);
+          states.push(row);
+          return true;
+        }
+      }
+      if (needsTransition) {
+        const requirement = stateRequirements.get(member);
+        const anchor = branch?.allowed ?? requirement;
+        // Ветка в другом состоянии уже задаёт путь поиска. Пропуск не
+        // объясняет её отказ без явной привязки к состоянию без дуги.
+        if (anchor || !hasEdges) uncertain = stronger(uncertain, 'missing-transition');
+        if (anchor) observe({ phase: 'state', verdict: 'missing-transition', rule: anchor,
+          ...(anchor === requirement && { expressionPath: '$' }), protocol: name, from: member });
       }
       return true;
     }
@@ -221,6 +259,7 @@ function stateCases(target: Target, oldOnly: Rule[],
     }
     let checked = 0;
     for (const member of orderedStates()) {
+      if (checked >= maxStateCases) reportLimit('protocol-states', 'state');
       if (checked >= maxStateCases || !visit(member)) { uncertain = 'limit'; break; }
       checked++;
     }
@@ -256,30 +295,43 @@ export function analyzeFeasibility(ir: Spec): FeasibilityReport {
     }
   }
 
-  const limit = currentLimits()['outcome-work'];
+  const compute = currentLimits(), limit = compute['outcome-work'];
   const countDiagnostics = { error: 0, warning: 0 };
-  let globalWork = 4_000_000, remainingOutput = 8 * 1024 * 1024, hasLimit = false;
-  function add(row: FeasibilityOutcome) {
+  let globalWork = feasibilityCaps.globalWork, remainingOutput = 8 * 1024 * 1024, hasLimit = false;
+  const observationOutput = conditionObservationOutput(remainingOutput);
+  const diagnosisOutput = feasibilityDiagnosisOutput(compute);
+  function add(row: FeasibilityOutcome, detail?: FeasibilityConditionObservations, diagnosis?: FeasibilityDiagnosis) {
     report.total++;
     report[row.status]++;
-    if (row.reason === 'limit') hasLimit = true;
+    if (row.reason === 'limit' || diagnosis?.category === 'resource-limit') hasLimit = true;
+    if (diagnosis) diagnosisOutput.count(diagnosis);
     if (report.examplesTruncated) return;
-    if (report.results.length >= 10_000 || (remainingOutput -= JSON.stringify(row).length) < 0) {
+    const size = JSON.stringify(row).length;
+    if (report.results.length >= 10_000 || size > remainingOutput) {
       report.examplesTruncated = true;
-    } else report.results.push(row);
+      return;
+    }
+    remainingOutput -= size;
+    report.results.push(row);
+    if (diagnosis) diagnosisOutput.keep(row, diagnosis);
+    observationOutput.add(row, detail);
   }
 
   for (const operation of ir.operations) {
     const outcomes = new Set(operation.returns);
     if (!outcomes.size) continue;
-    let localWork = limit, searchWork = Math.min(limit, 12_000), checked = 0;
-    const spend = (amount = 1) => {
+    let localWork = limit, searchWork = Math.min(limit, feasibilityCaps.operationSearch), checked = 0;
+    const spend = (reportLimit: ReportLimit, phase: FeasibilityLimitPhase, amount = 1) => {
+      if (amount > localWork) reportLimit('operation-work', phase);
+      if (amount > globalWork) reportLimit('global-work', phase);
       if (amount > localWork || amount > globalWork) return false;
       localWork -= amount;
       globalWork -= amount;
       return true;
     };
-    const plan = prepare(operation, owned.get(operation.id) ?? [], catalog, namespaces, outcomes, spend);
+    const preparation = feasibilityDiagnosis();
+    const plan = prepare(operation, owned.get(operation.id) ?? [], catalog, namespaces, outcomes,
+      amount => spend(preparation.limit, 'prepare', amount), preparation.limit);
     let samples: ReturnType<typeof feasibilitySamples> | undefined;
     let sampledResults: Map<string, unknown[]> | undefined;
     const fields = new Map(operation.parameters.map(p => [p.name, p.type]));
@@ -288,23 +340,40 @@ export function analyzeFeasibility(ir: Spec): FeasibilityReport {
       const error = index.types.get(outcome)?.error === true;
       const row = { operation: operation.id, outcome, error };
       if ('reason' in plan) {
-        add({ ...row, status: 'unknown', reason: plan.reason, ...(plan.rules && { rules: references(plan.rules) }) });
+        const observations = conditionObservations();
+        for (const rule of plan.rules ?? []) {
+          if (plan.reason === 'limit' && plan.expressionPath === undefined) continue;
+          observations.observe({ phase: 'prepare', rule, expressionPath: plan.expressionPath,
+            verdict: plan.reason === 'limit' ? 'unknown' : 'invalid' });
+        }
+        add({ ...row, status: 'unknown', reason: plan.reason, ...(plan.rules && { rules: references(plan.rules) }) },
+          observations.finish(), preparation.finish(plan.reason));
         continue;
       }
-      if (checked++ >= maxResultsPerOperation || !spend()) { add({ ...row, status: 'unknown', reason: 'limit' }); continue; }
+      const diagnosis = feasibilityDiagnosis();
+      const reportLimit = diagnosis.limit;
+      if (checked >= maxResultsPerOperation) reportLimit('operation-outcomes', 'outcome');
+      if (checked++ >= maxResultsPerOperation || !spend(reportLimit, 'outcome')) {
+        add({ ...row, status: 'unknown', reason: 'limit' }, undefined, diagnosis.finish('limit'));
+        continue;
+      }
       if (!booleanOutcomes.has(outcome)) booleanOutcomes.set(outcome, resultBooleans(index, outcome));
       const booleanResult = booleanOutcomes.get(outcome)!;
       const isBoolean = (_rule: Rule, path: string) => path === 'result' ? booleanResult
         : path.startsWith('arg.') && !path.slice(4).includes('.') && index.valueKind(fields.get(path.slice(4)) ?? '') === 'boolean';
-      function proof(before: Rule[], after: Rule[], protocol = '', from = '', to = '') {
+      function proof(phase: FeasibilityLimitPhase, before: Rule[], after: Rule[], protocol = '', from = '', to = '') {
         const previous = localWork;
-        const answer = checkOutcomeConditions({ outcome, before, after, protocol, from, to }, isBoolean, testResult, spend);
+        let spent = true;
+        const answer = checkOutcomeConditions({ outcome, before, after, protocol, from, to }, isBoolean, testResult,
+          amount => (spent = spend(reportLimit, phase, amount)));
+        if (answer.status === 'limit' && answer.reason === 'depth') reportLimit('proof-depth', phase);
+        if (answer.status === 'limit' && answer.reason === 'type-index' && spent) reportLimit('proof-type-index-work', phase);
         if (before.length || after.length) recordOutcome({ operation: operation.id, state: from || '*', outcome,
           used: previous - localWork, limited: answer.status === 'limit' });
         return answer;
       }
 
-      const conclusion = error && after.length ? proof([], after) : undefined;
+      const conclusion = error && after.length ? proof('postcondition-proof', [], after) : undefined;
       if (conclusion?.status === 'impossible') {
         const declared: Rule[] = [];
         for (const states of plan.branches.get(outcome)?.values() ?? []) for (const branch of states.values()) {
@@ -321,17 +390,23 @@ export function analyzeFeasibility(ir: Spec): FeasibilityReport {
           ...(declared.length && { otherRule: declared[0].id }), rules: rules.map(rule => rule.id) });
         continue;
       }
-      const global = proof(plan.before, plan.after);
+      const global = proof('outcome-proof', plan.before, plan.after);
       if (global.status === 'impossible') {
         add({ ...row, status: 'impossible', reason: 'conditions-exclude-outcome', rules: references(global.rules) });
         continue;
       }
-      if (global.status === 'limit') { add({ ...row, status: 'unknown', reason: 'limit' }); continue; }
+      if (global.status === 'limit') {
+        add({ ...row, status: 'unknown', reason: 'limit' }, undefined, diagnosis.finish('limit'));
+        continue;
+      }
 
       const protocols = [...plan.protocols].map(([name, protocol]) =>
         ({ ...protocol, states: plan.branches.get(outcome)?.get(name) ?? new Map<string, Branch>() }));
       const target = { ...plan, protocols };
-      const { states, blocked, choices, uncertain } = stateCases(target, plan.oldOnly, proof, spend);
+      const observations = conditionObservations();
+      const { states, blocked, choices, uncertain } = stateCases(target, plan.oldOnly, plan.stateRequirements,
+        (before, after, protocol, from, to) => proof('state-proof', before, after, protocol, from, to),
+        amount => spend(reportLimit, 'state', amount), observations.observe, reportLimit);
       const scope = states.length ? { states } : {};
       if (blocked) {
         const supporting = new Map(blocked.flatMap(state => state.rules).map(rule => [rule.id, rule]));
@@ -339,16 +414,26 @@ export function analyzeFeasibility(ir: Spec): FeasibilityReport {
         continue;
       }
       let reason: FeasibilityReason = uncertain;
-      const note = (next: FeasibilityReason) => { reason = stronger(reason, next); };
+      const note = (next: FeasibilityReason) => {
+        reason = stronger(reason, next);
+        if (next === 'condition-unknown' || next === 'additional-obligations' || next === 'missing-transition') diagnosis.incomplete();
+        if (next === 'invalid-condition') diagnosis.invalid();
+      };
       const haveStates = choices.every(group => group.length);
-      let targetWork = Math.min(limit, 2200);
+      let targetWork = Math.min(limit, feasibilityCaps.outcomeSearch);
       const seek = (amount = 1) => {
+        if (amount > targetWork) reportLimit('outcome-search-work', 'search');
+        if (amount > searchWork) reportLimit('operation-search-work', 'search');
         if (amount > targetWork || amount > searchWork) return false;
         targetWork -= amount;
         searchWork -= amount;
         return true;
       };
-      if (plan.incompleteStateView) note('condition-unknown');
+      if (plan.incompleteStateView.size) {
+        note('condition-unknown');
+        for (const rule of plan.incompleteStateView) observations.observe({ phase: 'prepare', rule, verdict: 'unknown',
+          expressionPath: '$' });
+      }
       else if (haveStates && seek(16)) {
         if (!samples) {
           samples = feasibilitySamples(operation, ir.types, index, plan.sampleRules,
@@ -361,17 +446,26 @@ export function analyzeFeasibility(ir: Spec): FeasibilityReport {
           }
         }
         const witness = findWitness(operation, outcome, target, samples, choices, sampledResults?.get(outcome) ?? [],
-          index, checkValue, seek, note);
+          index, checkValue, seek, note, observations.observe, diagnosis);
         if (witness) {
           add({ ...row, ...scope, status: 'possible', reason: 'witness', witness });
           continue;
         }
-        if (samples.limited || samples.limitedOutcomes.has(outcome) ||
-            [...samples.limits].some(value => value !== 'no-values')) note('limit');
+        for (const { code, phase } of samples.limitsFor(outcome)) {
+          note('limit');
+          reportLimit(code, phase);
+        }
       } else if (haveStates) reason = 'limit';
-      add({ ...row, ...scope, status: 'unknown', reason });
+      add({ ...row, ...scope, status: 'unknown', reason }, observations.finish(), diagnosis.finish(reason));
     }
   }
+  if (report.unknown) {
+    const { summary, remaining, truncated } = diagnosisOutput.finish(remainingOutput);
+    report.unknownSummary = summary;
+    remainingOutput = remaining;
+    if (truncated) report.diagnosesTruncated = true;
+  }
+  if (observationOutput.finish(remainingOutput)) report.conditionObservationsTruncated = true;
 
   for (const severity of ['error', 'warning'] as const) {
     const omitted = countDiagnostics[severity] - 128;

@@ -4,6 +4,7 @@ import { writeJsonReport } from "./json-report.mjs";
 import { metrics as coverageMetrics } from "./coverage.mjs";
 import { analysisPhaseLines, summarizeAnalysisPhases } from "./analysis-phase-summary.mjs";
 import { analysisAreaLabels } from "./analysis-scope-summary.mjs";
+import { analysisDetailLines } from "./analysis-detail-lines.mjs";
 import { diagnosticLines } from "./diagnostic-groups.mjs";
 import type { GraphMetrics } from "./analysis.mjs";
 import type { Numeric } from "./exact.mjs";
@@ -11,7 +12,6 @@ import type { FormalizationSection } from "./formalization.mjs";
 import { formalizationMatrixLines } from "./formalization-matrix.mjs";
 import type { CompletenessMetric, CompletenessReport } from "./completeness.mjs";
 import type { DataFlowReport } from "./dataflow.mjs";
-import type { ImpactReport } from "./impact-model.mjs";
 import type { MutationReport, MutationResult, MutationSummary } from "./mutation-model.mjs";
 import { skipLines, type SkipName } from "./skip-plan.mjs";
 import type { ReportFormat, ValidationReport } from "./validation-report.mjs";
@@ -114,9 +114,7 @@ function textReport(console: Console, report: ValidationReport) {
   }
   if ("results" in report.mutations) mutationReport(console, report.mutations, stage === "mutations");
   designSummary(console, report);
-  if (stage === "impact" && report.impact && "results" in report.impact) {
-    for (const line of impactLines(report.impact)) console.log(line);
-  }
+  for (const line of analysisDetailLines(report, "impact")) console.log(line);
   if (report.strong || ["boundaries","reachability","counterexamples"].includes(stage)) {
     const {boundaries, reachability, counterexamples} = report;
     const search = reachability && "sampleLimits" in reachability ? reachability : counterexamples;
@@ -138,31 +136,6 @@ function textReport(console: Console, report: ValidationReport) {
     }
   }
   if (report.graphs) console.log("Графы\n" + JSON.stringify(report.graphs));
-}
-
-function* impactLines({results, mode}: ImpactReport) {
-  const limit = 20;
-  let total = 0;
-  for (const row of results) {
-    if (total++ < limit) {
-      if ("counts" in row) {
-        yield "  "+row.target+" → прямых операций "+row.counts.direct+
-          ", косвенных "+row.counts.indirect+", сценариев "+row.counts.scenarios;
-      } else {
-        const ops = row.operations.slice(0, 10).join(", ") || "нет операций";
-        const tail = row.operations.length > 10 ? ", ещё "+(row.operations.length-10) : "";
-        yield "  "+row.target+" → "+ops+tail;
-      }
-    }
-    if (!("chains" in row)) continue;
-    for (let i=0; i<row.chains.length && total+i<limit; i++) {
-      const c = row.chains[i];
-      yield "    "+c.caller+" — "+c.origin+" → "+c.parameter+" ("+c.observations.length+" наблюдений)";
-    }
-    total += row.chains.length;
-  }
-  if (total > limit) yield "  Ещё строк "+(total-limit)+", полный отчёт — --format json";
-  if (mode === "compact") yield "  Общий граф доступен в JSON. Для отдельной цели используйте --target.";
 }
 
 interface Limit {
@@ -300,16 +273,26 @@ function designSummary(console: Console, report: ValidationReport) {
   if (impact) line("impact", impact, "mode" in impact ?
     "обработано целей " + impact.processed + "/" + impact.total + ", формат " + impact.mode +
       ", операций " + impact.operations.length + ", сценариев " + impact.scenarios.length : undefined);
-  if (complexity) line("complexity", complexity, complexity.status === "not-evaluated" ? undefined :
-    "вызовов " + complexity.calls + ", циклов " + complexity.cyclic + ", точек сочленения " + complexity.articulations.length);
+  if (complexity) {
+    line("complexity", complexity, complexity.status === "not-evaluated" ? undefined :
+      "вызовов " + complexity.calls + ", циклов " + complexity.cyclic + ", точек сочленения " + complexity.articulations.length);
+    if (!report.skipReasons?.complexity && complexity.inputWidth && complexity.inputUsage) {
+      for (const detail of analysisDetailLines(report, "complexity")) console.log(detail);
+    }
+  }
   if (termination) line("termination", termination, termination.status === "not-evaluated" ? undefined :
     "без выхода " + termination.withoutExit + ", замкнутых циклов " + termination.closedCycles);
   if (reachability) line("reachability", reachability, reachability.status === "not-evaluated" ? undefined :
     "подтверждено " + reachability.confirmed + "/" + reachability.total + ", неизвестно " + reachability.unknown);
   if (counterexamples) line("counterexamples", counterexamples, counterexamples.status === "not-evaluated" ? undefined :
     "примеров " + counterexamples.total);
-  if (boundaries) line("boundaries", boundaries, boundaries.status === "not-evaluated" ? undefined :
-    "граничных точек " + boundaries.covered + "/" + boundaries.total);
+  if (boundaries) {
+    line("boundaries", boundaries, boundaries.status === "not-evaluated" ? undefined :
+      "граничных точек " + boundaries.covered + "/" + boundaries.total);
+    if (!report.skipReasons?.boundaries && "growth" in boundaries) {
+      for (const detail of analysisDetailLines(report, "boundaries")) console.log(detail);
+    }
+  }
   if (minimize) line("minimize", minimize, minimize.status === "not-evaluated" ? undefined :
     "оставить " + minimize.kept.length + "/" + minimize.total + ", проверено " + (minimize.verified ? "да" : "нет"));
 }
@@ -350,7 +333,7 @@ function formalizationSummary(report: Formalization) {
 // Внутренний обмен с общим CLI. Сводка содержит только данные для summary(),
 // включая все диагностики. Полный JSON при запросе идёт отдельным потоком.
 function bridgeSummary(report: ValidationReport) {
-  const {dataflow, resources, system, completeness} = report;
+  const {dataflow, resources, system, completeness, complexity} = report;
   const {ok, stage, strong, diagnostics, metrics, coverage, mutations, formalization, impact, minimize} = report;
   const computation = [...computationLines(report)];
   const graphCounts: Record<string, Scalar | Counts> = counts(metrics);
@@ -390,12 +373,19 @@ function bridgeSummary(report: ValidationReport) {
       data:{...counts(completeness.data), categories:{transfers:counts(completeness.data.categories.transfers)}},
       ...(stage === "completeness" && {gaps:completeness.gaps.slice(0,20)}),
     })},
-    impact: impact && {...counts(impact), ...(stage === "impact" && "results" in impact && {lines:[...impactLines(impact)]})},
-    complexity: report.complexity && counts(report.complexity),
+    impact: impact && {...counts(impact), ...(stage === "impact" && "results" in impact && {
+      lines:[...analysisDetailLines(report, "impact")],
+    })},
+    complexity: complexity && {...counts(complexity), ...(complexity.inputWidth && complexity.inputUsage && {
+      inputWidth:counts(complexity.inputWidth), inputUsage:counts(complexity.inputUsage),
+      lines:[...analysisDetailLines(report, "complexity")],
+    })},
     termination: report.termination && counts(report.termination),
     reachability: report.reachability && counts(report.reachability),
     counterexamples: report.counterexamples && counts(report.counterexamples),
-    boundaries: report.boundaries && counts(report.boundaries),
+    boundaries: report.boundaries && {...counts(report.boundaries), ...("growth" in report.boundaries && {
+      lines:[...analysisDetailLines(report, "boundaries")],
+    })},
     minimize: minimize && {...counts(minimize), ...("kept" in minimize && {keptCount:minimize.kept.length})},
     formalization: formalization && formalizationSummary(formalization),
     ...(stage === "formalization" && formalization?.status === "evaluated" && {

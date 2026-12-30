@@ -35,7 +35,7 @@ node tools/validators/validate.mjs --list-stages --format json
 | `feasibility` | `check`, [выполнимость исходов](../design/feasibility.md), основания запрета и допустимые примеры |
 | `changes` | `check`, [изменения и сохранность полей](../design/changes.md) снимка по ветвям |
 | `termination` | `check` и поиск путей к завершению |
-| `complexity` | `check` и анализ связности операций |
+| `complexity` | `check`, связность операций и [ширина входных контрактов](../design/input-width.md) |
 
 ## Сценарии обязательны
 

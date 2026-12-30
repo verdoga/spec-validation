@@ -169,6 +169,7 @@ npm run --silent validate -- --compare before.json after.json --format json
 - [Точечная проверка](docs/contracts/cli/focus.md) · [Исходы из состояния](docs/contracts/cli/focus-outcomes.md) · [Вычислительные лимиты](docs/contracts/cli/limits.md) · [Подготовка модели](docs/contracts/cli/cache.md)
 - [Матрица свидетельств по операциям](docs/contracts/cli/formalization.md#свидетельства-по-операциям) · [Заключение и сводка проверки](docs/contracts/cli/summary.md)
 - [Частичная проверка](docs/contracts/cli/partial-analysis.md) · [План исправлений](docs/contracts/cli/priorities.md) · [Сравнение отчётов](docs/contracts/cli/compare.md)
+- [Ширина входных контрактов](docs/contracts/design/input-width.md) · [Использование полей](docs/contracts/design/input-usage.md) · [Рост путей границ](docs/contracts/design/boundary-growth.md) · [Выполнимость исходов](docs/contracts/design/feasibility.md)
 
 ## Разработчику
 

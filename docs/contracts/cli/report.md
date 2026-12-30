@@ -107,7 +107,7 @@ CLI пишет единый документ JSON в UTF-8 по частям. Д
 
 | Раздел | Как читать |
 |---|---|
-| [`feasibility`](../design/feasibility.md) | `results` содержит выводы `possible`, `impossible`, `unknown` по исходам. Смотрите `witness`, `rules`, `states` и `reason` |
+| [`feasibility`](../design/feasibility.md) | `results` содержит выводы `possible`, `impossible`, `unknown` по исходам. Смотрите `witness`, `rules`, `states`, `reason` и [диагностику неизвестных исходов](../design/feasibility-diagnosis.md) в `diagnosis` и `unknownSummary` |
 | [`changes`](../design/changes.md) | `totals` содержит счётчики по ветвям, `results` — выводы `preserved`, `allowed`, `unknown`. Для обоих режимов JSON используйте `expandChanges` |
 | [`priorities`](priorities.md) | `causes` показывает диагностики и оценки `unlockedChecks`, `blockedChecks` с примерами целей |
 | [`partialAnalysis`](partial-analysis.md) | Области автоматически продолженных проверок, заблокированные цели и ссылки на причины |

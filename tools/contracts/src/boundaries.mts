@@ -5,6 +5,7 @@ import { createSimulator } from './trace.mjs';
 import { arrayType, integerRange, typeIndex, type TypeIndex } from './trace-types.mjs';
 import { boundaryExpressions, countCondition, integral, type Analysis, type Comparison } from './boundary-expressions.mjs';
 import { boundaryFields } from './boundary-fields.mjs';
+import type { BoundaryGrowth } from './boundary-growth.mjs';
 import { boundaryInputs } from './boundary-types.mjs';
 import type { Bound, Field, Measure, PreparedField, SelectValues, Shape, Threshold } from './boundary-types.mjs';
 import type { Constraints, Diagnostic, Operation, Rule, SourceLocation, Spec, SpecType } from './model.mjs';
@@ -48,6 +49,7 @@ export interface BoundaryReport {
   missing: string[];
   unsupported: Unsupported[];
   diagnostics: Diagnostic[];
+  growth: BoundaryGrowth;
 }
 
 type ComparisonShape = Shape | (Pick<Shape, 'base' | 'field' | 'measure'> & { alternatives: Shape[] });
@@ -443,7 +445,9 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
     }
     if (emptyUnions.get(union)) return field;
   }
-  const fields = boundaryFields(types, ir.operations, { constrained, prepare, narrow, index, strong });
+  const structuralSource = (node: string): SourceLocation | undefined => ir.structural?.hasNode(node)
+    ? ir.structural.getNodeAttribute(node, 'source') : undefined;
+  const fields = boundaryFields(types, ir.operations, { constrained, prepare, narrow, source: structuralSource, index, strong });
   for (const op of ir.operations) {
     const local = rules.get(op.id) ?? [], calls = byOperation.get(op.id) ?? [];
     const analyze = local.length ? boundaryExpressions(op, rules, operations, index, field => shape(types, field)) : undefined;
@@ -498,8 +502,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
     fields.visit(op, (info, path, node, select) => {
       const { field, domain, thresholds } = info;
       const observed = observations(calls, info.measure, select);
-      const source = (schema?: Field | SpecType) => schema?.source ?? (ir.structural?.hasNode(node)
-        ? ir.structural.getNodeAttribute(node, 'source') : undefined) ?? op.source;
+      const source = (schema?: Field | SpecType) => schema?.source ?? structuralSource(node) ?? op.source;
       const location = source(info.chain.find(constrained));
       const result = !observed.size ? domain?.probe() : undefined;
       const finite = !observed.size && info.finite ? finiteStatus(info, index) : undefined;
@@ -534,5 +537,5 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   if (limit) diagnostics.push({ severity: 'warning', code: 'BOUNDARIES_LIMIT', source: limit.source,
     message: 'Исчерпан лимит обхода вложенных полей для граничных значений — ' + limit.message });
   return { status: percent === null ? 'not-evaluated' : reason ? 'partial' : 'evaluated',
-    ...(reason && { reason }), total, covered, percent, points, missing, unsupported, diagnostics };
+    ...(reason && { reason }), total, covered, percent, points, missing, unsupported, diagnostics, growth: fields.growth() };
 }

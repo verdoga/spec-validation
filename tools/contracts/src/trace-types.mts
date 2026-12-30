@@ -6,13 +6,15 @@ import { explicitType, fixtureType, isOpaque, opaqueValue, sameFixtureTypes, typ
   type FixtureObject, type FixtureValue } from './fixture-values.mjs';
 import type { Constraints, Parameter, Spec, SpecType } from './model.mjs';
 
-type Decoded = { value: FixtureValue; ambiguity?: string; error?: never; reason?: never };
-type Rejected = { error: string; reason?: 'type-limit' | 'pattern-limit'; value?: never; ambiguity?: never };
+type Decoded = { value: FixtureValue; ambiguity?: string; error?: never; reason?: never; resource?: never };
+type Rejected = { error: string; reason?: 'type-limit' | 'pattern-limit'; resource?: 'normalization-work' | 'normalization-depth' |
+  'pattern-test'; value?: never; ambiguity?: never };
 type Check = Decoded | Rejected;
 export type NormalizationMemo = Map<string, Map<unknown, Check>>;
 export type Normalized = Omit<Decoded, 'ambiguity'> | Rejected;
 export type TypeIndex = ReturnType<typeof typeIndex>;
 export type ResultValueKind = 'number' | 'string' | 'boolean' | 'null' | 'array' | 'object' | 'opaque';
+export const normalizationCaps = { work: 500_000, depth: 64 } as const;
 
 export interface Binding {
   type: string;
@@ -229,11 +231,11 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   // Совпадающие подзадачи вложенных union используют общий результат.
   function normalize(input: unknown, type: string, limit: Constraints = {}, path = '$', depth = 0,
       memo: NormalizationMemo = new Map()): Normalized {
-    let remaining = 500_000;
-    const exhausted: Rejected = { error: path + ' превышен бюджет проверки фикстуры', reason: 'type-limit' };
+    let remaining: number = normalizationCaps.work;
+    const exhausted: Rejected = { error: path + ' превышен бюджет проверки фикстуры', reason: 'type-limit', resource: 'normalization-work' };
     function check(raw: unknown, type: string, spec: Constraints | null | undefined, at: string, level: number): Check {
       if (--remaining < 0) return exhausted;
-      if (level > 64) return { error: at + ' слишком глубокий тип', reason: 'type-limit' };
+      if (level > normalizationCaps.depth) return { error: at + ' слишком глубокий тип', reason: 'type-limit', resource: 'normalization-depth' };
       const def = types.get(type);
       // Скаляр и его предки описывают одно значение. Цепочка расходует
       // бюджет работы, но не увеличивает глубину вложенности данных.
@@ -394,7 +396,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
       return result.ambiguity ? { error: result.ambiguity } : { value: result.value };
     } catch (error) {
       // Неудача движка не доказывает, что ветвь union неприменима.
-      if (error instanceof PatternLimit) return { error: error.message, reason: 'pattern-limit' };
+      if (error instanceof PatternLimit) return { error: error.message, reason: 'pattern-limit', resource: 'pattern-test' };
       throw error;
     }
   }

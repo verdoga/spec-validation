@@ -14,6 +14,7 @@ type LimitReason = 'work' | 'depth' | 'type-index';
 type Answer = SolverAnswer | { status: 'limit'; reason: Exclude<LimitReason, 'work'> };
 type PathIsBoolean = (rule: Rule, path: string) => boolean;
 const typeLimit = Symbol('предел проверки типа исхода');
+export const proofCaps = { nestedTypeIndexWork: 50_000, depth: 96 } as const;
 
 const unavailable: Term = { kind: 'unknown' };
 const comparison = new Set(['eq', 'ne', 'lt', 'le', 'gt', 'ge']);
@@ -91,7 +92,7 @@ function nestedUnionTags(index: TypeIndex) {
   for (const type of candidates) for (const variant of index.types.get(type)?.variants ?? []) include(variant);
   // Общий индекс меток строится один раз и имеет собственную защиту
   // от квадратичного обхода пересекающихся объединений.
-  let remaining = 50_000;
+  let remaining: number = proofCaps.nestedTypeIndexWork;
   const spend = (count = 1) => (remaining -= count) >= 0;
   for (const type of candidates) {
     const pending = new Set([type]), leaves: string[] = [];
@@ -280,7 +281,7 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
       return unknown;
     }
     function term(expr: unknown, depth = 0): Term {
-      if (depth > 96) limited ??= 'depth';
+      if (depth > proofCaps.depth) limited ??= 'depth';
       if (!tick()) return unavailable;
       if (primitive(expr)) return constant(expr);
       if (Array.isArray(expr)) {

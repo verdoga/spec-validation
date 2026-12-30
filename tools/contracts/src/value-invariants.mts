@@ -1,7 +1,8 @@
 import { evaluateCondition } from './conditions.mjs';
+import type { ConditionEvaluation } from './expression-run.mjs';
 import { arrayType, type NormalizationMemo, type TypeIndex } from './trace-types.mjs';
 import { explicitType } from './fixture-values.mjs';
-import type { Rule, RuleSubject, Spec } from './model.mjs';
+import type { Diagnostic, Rule, RuleSubject, Spec } from './model.mjs';
 
 type Invariant = Rule & { subject: RuleSubject };
 interface InvariantNode {
@@ -13,13 +14,31 @@ interface Success {
   hits: Set<string>;
   code?: never;
 }
-interface Violation {
-  code: 'CONDITION_UNKNOWN' | 'INVARIANT_FAILED' | 'INVALID_CONDITION';
+export type InvariantViolationCode = 'CONDITION_UNKNOWN' | 'INVARIANT_FAILED' | 'INVALID_CONDITION';
+interface InvariantAlternative {
+  alternative: string;
+  code: InvariantViolationCode;
+  rule: Rule;
+  expressionPath?: string;
+}
+interface AlternativeViolations {
+  entries: InvariantAlternative[];
+  evaluations: ConditionEvaluation[];
+  truncated?: true;
+}
+export interface InvariantViolationDetails extends Partial<Diagnostic> {
+  expressionPath?: string;
+  evaluation?: ConditionEvaluation;
+  alternatives?: AlternativeViolations;
+}
+interface Violation extends Pick<InvariantViolationDetails, 'expressionPath' | 'evaluation' | 'alternatives'> {
+  code: InvariantViolationCode;
   message: string;
   rule?: Rule;
 }
 type Result = Success | Violation;
-type Stop<Step> = (code: Violation['code'], message: string, step: Step, rule?: Rule) => never;
+type Stop<Step> = (code: Violation['code'], message: string, step: Step, rule?: Rule,
+  details?: InvariantViolationDetails) => never;
 type Hit = (metric: 'conditions', id: string) => void;
 export type CheckValue<Step> = (value: unknown, type: string, path: string, step: Step,
   parameter?: { model: string; name: string }) => void;
@@ -60,8 +79,10 @@ function unionResult(branches: Result[], path: string): Result {
   const invalid = branches.find(x => x.code === 'INVALID_CONDITION');
   if (invalid) return invalid;
   if (branches.length && branches.every((x): x is Violation => x.code === 'INVARIANT_FAILED')) {
-    const first = branches[0].rule;
-    return failure(path, branches.every(x => x.rule === first) ? first : undefined);
+    const first = branches[0];
+    const rule = branches.every(x => x.rule === first.rule) ? first.rule : undefined;
+    return { ...failure(path, rule),
+      ...(rule && branches.every(x => x.expressionPath === first.expressionPath) && { expressionPath: first.expressionPath }) };
   }
   if (!branches.length || !branches.every(x => x.code === undefined)) {
     return unknown(path, undefined, 'Инварианты вариантов объединения не дают однозначного ответа');
@@ -69,6 +90,36 @@ function unionResult(branches: Result[], path: string): Result {
   // При совпадающих формах свидетельство есть только для общих правил.
   const hits = new Set([...branches[0].hits].filter(id => branches.every(x => x.hits.has(id))));
   return { hits };
+}
+
+function alternativeViolations(variants: string[], branches: Result[]): AlternativeViolations {
+  const entries: InvariantAlternative[] = [], evaluations = new Map<string, ConditionEvaluation>();
+  const accepted = branches.some(branch => !branch.code);
+  let truncated: true | undefined;
+  function retain(entry: InvariantAlternative) {
+    if (accepted && entry.code === 'INVARIANT_FAILED') return;
+    if (entries.some(previous => previous.alternative === entry.alternative && previous.code === entry.code &&
+        previous.rule === entry.rule && previous.expressionPath === entry.expressionPath)) return;
+    if (entries.length === 16) truncated = true;
+    else entries.push(entry);
+  }
+  function remember(evaluation: ConditionEvaluation | undefined) {
+    const limit = evaluation?.conditionLimit;
+    if (limit) evaluations.set(`${limit.kind}:${limit.threshold}`, { conditionLimit: limit });
+    for (const code of evaluation?.limits ?? []) evaluations.set(code, { limits: [code] });
+  }
+  for (const [i, branch] of branches.entries()) {
+    if (!branch.code) continue;
+    remember(branch.evaluation);
+    if (branch.alternatives) {
+      for (const evidence of branch.alternatives.entries) retain(evidence);
+      for (const evaluation of branch.alternatives.evaluations) remember(evaluation);
+      if (branch.alternatives.truncated) truncated = true;
+    } else if (branch.rule) {
+      retain({ alternative: variants[i], code: branch.code, rule: branch.rule, expressionPath: branch.expressionPath });
+    }
+  }
+  return { entries, evaluations: [...evaluations.values()], ...(truncated && { truncated }) };
 }
 
 export function invariantIndex(ir: Pick<Spec, 'rules'>, index: TypeIndex) {
@@ -129,7 +180,7 @@ export function invariantIndex(ir: Pick<Spec, 'rules'>, index: TypeIndex) {
 }
 
 export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex, stop: Stop<Step>, hit: Hit,
-    catalog = invariantIndex(ir, index), change?: { rule: Rule; replacement: Rule }): CheckValue<Step> {
+    catalog = invariantIndex(ir, index), change?: { rule: Rule; replacement: Rule }, locateCondition = false): CheckValue<Step> {
   if (!catalog) return () => {};
   const { types, variants, assignable } = index;
   const { relevant, possible, parameters, applicable } = catalog;
@@ -138,13 +189,22 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
     if (change?.rule === rule) rule = change.replacement;
     if (self === undefined) return unknown(path, rule);
     let ok;
+    const trace: ConditionEvaluation | undefined = locateCondition ? {} : undefined;
     try {
-      ok = evaluateCondition(rule.args[0], { self, metadata: { self: { type } }, assignable });
+      ok = evaluateCondition(rule.args[0], { self, metadata: { self: { type } }, assignable }, undefined, trace);
     } catch (error) {
-      return { code: 'INVALID_CONDITION', message: error instanceof Error ? error.message : String(error), rule };
+      return { code: trace?.conditionLimit ? 'CONDITION_UNKNOWN' : 'INVALID_CONDITION',
+        message: error instanceof Error ? error.message : String(error), rule,
+        ...(trace && { expressionPath: trace.path, evaluation: trace }) };
     }
-    if (ok === null) return unknown(path, rule);
-    if (!ok) return failure(path, rule);
+    if (ok !== true) {
+      const violation = ok === null ? unknown(path, rule) : failure(path, rule);
+      if (trace) {
+        violation.expressionPath = trace.path;
+        violation.evaluation = trace;
+      }
+      return violation;
+    }
     return { hits: new Set([rule.id]) };
   }
 
@@ -167,8 +227,11 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
     function inspect(self: unknown, id: string, at: string, depth: number): Result {
       const t = types.get(id);
       if (t?.kind === 'Union') {
-        const branches = variants(id).filter(v => !index.mismatch(self, v, {}, at, depth + 1, matches));
-        return unionResult(branches.map(v => visit(self, v, at, depth + 1)), at);
+        const matching = variants(id).filter(v => !index.mismatch(self, v, {}, at, depth + 1, matches));
+        const branches = matching.map(v => visit(self, v, at, depth + 1));
+        const verdict = unionResult(branches, at);
+        return locateCondition && verdict.code && matching.length > 1
+          ? { ...verdict, alternatives: alternativeViolations(matching, branches) } : verdict;
       }
       const result = success();
       // К полям обращаемся только по схеме уже проверенной фикстуры.
@@ -211,7 +274,9 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
     function confirm(result: Result) {
       if (result.code) {
         if (result.code === 'INVARIANT_FAILED' && result.rule) hit('conditions', result.rule.id);
-        stop(result.code, result.message, step, result.rule);
+        const { expressionPath, evaluation, alternatives } = result;
+        stop(result.code, result.message, step, result.rule, expressionPath || evaluation || alternatives
+          ? { expressionPath, evaluation, alternatives } : undefined);
       }
       for (const id of result.hits) hit('conditions', id);
     }

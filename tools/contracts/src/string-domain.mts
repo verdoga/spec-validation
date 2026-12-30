@@ -6,7 +6,7 @@ export type StringProbe =
   | { status: 'impossible'; value?: never; reason?: never }
   | { status: 'unknown'; value?: never; reason: PatternIssue | 'string-size' };
 
-const maximum = 8192;
+export const stringProbeLength = 8192;
 const impossible = { status: 'impossible' } as const;
 const tooLong = (): StringProbe => ({ status: 'unknown', reason: 'string-size' });
 
@@ -30,13 +30,13 @@ export function stringDomain(chain: Iterable<Constraints>) {
     const cached = cache.get(size);
     if (cached) return cached;
     const low = size ?? min, high = size ?? max;
-    if (low > maximum) return tooLong();
+    if (low > stringProbeLength) return tooLong();
     let result: StringProbe;
     if (!patterns.length) result = { status: 'witness', value: 'x'.repeat(low) };
     else {
       search ??= patternSearch(patterns);
-      const found = search(low, Math.min(high, maximum));
-      if (found.status === 'impossible') result = high > maximum && !found.exhausted ? tooLong() : impossible;
+      const found = search(low, Math.min(high, stringProbeLength));
+      if (found.status === 'impossible') result = high > stringProbeLength && !found.exhausted ? tooLong() : impossible;
       else result = found;
     }
     cache.set(size, result);

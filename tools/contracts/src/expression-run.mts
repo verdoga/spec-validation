@@ -9,8 +9,10 @@ import {
   history, order, orderCache, state, temporal, type EvaluationContext, type TemporalMeter,
 } from './expression-time.mjs';
 import {
-  and, bool, budget, missing, negate, or, own, primitive, read, unavailable, unknown, valueType, type Truth,
+  and, bool, budget, missing, negate, or, own, primitive, read, unavailable, unknown, valueType, type Truth, type ValueBudgetLimit,
 } from './expression-values.mjs';
+import type { ConditionLimit } from './model.mjs';
+import type { OperatorLimit } from './value-operators.mjs';
 
 export interface EvaluationObserver {
   add(expr: object, left: Numeric, right: Numeric): void;
@@ -18,6 +20,16 @@ export interface EvaluationObserver {
 
 interface Meter extends TemporalMeter {
   observed?: EvaluationObserver;
+  hitLimit?: (limit: EvaluationLimit) => void;
+  limits?: EvaluationLimit[];
+}
+
+type EvaluationLimit = ValueBudgetLimit | OperatorLimit | 'evaluation-depth' | 'evaluation-calls';
+export const conditionEvaluationCaps = { depth: 256, calls: 64 } as const;
+export interface ConditionEvaluation {
+  path?: string;
+  limits?: EvaluationLimit[];
+  conditionLimit?: ConditionLimit;
 }
 
 interface Definition {
@@ -121,10 +133,18 @@ function compare(expr: object, op: string, left: unknown, right: unknown, meter:
   }
 }
 
-function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number): unknown {
-  if (!meter.spend() || depth > 256) return unknown;
+function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number,
+    trace?: ConditionEvaluation): unknown {
+  if (!meter.spend()) return unknown;
+  if (depth > conditionEvaluationCaps.depth) { meter.hitLimit?.('evaluation-depth'); return unknown; }
   const { vars, functions, calls } = scope;
-  const run = (x: unknown, context = ctx, binding = scope) => compute(x, context, binding, meter, depth + 1);
+  const run = (x: unknown, context = ctx, binding = scope, branch?: ConditionEvaluation) => {
+    const limitCount = meter.limits?.length ?? 0;
+    const result = compute(x, context, binding, meter, depth + 1, branch);
+    // Разрешившийся терм отменяет только свои наблюдения. Потраченная работа остаётся списанной.
+    if (meter.limits && result !== unknown && result !== undefined) meter.limits.length = limitCount;
+    return result;
+  };
   const checked = (x: unknown) => x === missing || meter.fits(x) ? x : unknown;
   if (primitive(expr)) return checked(expr);
   if (Array.isArray(expr)) {
@@ -141,8 +161,16 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
   if (op === 'literal') return checked(node[op]);
   if (op === 'path') return lookup(ctx, node[op], vars);
   if (op === 'if') {
-    const a = node[op], condition = bool(run(a[0]));
-    return condition === unknown ? unknown : run(a[condition ? 1 : 2]);
+    const a = node[op], condition = bool(run(a[0], ctx, scope, trace));
+    if (condition === unknown) {
+      if (trace) trace.path = '.if[0]' + (trace.path ?? '');
+      return unknown;
+    }
+    const branch = condition ? 1 : 2;
+    if (trace) trace.path = undefined;
+    const value = run(a[branch], ctx, scope, trace);
+    if (trace) trace.path = `.if[${branch}]` + (trace.path ?? '');
+    return value;
   }
   if (op === 'let') {
     const a = node[op], value = run(a[1]);
@@ -156,7 +184,7 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
     return run(a[1], ctx, { ...scope, functions: nested });
   }
   if (op === 'call') {
-    if (calls >= 64) return unknown;
+    if (calls >= conditionEvaluationCaps.calls) { meter.hitLimit?.('evaluation-calls'); return unknown; }
     const a = node[op], fn = functions.get(a[0])!, nested = new Map(fn.vars);
     for (const [i, name] of fn.params.entries()) {
       const value = run(a[i + 1]);
@@ -167,12 +195,24 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
   }
   if (op === 'and' || op === 'or') {
     const all = op === 'and';
-    let value: Truth = all;
-    for (const sub of node[op]) {
+    let value: Truth = all, ambiguous = false;
+    let unknownPath: string | undefined;
+    const args = node[op];
+    for (let i = 0; i < args.length; i++) {
+      if (trace) trace.path = undefined;
       if (meter.exhausted()) return unknown;
-      value = (all ? and : or)(value, run(sub));
-      if (value === !all) break;
+      const answer = run(args[i], ctx, scope, trace);
+      value = (all ? and : or)(value, answer);
+      if (value === !all) {
+        if (trace) trace.path = all ? `.and[${i}]` + (trace.path ?? '') : undefined;
+        return value;
+      }
+      if (trace && bool(answer) === unknown && !ambiguous) {
+        ambiguous = unknownPath !== undefined;
+        unknownPath = ambiguous ? undefined : `.${op}[${i}]` + (trace.path ?? '');
+      }
     }
+    if (trace) trace.path = value === unknown ? unknownPath : undefined;
     return value;
   }
   const a = node[op];
@@ -190,7 +230,12 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
     return op === 'exists' ? left !== missing : left === missing;
   }
   if (op === 'isNull') return unavailable(left) ? unknown : left === null;
-  if (op === 'implies') return left === false ? true : or(negate(left), run(args[1]));
+  if (op === 'implies') {
+    if (left === false) return true;
+    const right = run(args[1], ctx, scope, left === true ? trace : undefined);
+    if (trace && left === true) trace.path = '.implies[1]' + (trace.path ?? '');
+    return or(negate(left), right);
+  }
 
   if (descriptor.run) {
     const values: unknown[] = [left];
@@ -234,18 +279,37 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
 }
 
 function evaluate(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
-    predicate: boolean): FixtureValue | typeof unknown {
+    predicate: boolean, trace?: ConditionEvaluation): FixtureValue | typeof unknown {
   const [error] = inspect(expr, undefined, predicate).diagnostics;
-  if (error) throw new TypeError(error.code + ' ' + error.path + ' ' + error.message);
-  return evaluateChecked(expr, context, observed, predicate);
+  if (error) {
+    if (trace) {
+      trace.path = error.conditionLimit?.path ?? error.path;
+      trace.conditionLimit = error.conditionLimit;
+    }
+    throw new TypeError(error.code + ' ' + error.path + ' ' + error.message);
+  }
+  return evaluateChecked(expr, context, observed, predicate, trace);
 }
 
 function evaluateChecked(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
-    predicate: boolean): FixtureValue | typeof unknown {
-  const meter: Meter = { ...budget(), observed, orderCache: context?.[orderCache] };
-  const result = compute(expr, context, { vars: new Map(), functions: new Map(), calls: 0 }, meter, 0);
+    predicate: boolean, trace?: ConditionEvaluation): FixtureValue | typeof unknown {
+  const hitLimit = trace ? recordLimit : undefined;
+  const meter: Meter = { ...budget(undefined, hitLimit), observed, orderCache: context?.[orderCache], hitLimit };
+  function recordLimit(limit: EvaluationLimit) {
+    const limits = meter.limits ??= [];
+    if (!limits.includes(limit)) limits.push(limit);
+  }
+  if (trace) trace.path = undefined;
+  const result = compute(expr, context, { vars: new Map(), functions: new Map(), calls: 0 }, meter, 0, trace);
   const value = predicate ? bool(result) : result;
-  return !meter.fits(value) || meter.exhausted() ? unknown : value;
+  const fits = meter.fits(value), exhausted = meter.exhausted();
+  if (trace) {
+    if (exhausted) hitLimit?.('work');
+    trace.limits = (!fits || exhausted) && meter.limits?.length ? meter.limits : undefined;
+    // Неопределённая истинность сама по себе не означает исчерпания бюджета.
+    trace.path = !exhausted && (fits || value === unknown) ? '$' + (trace.path ?? '') : '$';
+  }
+  return fits && !exhausted ? value : unknown;
 }
 
 // Условие уже проверено analyzeCondition со схемой вызывающего контекста.
@@ -258,7 +322,8 @@ export function evaluateCheckedCondition(expr: unknown) {
 export function prepareCondition(expr: unknown) {
   const { diagnostics, paths } = inspect(expr, undefined, true);
   if (diagnostics.length) return;
-  return { paths, test: (context: EvaluationContext) => evaluateChecked(expr, context, undefined, true) };
+  return { paths, test: (context: EvaluationContext, trace?: ConditionEvaluation) =>
+    evaluateChecked(expr, context, undefined, true, trace) };
 }
 
 export const evaluateExpression = (expr: unknown, context: EvaluationContext = {}, observed?: EvaluationObserver) =>
@@ -266,7 +331,7 @@ export const evaluateExpression = (expr: unknown, context: EvaluationContext = {
 
 /** В условии null означает неизвестную истинность. В выражении null остаётся значением. */
 export function evaluateCondition(expr: unknown, context: EvaluationContext = {},
-    observed?: EvaluationObserver): boolean | null {
-  const result = evaluate(expr, context, observed, true);
+    observed?: EvaluationObserver, trace?: ConditionEvaluation): boolean | null {
+  const result = evaluate(expr, context, observed, true, trace);
   return typeof result === 'boolean' ? result : null;
 }

@@ -101,7 +101,7 @@ console.log(checked.focus?.scope, checked.focus?.dependencyErrors);
 | `await runValidation({root, stage: "compile", prepare: file})` | Сохранить скомпилированную модель, если правила ещё не проходят `check` |
 | `await runValidation({root, prepared: file})` | Выполнить `strong` с обязательной формализацией на сохранённой модели |
 | `await runValidation({root, prepared: file, operation: "Meter.finish", limits: {"outcome-work": 60000}})` | Проверить операцию в модели счётчиков с новым лимитом, ожидается `reused` и `focus.partial: true` |
-| `await runValidation({root, prepared: file, stage: "complexity"})` | Использовать модель и граф поведения, ожидается `reused` |
+| `await runValidation({root, prepared: file, stage: "complexity"})` | Использовать модель и графы структуры и поведения, ожидается `reused` |
 | `await runValidation({root, prepared: file, stage: "changes", timeouts: {changes: 30}})` | Проверить сохранность снимков на сохранённой модели, ожидается `reused` |
 | `await runValidation({root, clearCache: file})` | Удалить файл этого проекта, ожидается `cleared`. Допустимо добавить только `timeouts` |
 

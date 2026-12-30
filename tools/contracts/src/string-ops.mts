@@ -1,11 +1,14 @@
 import { safeInteger } from './exact.mjs';
-import type { OperatorContext, Spend } from './value-operators.mjs';
+import type { OperatorContext } from './value-operators.mjs';
 
-const maxUnits = 65_536;
-const maxItems = 16_384;
+export const stringOperatorCaps = { units: 65_536, items: 16_384 } as const;
+const { units: maxUnits, items: maxItems } = stringOperatorCaps;
 const cost = (units: number) => Math.ceil(units / 64);
-const valid = (value: unknown, spend: Spend): value is string => typeof value === 'string' && value.length <= maxUnits &&
-  spend(cost(value.length)) && value.isWellFormed();
+function valid(value: unknown, { spend, hitLimit }: OperatorContext): value is string {
+  if (typeof value !== 'string') return false;
+  if (value.length > maxUnits) { hitLimit?.('string-units'); return false; }
+  return spend(cost(value.length)) && value.isWellFormed();
+}
 
 function length(value: string) {
   let count = 0;
@@ -25,10 +28,11 @@ function substring(value: string, first: unknown, last: unknown) {
   return start === end ? '' : value.slice(from, offset);
 }
 
-function codePoints(text: string, spend: Spend) {
+function codePoints(text: string, { spend, hitLimit }: OperatorContext) {
   const result: number[] = [];
   for (const point of text) {
-    if (result.length >= maxItems || !spend()) return;
+    if (result.length >= maxItems) { hitLimit?.('string-items'); return; }
+    if (!spend()) return;
     result.push(point.codePointAt(0)!);
   }
   return result;
@@ -39,8 +43,10 @@ function character(value: unknown) {
   if (n !== undefined && n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff)) return String.fromCodePoint(n);
 }
 
-function fromCodePoints(values: unknown, spend: Spend) {
-  if (!Array.isArray(values) || values.length > maxItems || !spend(values.length)) return;
+function fromCodePoints(values: unknown, { spend, hitLimit }: OperatorContext) {
+  if (!Array.isArray(values)) return;
+  if (values.length > maxItems) { hitLimit?.('string-items'); return; }
+  if (!spend(values.length)) return;
   const result = [];
   for (const value of values) {
     const point = character(value);
@@ -60,16 +66,20 @@ function unicodeClass(value: unknown, name: string) {
   }
 }
 
-function concat(values: unknown, spend: Spend) {
-  if (!Array.isArray(values) || values.length > maxItems || !spend(values.length)) return;
+function concat(values: unknown, context: OperatorContext) {
+  const { spend, hitLimit } = context;
+  if (!Array.isArray(values)) return;
+  if (values.length > maxItems) { hitLimit?.('string-items'); return; }
+  if (!spend(values.length)) return;
   let size = 0;
   for (const value of values) {
-    if (!valid(value, spend) || (size += value.length) > maxUnits) return;
+    if (!valid(value, context)) return;
+    if ((size += value.length) > maxUnits) { hitLimit?.('string-units'); return; }
   }
   return values.join('');
 }
 
-function normalize(text: string, form: string, spend: Spend) {
+function normalize(text: string, form: string, { spend }: OperatorContext) {
   if (!['NFC', 'NFD', 'NFKC', 'NFKD'].includes(form) || !spend(cost(18 * text.length))) return;
   // В ICU перестановка комбинируемых знаков может стоить квадратично.
   // Ограничиваем работу до нормализации полной строки. Короткие блоки
@@ -114,11 +124,12 @@ function indexOf(text: string, pattern: string) {
   if (pattern) return matches(text, pattern, true).next().value?.start ?? -1;
 }
 
-function positions(text: string, pattern: string, spend: Spend) {
+function positions(text: string, pattern: string, { spend, hitLimit }: OperatorContext) {
   if (!pattern) return;
   const result = [];
   for (const { start } of matches(text, pattern, true)) {
-    if (result.length >= maxItems || !spend()) return;
+    if (result.length >= maxItems) { hitLimit?.('string-items'); return; }
+    if (!spend()) return;
     result.push(start);
   }
   return result;
@@ -132,16 +143,18 @@ export interface Span {
   replaced: boolean;
 }
 
-function replace(text: string, pattern: string, replacement: string, mapped: boolean, spend: Spend) {
+function replace(text: string, pattern: string, replacement: string, mapped: boolean, { spend, hitLimit }: OperatorContext) {
   if (!pattern) return;
   const width = length(replacement), chunks: string[] = [], spans: Span[] = [];
   let sourceStart = 0, offset = 0, start = 0, units = 0;
   function append(sourceEnd: number, to: number, replaced: boolean) {
     const count = replaced ? replacement.length : to - offset;
-    if ((units += count) > maxUnits || !spend(cost(count))) return false;
+    if ((units += count) > maxUnits) { hitLimit?.('string-units'); return false; }
+    if (!spend(cost(count))) return false;
     const end = start + (replaced ? width : sourceEnd - sourceStart);
     if (mapped) {
-      if (spans.length >= maxItems || !spend(6)) return false;
+      if (spans.length >= maxItems) { hitLimit?.('string-items'); return false; }
+      if (!spend(6)) return false;
       spans.push({ sourceStart, sourceEnd, start, end, replaced });
     }
     if (count) chunks.push(replaced ? replacement : text.slice(offset, to));
@@ -163,19 +176,21 @@ type Operand = 'string' | 'number' | 'array' | ('number' | 'string')[];
 type Inputs<A extends Operand[]> = { [I in keyof A]: A[I] extends 'string' ? string : unknown };
 type Output = 'string' | 'number' | 'array' | 'object' | 'boolean';
 
-function operator<A extends Operand[], T extends Output, R>(args: [...A], type: T, fn: (...inputs: [...Inputs<A>, Spend]) => R) {
-  return { args, type, run(values: unknown[], { unknown, spend }: OperatorContext) {
+function operator<A extends Operand[], T extends Output, R>(args: [...A], type: T,
+    fn: (...inputs: [...Inputs<A>, OperatorContext]) => R) {
+  return { args, type, run(values: unknown[], context: OperatorContext) {
+    const { unknown, hitLimit } = context;
     for (let i = 0; i < args.length; i++) {
-      if (args[i] === 'string' && !valid(values[i], spend)) return unknown;
+      if (args[i] === 'string' && !valid(values[i], context)) return unknown;
     }
     // Число аргументов проверено в operands, строки проверены выше.
-    const result = fn(...values as Inputs<A>, spend);
-    if (typeof result === 'string' && result.length > maxUnits) return unknown;
+    const result = fn(...values as Inputs<A>, context);
+    if (typeof result === 'string' && result.length > maxUnits) { hitLimit?.('string-units'); return unknown; }
     return result ?? unknown;
   } };
 }
 const change = (mapped: boolean) => operator(['string', 'string', 'string'], mapped ? 'object' : 'string',
-  (s, pattern, replacement, spend) => replace(s, pattern, replacement, mapped, spend));
+  (s, pattern, replacement, context) => replace(s, pattern, replacement, mapped, context));
 
 export const stringOps = {
   length: operator(['string'], 'number', length),
@@ -185,8 +200,8 @@ export const stringOps = {
   unicodeClass: operator([['number', 'string'], 'string'], 'boolean', unicodeClass),
   concat: operator(['array'], 'string', concat),
   normalize: operator(['string', 'string'], 'string', normalize),
-  lower: operator(['string'], 'string', (s, spend) => spend(cost(3 * s.length)) ? s.toLowerCase() : undefined),
-  upper: operator(['string'], 'string', (s, spend) => spend(cost(3 * s.length)) ? s.toUpperCase() : undefined),
+  lower: operator(['string'], 'string', (s, { spend }) => spend(cost(3 * s.length)) ? s.toLowerCase() : undefined),
+  upper: operator(['string'], 'string', (s, { spend }) => spend(cost(3 * s.length)) ? s.toUpperCase() : undefined),
   indexOf: operator(['string', 'string'], 'number', indexOf),
   positions: operator(['string', 'string'], 'array', positions),
   replace: change(false), replaceMapped: change(true),

@@ -2,13 +2,15 @@ import { compareNumbers, isNumeric, numberSize, safeInteger, type Numeric } from
 import { graphOps, matrixType } from './graph-ops.mjs';
 import type { BoundBody, Descriptor, OperandType, ResultType } from './expression-operators.mjs';
 import type { Budget } from './expression-values.mjs';
-import type { Spend } from './value-operators.mjs';
+import type { OperatorContext, Spend } from './value-operators.mjs';
 
 interface Group {
   key: unknown;
   items: unknown[];
 }
 type Projection = (args: [unknown, BoundBody], meter: Budget) => unknown;
+type OperatorBudget = Budget & Pick<OperatorContext, 'hitLimit'>;
+export const maxCollectionCells = 0xffffffff;
 
 // Массивы с пропусками не представляют JSON. Не читаем унаследованные индексы.
 const element = (items: unknown[], i: number) => Object.hasOwn(items, i) ? items[i] : undefined;
@@ -69,7 +71,7 @@ function slice([items, from, to]: unknown[], { spend, unknown }: Budget) {
   return append(result, items, start, end, spend) ? result : unknown;
 }
 
-function range([from, to, by = 1]: unknown[], { spend, unknown }: Budget) {
+function range([from, to, by = 1]: unknown[], { spend, unknown, hitLimit }: OperatorBudget) {
   const start = safeInteger(from), end = safeInteger(to), step = safeInteger(by);
   if (start === undefined || end === undefined || step === undefined || !step) return unknown;
   if (step > 0 ? start >= end : start <= end) return [];
@@ -77,14 +79,15 @@ function range([from, to, by = 1]: unknown[], { spend, unknown }: Budget) {
   const width = step > 0 ? BigInt(end) - BigInt(start) : BigInt(start) - BigInt(end);
   const stride = BigInt(Math.abs(step));
   const length = (width + stride - 1n) / stride;
-  if (length > 0xffffffffn || !spend(Number(length))) return unknown;
+  if (length > BigInt(maxCollectionCells)) { hitLimit?.('range-items'); return unknown; }
+  if (!spend(Number(length))) return unknown;
   const result = new Array<number>(Number(length));
   result[0] = start;
   for (let i = 1; i < result.length; i++) result[i] = result[i - 1] + step;
   return result;
 }
 
-function cartesian([axes]: unknown[], { spend, unknown }: Budget) {
+function cartesian([axes]: unknown[], { spend, unknown, hitLimit }: OperatorBudget) {
   if (!Array.isArray(axes) || !spend(axes.length)) return unknown;
   const width = axes.length;
   let empty = false;
@@ -95,10 +98,10 @@ function cartesian([axes]: unknown[], { spend, unknown }: Budget) {
   }
   if (empty) return [];
   // Считаем и кортежи, и их поля. Ограничиваем число ячеек до умножения.
-  const limit = Math.floor(0xffffffff / (width + 1));
+  const limit = Math.floor(maxCollectionCells / (width + 1));
   let count = 1;
   for (const axis of axes) {
-    if (count > Math.floor(limit / axis.length)) return unknown;
+    if (count > Math.floor(limit / axis.length)) { hitLimit?.('cartesian-cells'); return unknown; }
     count *= axis.length;
   }
   if (!spend(count * (width + 1))) return unknown;

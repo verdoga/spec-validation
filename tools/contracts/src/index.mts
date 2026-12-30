@@ -16,7 +16,7 @@ import { analyzePriorities } from "./priorities.mjs";
 import { minimizeScenarios } from "./minimize.mjs";
 import { analyzeImpact, scopeImpactTargets } from "./impact.mjs";
 export { expandImpact } from "./impact.mjs";
-import { analyzeComplexity } from "./complexity.mjs";
+import { analyzeComplexity, analyzeComplexityInputs } from "./complexity.mjs";
 import { analyzeDataFlow } from "./dataflow.mjs";
 import { analyzeResources, resourceEvents } from "./resources.mjs";
 import { analyzeSystem, systemStateAt } from "./system-state.mjs";
@@ -29,6 +29,8 @@ export { analyzeFormalization };
 export { analyzeDataFlow, analyzeResources, analyzeSystem, systemStateAt, analyzeCompleteness };
 export { missingDataFlow } from "./dataflow.mjs";
 export { exploreBehavior, analyzeBoundaries, minimizeScenarios, analyzeImpact, analyzeComplexity };
+export { analyzeInputWidth } from "./input-width.mjs";
+export { analyzeInputUsage } from "./input-usage.mjs";
 export { analyzeChanges, analyzeFeasibility, analyzePriorities };
 export { expandChanges } from './changes.mjs';
 export { analysisStages } from "./stages.mjs";
@@ -86,12 +88,16 @@ export type { FormalizationReport, FormalizationSection } from "./formalization.
 export type { FormalizationFacet, FormalizationRuleStatus, FormalizationWitness, OperationFormalization } from "./formalization-matrix.mjs";
 export type { ImpactDetail, ImpactReport } from "./impact-model.mjs";
 export type { ComplexityReport } from "./complexity.mjs";
+export type { InputAnalysisScope, InputWidthReport, InputWidthSignal, InputExcessSignal } from "./input-width.mjs";
+export type { InputUsageReport, InputPathUsage, InputPathStatus, InputUsageEvidence } from "./input-usage.mjs";
 export type { ExplorationOptions, ExplorationReport, CounterexampleReport, ReachabilityReport } from "./exploration.mjs";
 export type { TerminationReport } from "./termination.mjs";
 export type { BoundaryPoint, BoundaryReport } from "./boundaries.mjs";
 export type { ChangesBasis, ChangesBranch, ChangesCompactOperation, ChangesOptions, ChangesReport, ChangesResult,
   ChangesTables } from "./changes.mjs";
-export type { FeasibilityOutcome, FeasibilityReason, FeasibilityReport, FeasibilityRule, FeasibilityState,
+export type { FeasibilityConditionObservation, FeasibilityConditionObservations, FeasibilityDiagnosis, FeasibilityDiagnosisCategory,
+  FeasibilityLimit, FeasibilityLimitCode, FeasibilityLimitPhase, FeasibilityUnknownSummary,
+  FeasibilityOutcome, FeasibilityReason, FeasibilityReport, FeasibilityRule, FeasibilityState,
   FeasibilityWitness } from "./feasibility.mjs";
 export type { PrioritiesReport, PriorityCause, PriorityTarget } from "./priorities.mjs";
 export type { MinimizeOptions, MinimizeReport } from "./minimize.mjs";
@@ -171,7 +177,7 @@ async function validateProject(opts: ProjectOptions, result: ValidationReport, h
   const exportGraph = (name: GraphName) => opts.graphs && (!projection || name === projection);
   // Метрики и диагностики читаются независимо от живых графов.
   const needsGraph = (name: GraphName) => exportGraph(name) || wants("impact") ||
-    (name === "structural" && (formalize || withBoundaries || wants("completeness"))) ||
+    (name === "structural" && (formalize || withBoundaries || wants("completeness") || wants("complexity"))) ||
     (name === "behavior" && wants("complexity"));
   const {diagnostics, metrics} = result;
   const graphs: Partial<ValidationGraphs> = {};
@@ -403,6 +409,26 @@ async function validateProject(opts: ProjectOptions, result: ValidationReport, h
       (result.partialAnalysis.localSections ??= []).push(section);
     } else markScoped(section);
   }
+  function runComplexity(activeIr?: Spec) {
+    const inputIr = localIr ?? activeIr;
+    if (!wants("complexity") || !inputIr) return;
+    phase("complexity");
+    const scope = !partial ? "full" : partial.local && localIr ? "local" : "connected";
+    if (partial && result.partialAnalysis) {
+      const sections = scope === "local" ?
+        (result.partialAnalysis.localSections ??= []) : result.partialAnalysis.sections;
+      sections.push("complexity.inputWidth", "complexity.inputUsage");
+    }
+    const inputs = analyzeComplexityInputs(inputIr, {
+      scope, supportOperations:localIr ? localPlan?.supportOperations : undefined,
+    });
+    if (activeIr) {
+      markScoped("complexity");
+      result.complexity = analyzeComplexity(activeIr, {graphs:designGraphs, inputs});
+    } else if (blocker) {
+      result.complexity = {...skipped(blocker), ...inputs};
+    }
+  }
   function runLocalAnalyses() {
     if (!localIr) return;
     if (withBoundaries) {
@@ -444,6 +470,7 @@ async function validateProject(opts: ProjectOptions, result: ValidationReport, h
   }
   if (blocker) {
     runLocalAnalyses();
+    runComplexity();
     runImpact();
     omitDesign(blocker);
     if (originalIr && partial?.report.scope === "local" && wants("completeness") &&
@@ -520,11 +547,7 @@ async function validateProject(opts: ProjectOptions, result: ValidationReport, h
       if (wants("counterexamples")) { markScoped("counterexamples"); result.counterexamples = data.counterexamples; }
     }
     runImpact(ir);
-    if (wants("complexity")) {
-      phase("complexity");
-      markScoped("complexity");
-      result.complexity = analyzeComplexity(ir, {graphs:designGraphs});
-    }
+    runComplexity(ir);
     if (wants("minimize")) {
       if (reason) result.minimize = skipped(reason);
       else {
