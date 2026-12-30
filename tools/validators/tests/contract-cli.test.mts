@@ -4,6 +4,8 @@ import { spawnSync } from "node:child_process";
 import { cpSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { FocusReport } from "@spec-validation/contracts/src/analysis-focus.mjs";
+import { defaultLimits, type ComputeLimits } from "@spec-validation/contracts/src/compute-limits.mjs";
 import { temporaryDirectory } from "../spec_validation/process.mjs";
 import { PROJECT } from "../spec_validation/runtime.mjs";
 
@@ -11,10 +13,13 @@ const suite = ["--suite", "suite.json"];
 interface Percent { percent: number | null }
 interface Report {
   stage: string;
+  focus?: FocusReport;
+  limits?: ComputeLimits;
+  error?: string;
   overrides?: string[];
   sensitivity: Percent & { status: string };
   coverage: { flows: Percent; operations: Percent; reason: string };
-  diagnostics: { code: string; operation?: string; source?: unknown }[];
+  diagnostics: { code: string; operation?: string; source?: unknown; conditionLimit?: { threshold: number } }[];
   mutations: Percent & { budget: number; detected: number; total: number; results: { kind: string }[] };
   boundaries: Percent & { total: number; reason?: string };
   features: string[];
@@ -82,6 +87,75 @@ test("проверки TypeSpec и контрактов используют о�
   assert.deepEqual(one.map(item => item.id), ["contracts"]);
   assert.equal(contract(one).report.coverage.flows.percent, 100);
   assert.deepEqual(snapshot(root), before);
+});
+
+test("общий CLI передаёт операцию, состояние, исход и точный идентификатор правила", t => {
+  const root = project(t);
+  const scope = { operation: "Parcel.prepare", state: "Parcel.Phase.Queued", outcome: "Parcel.Label" };
+  const selection = Object.entries(scope).map(([name, value]) => `--${name}=${value}`);
+  const items = results(root, 0, ...suite, ...selection);
+  assert.deepEqual(items.map(item => item.id), ["contracts"]);
+  const { report } = contract(items);
+  assert.equal(report.stage, "check");
+  assert.equal(report.focus?.partial, true);
+  assert.deepEqual(report.focus?.scope, { kind: "outcome", ...scope, protocol: "Parcel.Phase" });
+  const rule = report.focus?.selectedRules[0];
+  assert.ok(rule);
+  const selected = contract(results(root, 0, ...suite, "--rule", rule, "--operation", scope.operation)).report;
+  assert.equal(selected.focus?.scope.kind, "rule");
+  assert.deepEqual(selected.focus?.selectedRules, [rule]);
+  for (const [args, explanation] of [
+    [["--state", scope.state], /--operation/],
+    [["--operation", scope.operation, "--outcome", scope.outcome], /--state/],
+    [["--operation=Parcel.send", "--rule", rule], /не относится к операции/],
+  ] as const) {
+    const invalid = cli(root, 2, ...suite, ...args);
+    assert.match(invalid.error ?? invalid.results?.[0].report?.error ?? "", explanation);
+  }
+});
+
+test("вычислительные лимиты набора объединяются по ключам, strong запрещает снижение", t => {
+  const root = project(t, "approval");
+  const limits = { "condition-nodes": 1, "outcome-work": 60000 };
+  writeSuite(root, { stage: "check", limits });
+  const limited = contract(results(root, 1, ...suite)).report;
+  assert.equal(limited.diagnostics.find(issue => issue.code === "condition.limit")?.conditionLimit?.threshold, 1);
+  const raised = ["--limit", "condition-nodes=4096"];
+  const expected = { ...defaultLimits, ...limits, "condition-nodes": 4096 };
+  const recovered = contract(results(root, 0, ...suite, ...raised)).report;
+  assert.deepEqual(recovered.limits, expected);
+  assert.deepEqual(recovered.overrides, ["limits.condition-nodes"]);
+  const [strengthened] = results(root, 2, ...suite, "--strong");
+  assert.equal(strengthened.inputError, true);
+  assert.match(strengthened.report?.error ?? strengthened.message, /strong.*лимиты вычислений/);
+  writeSuite(root, { stage: "strong", requireFormalization: false, limits });
+  const [rejected] = results(root, 2, ...suite);
+  assert.equal(rejected.inputError, true);
+  assert.match(rejected.report?.error ?? rejected.message, /strong.*лимиты вычислений/);
+  const strong = contract(results(root, 0, ...suite, ...raised)).report;
+  assert.equal(strong.stage, "strong");
+  assert.deepEqual(strong.limits, expected);
+});
+
+test("смена этапа снимает унаследованный лимит без логической проверки", t => {
+  const root = project(t, "approval");
+  const limits = { "condition-nodes": 1 };
+  writeSuite(root, { stage: "check", limits });
+  for (const stage of ["compile", "structural", "gherkin"]) {
+    const args = [...suite, "--stage", stage];
+    const report = contract(results(root, 0, ...args)).report;
+    assert.equal(report.stage, stage);
+    assert.equal(report.limits, undefined);
+    assert.deepEqual(report.overrides, ["stage", "limits.condition-nodes"]);
+    const [explicit] = results(root, 2, ...args, "--limit=condition-nodes=1");
+    assert.equal(explicit.inputError, true);
+    assert.match(explicit.report?.error ?? explicit.message, /--limit.*логической проверкой/);
+    if (stage === "gherkin") continue;
+    const checked = contract(results(root, 1, ...args, "--require-formalization")).report;
+    assert.equal(checked.stage, stage);
+    assert.equal(checked.limits?.["condition-nodes"], 1);
+    assert.equal(checked.diagnostics.find(issue => issue.code === "condition.limit")?.conditionLimit?.threshold, 1);
+  }
 });
 
 test("виртуальная точка входа разрешает импорт библиотеки контрактов", t => {

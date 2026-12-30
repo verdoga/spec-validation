@@ -1,6 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
+import type { AnalysisFocus } from "@spec-validation/contracts/src/analysis-focus.mjs";
+import type { ComputeLimits } from "@spec-validation/contracts/src/compute-limits.mjs";
 import type { Args } from "./options.mjs";
-import { buildSkipPlan, validationMode, type SkipName, type SkipPlan } from "./skips.mjs";
+import { contractSource } from "./runtime.mjs";
+import { buildSkipPlan, focusSelectors, validationMode, type SkipName, type SkipPlan } from "./skips.mjs";
+
+const { graphPlan }: typeof import("@spec-validation/contracts/src/stages.mjs") = await import(contractSource("stages"));
 
 // Числа набора уже прошли проверку схемы. Строки CLI разбирает сам инструмент контрактов.
 export interface ContractSettings<T extends number | string = number> {
@@ -17,9 +22,10 @@ export interface ContractSettings<T extends number | string = number> {
   mutationKinds?: string[];
   mutationBudget?: T;
   thresholds?: Record<string, T>;
+  limits?: Partial<ComputeLimits>;
 }
 
-export interface ContractOptions extends ContractSettings<number | string> {
+export interface ContractOptions extends ContractSettings<number | string>, AnalysisFocus {
   prepare?: string;
   prepared?: string;
   clearCache?: string;
@@ -32,8 +38,10 @@ export function fromCli(args: Args): ContractOptions {
   if (args.stage !== undefined) options.stage = args.stage;
   if (args.prepare !== undefined) {
     options.prepare = args.prepare;
-    options.stage = "check";
+    options.stage ??= "check";
   }
+  for (const key of focusSelectors) if (args[key] !== undefined) options[key] = args[key];
+  if (args.limits) options.limits = args.limits;
   if (args.prepared !== undefined) options.prepared = args.prepared;
   if (args.skip) options.skip = args.skip;
   if (args.graphs) options.graphs = true;
@@ -83,7 +91,7 @@ function removeSkipped(options: ContractOptions, skip: SkipPlan, specOnly: boole
 }
 
 // Удаляем только унаследованные параметры. Явное несовместимое значение должно дойти до проверки.
-function forStage(options: ContractOptions, stage: string, specOnly: boolean): void {
+function forStage(options: ContractOptions, stage: string, explicit: ContractOptions): void {
   const thresholds = options.thresholds ?? {};
   if (stage === "strong") {
     delete options.mutationBudget;
@@ -97,11 +105,16 @@ function forStage(options: ContractOptions, stage: string, specOnly: boolean): v
     return;
   }
   if (options.strong) delete options.strong;
-  if (stage === "gherkin") {
-    delete options.entries;
+  const compileCache = stage === "compile" && explicit.prepare !== undefined;
+  const focus = focusSelectors.some(key => explicit[key] !== undefined);
+  if (stage === "gherkin") delete options.entries;
+  if (stage === "gherkin" || focus || compileCache) {
     delete options.requireFormalization;
   }
-  if (specOnly || ["compile", "check", "formalization", "graphs", "structural", "data", "behavior",
+  if (focus || compileCache) delete options.graphs;
+  const { compileOnly } = graphPlan(stage, explicit.requireFormalization ?? options.requireFormalization);
+  if (stage === "gherkin" || compileOnly) delete options.limits;
+  if (explicit.specOnly || ["compile", "check", "formalization", "graphs", "structural", "data", "behavior",
     "complexity", "termination"].includes(stage)) delete options.features;
   if (!["all", "impact", "boundaries", "reachability", "counterexamples",
     "dataflow", "resources", "system", "completeness"].includes(stage)) {
@@ -129,6 +142,10 @@ function changes(original: ContractSettings, merged: ContractOptions): string[] 
       for (const [name, minimum] of Object.entries(original.thresholds ?? {})) {
         if (String(merged.thresholds?.[name]) !== String(minimum)) result.push("thresholds." + name);
       }
+    } else if (key === "limits") {
+      for (const name of Object.keys(original.limits ?? {}) as (keyof ComputeLimits)[]) {
+        if (merged.limits?.[name] !== original.limits?.[name]) result.push("limits." + name);
+      }
     } else if (!isDeepStrictEqual(original[key], merged[key])) {
       result.push(key);
     }
@@ -142,21 +159,21 @@ export function merge(original: ContractSettings, explicit: ContractOptions): Co
   if (explicit.specOnly && explicit.stage === "strong") throw new Error("--spec-only несовместим с режимом strong");
   const preset = original.strong ? "strong" : original.stage ?? (original.strong === false ? "all" : undefined);
   const stage = explicit.stage ?? (preset === "strong" && (skip.strong || explicit.specOnly) ? "all" : preset);
-  const {stage: effective, requireFormalization} = validationMode({
+  const {stage: effective} = validationMode({
     stage, prepare: explicit.prepare,
     specOnly: explicit.specOnly ?? original.specOnly,
-    requireFormalization: explicit.requireFormalization ?? original.requireFormalization,
   }, skip);
   if (explicit.skip && !["strong", "all"].includes(effective)) {
     throw new Error("--skip для контрактов допустим только на этапах strong и all");
   }
-  forStage(inherited, effective, !!explicit.specOnly);
+  forStage(inherited, effective, explicit);
   removeSkipped(inherited, skip, !!explicit.specOnly);
   if (explicit.features) delete inherited.specOnly;
   const thresholds = { ...inherited.thresholds, ...explicit.thresholds };
   const merged: ContractOptions = { ...inherited, ...explicit, stage: effective, thresholds };
+  if (merged.limits) merged.limits = { ...inherited.limits, ...explicit.limits };
   if (effective === "strong" && !skip["require-formalization"]) {
-    if (requireFormalization) merged.requireFormalization = true;
+    if (validationMode(merged, skip).requireFormalization) merged.requireFormalization = true;
     else merged.skip = [...(explicit.skip ?? []), "require-formalization"];
   }
   if (!Object.keys(thresholds).length) delete merged.thresholds;

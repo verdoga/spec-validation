@@ -34,6 +34,7 @@ console.log(data.order, data.size);
 | `stage: "all"`, `strong: false` или `skip: ["strong"]` | Обычный анализ с собственными порогами, фильтрами и бюджетами |
 | `specOnly: true` | Без выбора этапа запускает `all` без Gherkin. Для `strong` используйте `skip: ["gherkin"]` |
 | `stage: "check"` | Проверка TypeSpec и правил. Для обязательной формализации добавьте `requireFormalization: true` |
+| `operation`, `state`, `outcome`, `rule` | [Точечная проверка](focus.md) выбранной области на `check` |
 
 На этапах `all` и `strong` поле `skip` принимает непустой массив имён
 [отключаемых проверок](skips.md), например `skip: ["mutations", "complexity"]`.
@@ -45,6 +46,45 @@ console.log(data.order, data.size);
 [отчёт](report.md) как объект, в том числе при `TIMEOUT`. Некорректные
 настройки, например сочетание `stage: "all"` и `strong: true`, дают исключение `InputError`.
 
+## Селекторы и лимиты
+
+В `runValidation` допустимы те же [сочетания селекторов](focus.md#совместимые-параметры),
+что и в CLI. Поля `operation`, `state`, `outcome` и `rule` задавайте на верхнем
+уровне объекта. `limits` принимает частичный объект с именами `condition-nodes`,
+`condition-work`, `condition-depth` и `outcome-work`. Пороговые значения
+доступны как `defaultLimits` и `maxLimits`. В `strong` снижение относительно
+`defaultLimits` даёт `InputError`.
+
+Сохраните пример в корне инструментария как `check-outcome.mts` и запустите
+`node check-outcome.mts`. Первый отчёт содержит `stage: "check"`,
+`focus.partial: true`, `limits` и `usage`. Второй запуск выбирает отдельное
+правило перехода из первого отчёта. Оба завершаются с `ok: true`.
+
+```ts
+import { runValidation } from "@spec-validation/contracts";
+
+const root = "tools/contracts/examples/dispatch";
+const entries = ["main.tsp"];
+const operation = "Parcel.prepare";
+const report = await runValidation({
+  root, entries, operation,
+  state: "Parcel.Phase.Queued", outcome: "Parcel.Label",
+  limits: { "outcome-work": 60000 }, timeouts: { check: 30 },
+});
+console.log(report.summary?.scope, report.usage?.["outcome-work"]);
+const rule = report.focus?.selectedRules[0];
+if (!report.ok || !rule) throw new Error(JSON.stringify(report.diagnostics));
+
+const checked = await runValidation({ root, entries, operation, rule });
+if (!checked.ok) throw new Error(JSON.stringify(checked.diagnostics));
+console.log(checked.focus?.scope, checked.focus?.dependencyErrors);
+```
+
+Для поиска правила по владельцу и исходному расположению читайте `rules`
+в [результате `compileSpec`](focus.md#поиск-идентификатора-правила). Для ответа
+об исходе смотрите также [`transitionOutcomes`](focus-outcomes.md). При
+достигнутом пределе сверяйте диагностику с [`usage`](limits.md#как-измерить-расход).
+
 ## Повторный анализ
 
 Для [работы с кешем](cache.md) передайте в `runValidation` одно из трёх
@@ -53,18 +93,23 @@ console.log(data.order, data.size);
 | Вызов | Действие |
 |---|---|
 | `await runValidation({root, prepare: file})` | Выполнить `check`. При успехе проверить `cache.status === "created"` |
+| `await runValidation({root, stage: "compile", prepare: file})` | Сохранить скомпилированную модель, если правила ещё не проходят `check` |
 | `await runValidation({root, prepared: file})` | Выполнить `strong` с обязательной формализацией на сохранённой модели |
+| `await runValidation({root, prepared: file, operation: "Meter.finish", limits: {"outcome-work": 60000}})` | Проверить операцию в модели счётчиков с новым лимитом, ожидается `reused` и `focus.partial: true` |
 | `await runValidation({root, prepared: file, stage: "complexity"})` | Использовать модель и граф поведения, ожидается `reused` |
 | `await runValidation({root, clearCache: file})` | Удалить файл этого проекта, ожидается `cleared`. Допустимо добавить только `timeouts` |
 
 Если при подготовке передали `entries`, повторите выбор при анализе.
+Для модели, сохранённой на этапе `compile`, для нового набора лимитов
+или при селекторах `check` выполняется по сохранённой модели.
 
 ## Компоненты пакета
 
 | Функция | Что возвращает |
 |---|---|
 | `await compileSpec({root, entries})` | [Модель](../decorators/structure.md) и структурный граф. В `entries` нужны конкретные файлы |
-| `analyzeSpec(ir)` | `diagnostics`, `metrics`, графы `data`, `behavior` |
+| `analyzeSpec(ir)` | Статические `diagnostics`, `usage`, метрики и графы `data`, `behavior` по всей модели |
+| `analyzeSpec(ir, {operation})` | `focus`, статические `diagnostics`, `usage`, локальные графы `data`, `behavior` и их метрики. `metrics.structural` равен `null`. |
 | `groupConditionDiagnostics(diagnostics)` | [Группы ошибок условий](report.md), ссылающиеся по индексам на переданные диагностики. В `runValidation` эти группы уже доступны в поле `conditionGroups` |
 | `analyzeFormalization(ir, diagnostics)` | [Полнота формализации и матрица свидетельств](formalization.md). Передайте диагностику `analyzeSpec` для исключения ошибочных правил |
 | `importGraph(data)` | Направленный мультиграф из [экспорта отчёта](../graphs/README.md). Передайте один граф, например `report.graphs.data` |
@@ -84,15 +129,34 @@ console.log(data.order, data.size);
 `{root, stage: "mutations", thresholds: {mutations: 90}}`.
 
 При последовательном вызове функций проверяйте `diagnostics` после каждого
-этапа. В `runValidation` для выгрузки графов вместе с обычным отчётом
-укажите `graphs: true`. Проверяйте наличие нужного графа перед импортом.
+этапа. В `runValidation` с селекторами `metrics` остаётся пустым объектом,
+а `graphs: true` даёт `InputError`. Чтобы выгрузить общие графы с отчётом,
+передайте `graphs: true` в запуске без селекторов. Проверяйте наличие нужного
+графа перед импортом.
 
 ## Анализ модели
 
 Для отдельных вызовов используйте проверенный `ir` из `compileSpec`.
-В `graphs` передайте графы `{structural, data, behavior, scenarios}`
-от `compileSpec`, `analyzeSpec` и `runScenarios`. Последний граф опционален.
-В `scenarios` передают массив сценариев после проверки той же модели.
+Для матрицы свидетельств, оценки полноты и анализа общих графов берите
+`analyzeSpec(ir)` без селекторов. В `graphs` передайте графы
+`{structural, data, behavior, scenarios}` от `compileSpec`, `analyzeSpec`
+и `runScenarios`. Последний граф опционален. В `scenarios` передавайте
+массив сценариев после проверки той же модели.
+
+Для локального графа вызовите `analyzeSpec` с селекторами. Сохраните пример
+в корне инструментария как `inspect-model.mts` и запустите `node inspect-model.mts`.
+
+```ts
+import { analyzeSpec, compileSpec, normalizeLimits, withComputeLimits } from "@spec-validation/contracts";
+
+const ir = await compileSpec({ root: "tools/contracts/examples/dispatch", entries: ["main.tsp"] });
+if (ir.diagnostics.some(item => item.severity === "error")) {
+  throw new Error(JSON.stringify(ir.diagnostics));
+}
+const focus = { operation: "Parcel.prepare", state: "Parcel.Phase.Queued", outcome: "Parcel.Label" };
+const analysis = withComputeLimits(normalizeLimits({ "outcome-work": 60000 }), () => analyzeSpec(ir, focus));
+console.log(analysis.focus?.scope, analysis.metrics.structural, analysis.behavior.size);
+```
 
 | Экспорт | Назначение |
 |---|---|

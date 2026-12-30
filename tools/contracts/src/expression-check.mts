@@ -2,6 +2,7 @@ import {
   and, bool, budget, issue, limitIssue, negate, or, own, primitive, read, record, roots, unknown, validName,
   validPath, valueType, type Budget, type Truth,
 } from './expression-values.mjs';
+import { conditionMeasurement, currentLimits } from './compute-limits.mjs';
 import {
   allowed, bindingNames, checkSignature, historyOps, operands, operation, orderOps, stateOps, temporalOps,
 } from './expression-operators.mjs';
@@ -45,6 +46,9 @@ interface Scope {
 type Fixed = NonNullable<ExpressionInfo['fixed']>;
 const known = (info?: ExpressionInfo) => info?.fixed?.certain ? info.fixed.value : undefined;
 const withFixed = (info: ExpressionInfo, fixed?: Fixed) => info.fixed === fixed ? info : { ...info, fixed };
+// Тело функции раскрывается на глубине её объявления, поэтому синтаксический
+// предел отдельно ограничен глубиной вызовов проверяющего обхода.
+const activeDepthLimit = 256;
 
 function fixedResult(op: string, inputs: ExpressionInfo[], logical: Truth, meter: Budget): Fixed | undefined {
   const [left, right] = inputs;
@@ -101,16 +105,23 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
   // и тот же путь. У каждой проекции свой кеш, список путей общий.
   const presence = options.resolvePresence
     ? typeResolver(options.resolvePresence, collectPath, options, undefined, () => activePath).project : live.project;
-  const nodeThreshold = 2048, workThreshold = 100000, depthThreshold = 64;
+  const { 'condition-nodes': nodeThreshold, 'condition-work': workThreshold,
+    'condition-depth': depthThreshold } = currentLimits();
+  const measure = conditionMeasurement();
   let nodes = nodeThreshold, work = workThreshold;
+  let activeDepth = -1, deepest = 0;
   // При сборе границ интересны только достижимые специализации тела
   // функции. Синтаксис и типы проверяются и при первом общем обходе.
   let suppressed = 0;
   function check(x: unknown, path: string, depth: number, scope: Scope, literal = false, expanded = false,
       readPresence = false): ExpressionInfo {
+    // Предел узлов или шагов уже указан на первом непроверенном фрагменте.
+    if (nodes <= 0 || work <= 0) return dynamic;
     const parent = activePath;
     activePath = path;
     visitor?.atPath?.(path);
+    activeDepth++;
+    if (measure && depth > deepest) deepest = depth;
     try {
       const info = inspectNode(x, path, depth, scope, literal, expanded, readPresence);
       if (!visitor?.atPath && fixedTruths && !literal && record(x)) {
@@ -120,6 +131,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       }
       return info;
     } finally {
+      activeDepth--;
       activePath = parent;
       visitor?.atPath?.(parent);
     }
@@ -136,8 +148,10 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     };
     const limit = !expanded && --nodes <= 0 ? limitIssue('nodes', nodeThreshold, nodeThreshold - nodes, path)
       : --work <= 0 ? limitIssue('work', workThreshold, workThreshold - work, path)
-      : depth > depthThreshold ? limitIssue('depth', depthThreshold, depth, path) : undefined;
+      : depth > depthThreshold ? limitIssue('depth', depthThreshold, depth, path)
+      : activeDepth > activeDepthLimit ? limitIssue('depth', activeDepthLimit, activeDepth, path) : undefined;
     if (limit) {
+      if (measure && limit.conditionLimit.kind === 'depth') deepest = Math.max(deepest, limit.conditionLimit.observed);
       diagnostics.push(limit);
       return dynamic;
     }
@@ -309,7 +323,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       if (!options.resolvePath || !options.variantPath) prepare(nested);
       if (diagnostics.length !== before) return dynamic;
       const result = child(value[1], '.define[1]', nested);
-      if (!initial) prepare(nested);
+      if (!initial && nodes > 0 && work > 0) prepare(nested);
       return result;
     }
     if (op === 'call') {
@@ -443,6 +457,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
   if (predicate && !diagnostics.length && (info.checked ?? [type]).some(t => !allowed('boolean', t))) {
     diagnostics.push(issue('condition.type', '$', 'Ожидалось логическое условие'));
   }
+  measure?.(nodeThreshold - nodes, workThreshold - work, deepest, diagnostics);
   return { type, info, diagnostics, paths: [...paths] };
 }
 

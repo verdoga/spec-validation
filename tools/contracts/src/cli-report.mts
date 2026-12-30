@@ -13,7 +13,7 @@ import type { ImpactReport } from "./impact-model.mjs";
 import type { MutationReport, MutationResult, MutationSummary } from "./mutation-model.mjs";
 import { skipLines, type SkipName } from "./skip-plan.mjs";
 import type { ReportFormat, ValidationReport } from "./validation-report.mjs";
-import { validationSummaryLines, validationVerdictLines } from "./validation-summary.mjs";
+import { computationLines, validationSummaryLines, validationVerdictLines } from "./validation-summary.mjs";
 import { diagnosticReferences, type OmissionDiagnostic } from "./validation-omissions.mjs";
 
 const graphNames = ["structural", "data", "behavior", "scenarios"] as const;
@@ -77,6 +77,7 @@ function textReport(console: Console, report: ValidationReport) {
   if (metrics.operations !== undefined) {
     console.log("Операций " + metrics.operations + ", типов " + metrics.types + ", правил " + metrics.rules);
   }
+  for (const line of computationLines(report)) console.log(line);
   if (report.summary) for (const line of validationSummaryLines(report.summary, diagnostics)) console.log(line);
   if (report.formalization && !report.skipReasons?.formalization) {
     formalizationReport(console, report.formalization, !report.summary, diagnostics);
@@ -347,6 +348,7 @@ function formalizationSummary(report: Formalization) {
 function bridgeSummary(report: ValidationReport) {
   const {dataflow, resources, system, completeness} = report;
   const {ok, stage, strong, diagnostics, metrics, coverage, mutations, formalization, impact, minimize} = report;
+  const computation = [...computationLines(report)];
   const graphCounts: Record<string, Scalar | Counts> = counts(metrics);
   for (const key of graphNames) {
     if (metrics[key]) graphCounts[key] = counts(metrics[key]);
@@ -357,6 +359,7 @@ function bridgeSummary(report: ValidationReport) {
   }
   return {
     ok, stage, strong, metrics:graphCounts, coverage:coverageCounts, summary:report.summary,
+    ...(computation.length && {computation}),
     skipped:report.skipped, skipReasons:report.skipReasons,
     conditionGroups: report.conditionGroups,
     diagnostics: diagnostics.map(({severity, code, message, source, owner, id, dependsOn, conditionLimit, conditionOrigin, conditionPath,

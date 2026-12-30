@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, cpSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { FocusReport } from "@spec-validation/contracts/src/analysis-focus.mjs";
 import { temporaryDirectory } from "../spec_validation/process.mjs";
 import { PROJECT } from "../spec_validation/runtime.mjs";
 
@@ -13,6 +14,7 @@ interface Report {
   entries: string[];
   features: string[];
   overrides: string[];
+  focus?: FocusReport;
   error?: string;
   diagnostics: { code: string }[];
   graphs: Record<string, unknown>;
@@ -235,6 +237,39 @@ test("наследование точек входа для отдельного
   writeFileSync(path, JSON.stringify({ ...config, contracts: { entries: ["main.tsp"] } }));
   assert.match(error(...args, "--stage", "check"), /точки входа/);
   assert.deepEqual(report(0, ...args, "--stage", "check", "--entry", "serv*").entries, ["service.tsp"]);
+});
+
+test("compile сохраняет модель до проверки правил, фокус повторно использует точки входа набора", t => {
+  const { root, cache, error, report } = project(t);
+  renameSync(join(root, "main.tsp"), join(root, "service.tsp"));
+  writeFileSync(join(root, "main.tsp"), "op unrelated():Missing;");
+  writeFileSync(join(root, "suite.json"), JSON.stringify({
+    version: 1, typespec: { entries: ["serv*.tsp"] }, links: true,
+    contracts: {
+      stage: "strong", strong: true, requireFormalization: true, graphs: true,
+      limits: { "condition-nodes": 1 },
+    },
+  }));
+  const compiling = [...suite, "--stage", "compile", ...prepare];
+  assert.match(error(...compiling, "--limit=condition-nodes=4096"), /лимит|--limit/i);
+  assert.match(error(...compiling, "--require-formalization"), /--require-formalization/);
+  assert.equal(existsSync(cache), false);
+  const compiled = report(0, ...compiling);
+  assert.equal(compiled.stage, "compile");
+  assert.deepEqual(compiled.entries, ["service.tsp"]);
+  assert.deepEqual(compiled.diagnostics, []);
+  assert.deepEqual(compiled.cache, { status: "created", file: cache });
+  assert.deepEqual(compiled.overrides, ["stage", "strong", "requireFormalization", "graphs", "limits.condition-nodes"]);
+  const before = readFileSync(cache);
+  const focused = report(0, ...suite, ...prepared, "--operation", "Approval.approve", "--limit=condition-nodes=4096");
+  assert.equal(focused.stage, "check");
+  assert.equal(focused.focus?.scope.operation, "Approval.approve");
+  assert.deepEqual(focused.entries, compiled.entries);
+  assert.deepEqual(focused.cache, { status: "reused", file: cache });
+  const full = report(1, ...suite, ...prepared, "--stage", "check");
+  assert.ok(full.diagnostics.some(issue => issue.code === "condition.limit"));
+  assert.equal(full.focus, undefined);
+  assert.deepEqual(readFileSync(cache), before);
 });
 
 test("этап отбрасывает только унаследованные несовместимые настройки", t => {

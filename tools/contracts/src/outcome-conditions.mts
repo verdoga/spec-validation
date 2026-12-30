@@ -1,27 +1,24 @@
 import { inherits } from './ancestry.mjs';
-import { compatibleComparisons, evaluateExpression, type Restriction } from './conditions.mjs';
 import { predicate } from './coverage.mjs';
+import { isNumeric } from './exact.mjs';
+import { operation } from './expression-operators.mjs';
+import { evaluateCheckedCondition } from './expression-run.mjs';
 import { budget, primitive, record, unknown, type Primitive } from './expression-values.mjs';
+import { solveOutcomeClauses, type AtomRestriction, type Clause, type Formula, type SolverAnswer, type Spend } from './outcome-solver.mjs';
 import type { ResultValueKind, TypeIndex } from './trace-types.mjs';
 import type { Rule } from './model.mjs';
 
-type Compound = { op: 'and' | 'or' | 'not'; terms: Formula[] };
-type Formula = boolean | number | Compound;
 type Term = { kind: 'constant'; value: Primitive | unknown[] } | { kind: 'path'; name: string } |
   { kind: 'boolean'; formula: Formula } | { kind: 'unknown' };
-type Clause = { formula: Formula; rule: Rule };
-type Answer = { status: 'possible' | 'limit' } | { status: 'impossible'; rules: Set<Rule> };
+type LimitReason = 'work' | 'depth' | 'type-index';
+type Answer = SolverAnswer | { status: 'limit'; reason: Exclude<LimitReason, 'work'> };
 type PathIsBoolean = (rule: Rule, path: string) => boolean;
+const typeLimit = Symbol('предел проверки типа исхода');
 
 const unavailable: Term = { kind: 'unknown' };
 const comparison = new Set(['eq', 'ne', 'lt', 'le', 'gt', 'ge']);
 const calculation = new Set(['add', 'sub', 'mul', 'div', 'mod']);
 const runtimeKinds = new Set<string>(['number', 'string', 'boolean', 'null', 'array', 'object']);
-export const outcomeWork = 50_000;
-export const outcomeSpend = () => {
-  let left = outcomeWork;
-  return (count = 1) => (left -= count) >= 0;
-};
 const constant = (value: Primitive | unknown[]): Term => ({ kind: 'constant', value });
 const logic = (formula: Formula): Term => ({ kind: 'boolean', formula });
 
@@ -92,7 +89,10 @@ function nestedUnionTags(index: TypeIndex) {
     if (type.element) include(type.element);
   }
   for (const type of candidates) for (const variant of index.types.get(type)?.variants ?? []) include(variant);
-  const spend = outcomeSpend();
+  // Общий индекс меток строится один раз и имеет собственную защиту
+  // от квадратичного обхода пересекающихся объединений.
+  let remaining = 50_000;
+  const spend = (count = 1) => (remaining -= count) >= 0;
   for (const type of candidates) {
     const pending = new Set([type]), leaves: string[] = [];
     for (const item of pending) {
@@ -120,21 +120,23 @@ function nestedUnionTags(index: TypeIndex) {
   return { candidates, tags, limited: false };
 }
 
-export function outcomeTypeTests(index: TypeIndex) {
-  const memo = new Map<string, Map<string, boolean | undefined>>();
+export function boundedOutcomeTypeTests(index: TypeIndex) {
+  type Result = boolean | undefined | typeof typeLimit;
+  const memo = new Map<string, Map<string, Result>>();
   let representation: ReturnType<typeof outcomeShapes> | undefined;
   let nestedTags: ReturnType<typeof nestedUnionTags> | undefined;
 
-  return (outcome: string, target: string, op: 'is' | 'isAssignable') => {
+  return (outcome: string, target: string, op: 'is' | 'isAssignable', spend: Spend): Result => {
+    const variants = index.variants(outcome);
+    if (!spend(variants.length)) return typeLimit;
     if (!memo.has(outcome)) {
       if (memo.size >= 1024) memo.delete(memo.keys().next().value!);
       memo.set(outcome, new Map());
     }
     const cache = memo.get(outcome)!, key = op + ':' + target;
     if (cache.has(key)) return cache.get(key);
-    const variants = index.variants(outcome);
     const { shapes, canCarryTag, descendants } = representation ??= outcomeShapes(index);
-    const values = variants.map(name => {
+    function test(name: string): Result {
       if (runtimeKinds.has(target)) {
         const possible = shapes(name);
         if (possible.has(undefined)) return;
@@ -147,17 +149,33 @@ export function outcomeTypeTests(index: TypeIndex) {
         const { candidates, tags, limited } = nestedTags ??= nestedUnionTags(index);
         const possible = tags.get(name);
         if (same || ancestral) {
-          if (possible?.size || limited) return;
-        } else if (possible?.has(target) || limited && candidates.has(target)) return;
+          if (possible?.size) return;
+          if (limited) return typeLimit;
+        } else if (possible?.has(target)) return;
+        else if (limited && candidates.has(target)) return typeLimit;
       }
       if (same) return op === 'is' && descendants.has(name) ? undefined : true;
       if (ancestral) return true;
       if (inherits(index.assignable, target, name) && (canCarryTag(target) || op === 'isAssignable' && descendants.has(target))) return;
       return op === 'is' || Object.hasOwn(index.assignable, name) ? false : undefined;
-    });
-    const answer = values.every(value => value === values[0]) ? values[0] : undefined;
+    }
+    let answer: Result;
+    for (const [i, name] of variants.entries()) {
+      const value = test(name);
+      if (value === typeLimit) { answer = value; break; }
+      if (i && value !== answer) { answer = undefined; break; }
+      answer = value;
+    }
     if (cache.size < 512) cache.set(key, answer);
     return answer;
+  };
+}
+
+export function outcomeTypeTests(index: TypeIndex) {
+  const test = boundedOutcomeTypeTests(index);
+  return (outcome: string, target: string, op: 'is' | 'isAssignable') => {
+    const answer = test(outcome, target, op, () => true);
+    return answer === typeLimit ? undefined : answer;
   };
 }
 
@@ -172,12 +190,33 @@ interface Query {
 }
 
 export function checkOutcomeConditions({ protocol, from, to, outcome, before, after, guard }: Query,
-    isBoolean: PathIsBoolean, testResult: ReturnType<typeof outcomeTypeTests>, spend: (count?: number) => boolean): Answer {
+    isBoolean: PathIsBoolean, testResult: ReturnType<typeof boundedOutcomeTypeTests>, spend: Spend): Answer {
   const atomIds = new Map<string, number>();
-  const restrictions = new Map<number, { path: string; yes: Restriction; no: Restriction }>();
+  const restrictions = new Map<number, AtomRestriction>();
   const meter = budget();
-  let count = 0, limited = false;
-  const tick = (amount = 1) => !(limited ||= !spend(amount));
+  let count = 0, limited: LimitReason | undefined;
+  function tick(amount = 1) {
+    if (!limited && !spend(amount)) limited = 'work';
+    return !limited;
+  }
+  const limit = (): Answer => ({ status: 'limit', reason: limited! });
+  function charge(value: unknown): boolean {
+    if (!tick(typeof value === 'string' ? value.length + 1 : 1)) return false;
+    if (!Array.isArray(value)) return true;
+    // Вложенность подставленных значений может превышать глубину AST.
+    const pending: { items: unknown[]; next: number }[] = [{ items: value, next: 0 }];
+    while (pending.length) {
+      const frame = pending.at(-1)!;
+      if (frame.next === frame.items.length) {
+        pending.pop();
+        continue;
+      }
+      const item: unknown = frame.items[frame.next++];
+      if (!tick(typeof item === 'string' ? item.length + 1 : 1)) return false;
+      if (Array.isArray(item)) pending.push({ items: item, next: 0 });
+    }
+    return true;
+  }
   const atom = (key?: string) => {
     if (key === undefined) return ++count;
     const known = atomIds.get(key);
@@ -195,15 +234,23 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
   function project(rule: Rule, post: boolean): Formula {
     const vars = new Map<string, Term>();
     function path(name: string): Term {
+      if (!tick(Math.floor(name.length / 64) + 1)) return unavailable;
       const bound = vars.get(name);
       if (bound) return bound;
       const split = name.indexOf('.'), head = name.slice(0, split), tail = name.slice(split + 1);
       const alias = split >= 0 && vars.get(head);
-      if (alias) return alias.kind === 'path' ? path(alias.name + name.slice(split)) : unavailable;
+      if (alias) {
+        if (alias.kind !== 'path') return unavailable;
+        name = alias.name + name.slice(split);
+        if (!tick(Math.floor(name.length / 64) + 1)) return unavailable;
+      }
       if (head === 'state') name = (post ? 'new.' : 'old.') + tail;
-      if (tail === protocol && name === 'old.' + protocol) return constant(short(from));
-      if (post && tail === protocol && name === 'new.' + protocol) return constant(short(to));
-      if (name === 'result' && literal.test(outcome)) return constant(JSON.parse(outcome) as Primitive);
+      if (name === 'old.' + protocol) return constant(short(from));
+      if (post && name === 'new.' + protocol) return constant(short(to));
+      if (name === 'result') {
+        if (!tick(Math.floor(outcome.length / 64) + 1)) return unavailable;
+        if (literal.test(outcome)) return constant(JSON.parse(outcome) as Primitive);
+      }
       return { kind: 'path', name };
     }
     function boolean(term: Term) {
@@ -211,14 +258,15 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
         term.kind === 'path' && isBoolean(rule, term.name);
     }
     function keyed(term: Term) {
-      if (term.kind === 'constant') return meter.key(['literal', term.value]);
+      if (term.kind === 'constant' && charge(term.value)) return meter.key(['literal', term.value]);
       if (term.kind === 'path' && /^(arg\.|old\.|new\.|result(?:\.|$))/.test(term.name)) {
         return meter.key(['path', term.name]);
       }
       return unknown;
     }
     function term(expr: unknown, depth = 0): Term {
-      if (!tick() || depth > 96) { limited = true; return unavailable; }
+      if (depth > 96) limited ??= 'depth';
+      if (!tick()) return unavailable;
       if (primitive(expr)) return constant(expr);
       if (Array.isArray(expr)) {
         if (!tick(expr.length)) return unavailable;
@@ -282,24 +330,25 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
         const input = value[0];
         const resultPath = a.kind === 'path' && a.name === 'result' || record(input) && input.path === 'result';
         const answer = resultPath && b.kind === 'constant' && typeof b.value === 'string'
-          ? testResult(outcome, b.value, op) : undefined;
+          ? testResult(outcome, b.value, op, tick) : undefined;
+        if (answer === typeLimit) { limited ??= 'type-index'; return unavailable; }
         return logic(answer ?? atom(resultPath && b.kind === 'constant' && typeof b.value === 'string'
           ? JSON.stringify([op, 'result', b.value]) : undefined));
       }
       if (!comparison.has(op) && !calculation.has(op)) return unavailable;
       const args = value.map(item);
       if (args.every(a => a.kind === 'constant')) {
-        // Числа и равенство структур сверяет тот же интерпретатор.
+        // Подставленные значения уже проверены. Повторная проверка AST
+        // добавила бы синтетические узлы к лимиту исходного условия.
         const literals = args.map(({ value }) => value);
-        if (!tick(literals.reduce<number>((cost, v) => cost + (typeof v === 'string' ? v.length + 1 : 1), 0))) return unavailable;
-        try {
-          const computed = evaluateExpression({ [op]: literals.map(v => ({ literal: v })) });
-          if (primitive(computed)) return constant(computed);
-        } catch (error) {
-          // После выбора ветви результата операнды могут стать несовместимыми.
-          if (!(error instanceof TypeError)) throw error;
-          return logic(atom());
+        if (!literals.every(charge)) return unavailable;
+        if (comparison.has(op)) {
+          const computed = evaluateCheckedCondition({ [op]: literals.map(v => ({ literal: v })) });
+          return typeof computed === 'boolean' ? constant(computed) : logic(atom());
         }
+        const computed = literals.length === 2 && literals.every(isNumeric)
+          ? operation(op)?.run?.(literals, { ...meter, spend: tick }) : unknown;
+        return primitive(computed) ? constant(computed) : unavailable;
       }
       if (!comparison.has(op)) return unavailable;
       const [a, b] = args;
@@ -342,88 +391,8 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
     }
     return true;
   }
-  for (const r of before) if (!addClauses(r, false)) return { status: 'limit' };
-  for (const r of after) if (!addClauses(r, true)) return { status: 'limit' };
-  if (guard && predicate(guard) !== undefined && !addClauses(guard, false)) return { status: 'limit' };
-  // В каждой ветви задачи атомы обозначают неизвестные булевы наблюдения.
-  // Успех перебора означает совместимость приближения, а не существование трассы.
-  const values = new Map<number, boolean>();
-  const forced = new Map<number, Rule>();
-  const bounds = new Map<string, { restriction: Restriction; rule: Rule }[]>();
-  for (const { rule, formula } of clauses) if (typeof formula === 'number') {
-    const id = Math.abs(formula), value = formula > 0;
-    if (values.get(id) === value) continue;
-    if (values.has(id)) {
-      if (limited) return { status: 'limit' };
-      return { status: 'impossible', rules: new Set([forced.get(id)!, rule]) };
-    }
-    values.set(id, value);
-    forced.set(id, rule);
-    const restriction = restrictions.get(id);
-    if (restriction) {
-      if (!bounds.has(restriction.path)) bounds.set(restriction.path, []);
-      bounds.get(restriction.path)!.push({ restriction: value ? restriction.yes : restriction.no, rule });
-    }
-  }
-  if (limited) return { status: 'limit' };
-  for (const same of bounds.values()) {
-    if (!compatibleComparisons(same.map(item => item.restriction))) {
-      return { status: 'impossible', rules: new Set(same.map(item => item.rule)) };
-    }
-  }
-  let candidate = 0;
-  const consulted = new Set<Rule>();
-  function evaluate(formula: Formula, memo: WeakMap<Compound, boolean | undefined>): boolean | undefined {
-    if (!tick()) return;
-    if (typeof formula === 'boolean') return formula;
-    if (typeof formula === 'number') {
-      const id = Math.abs(formula), value = values.get(id);
-      if (value === undefined) { candidate ||= id; return; }
-      const rule = forced.get(id);
-      if (rule) consulted.add(rule);
-      return formula > 0 ? value : !value;
-    }
-    if (memo.has(formula)) return memo.get(formula);
-    let answer: boolean | undefined;
-    if (formula.op === 'not') {
-      const value = evaluate(formula.terms[0], memo);
-      answer = value === undefined ? undefined : !value;
-    } else {
-      const decisive = formula.op === 'or';
-      answer = !decisive;
-      for (const term of formula.terms) {
-        const value = evaluate(term, memo);
-        if (limited) return;
-        if (value === decisive) { answer = value; break; }
-        if (value === undefined) answer = undefined;
-      }
-    }
-    memo.set(formula, answer);
-    return answer;
-  }
-  function solve(depth = 0): Answer {
-    if (limited || depth > 96) return { status: 'limit' };
-    let next = 0;
-    for (const { rule, formula } of clauses) {
-      if (typeof formula === 'number') continue;
-      candidate = 0;
-      consulted.clear();
-      // Присваивания и ссылки на использованные предпосылки относятся к
-      // одной проверке. Общие подформулы вычисляем в её пределах один раз.
-      const answer = evaluate(formula, new WeakMap());
-      if (limited) return { status: 'limit' };
-      if (answer === false) return { status: 'impossible', rules: new Set([...consulted, rule]) };
-      if (answer === undefined) next ||= candidate;
-    }
-    if (!next) return { status: 'possible' };
-    values.set(next, true);
-    const a = solve(depth + 1);
-    if (a.status !== 'impossible') { values.delete(next); return a; }
-    values.set(next, false);
-    const b = solve(depth + 1);
-    values.delete(next);
-    if (b.status === 'impossible') for (const rule of a.rules) b.rules.add(rule);
-    return b;
-  }
-  return solve();
+  for (const r of before) if (!addClauses(r, false)) return limit();
+  for (const r of after) if (!addClauses(r, true)) return limit();
+  if (guard && predicate(guard) !== undefined && !addClauses(guard, false)) return limit();
+  return solveOutcomeClauses(clauses, restrictions, spend);
 }

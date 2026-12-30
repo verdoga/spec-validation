@@ -4,11 +4,12 @@ import { access, link, lstat, open, readdir, readFile, realpath, stat, unlink } 
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import type { MultiDirectedGraph } from "graphology";
 import { contractGraph } from "./contract-graph.mjs";
 import type { CompilerHost } from "@typespec/compiler";
 import type { Analysis, GraphMetrics, ProtocolMetrics } from "./analysis.mjs";
+import { normalizeLimits, type ComputeLimits, type ComputeUsage } from "./compute-limits.mjs";
 import type { CompiledSpec, ConditionSource, Diagnostic, FormalizationException, Operation, Rule, Spec, SpecType,
   StructuralGraph } from "./model.mjs";
 import { InputError, sources } from "./pipeline-options.mjs";
@@ -18,6 +19,7 @@ type ImportOp = "stat" | "realpath" | "readFile";
 type ImportRecord = [op: ImportOp, file: string, observed: string | null];
 type Row = unknown[];
 type ReadRow = () => Promise<Row>;
+type CacheStream = (from: number, until: number) => ReadStream;
 
 interface FileIdentity {
   dev: bigint;
@@ -29,10 +31,25 @@ export interface TemporaryFile extends FileIdentity {
   fd: number;
 }
 
-interface ReadOptions {
+interface ModelReadOptions {
   root: string;
   entries: readonly string[];
+}
+
+interface ReadOptions extends ModelReadOptions {
   graphs?: readonly GraphStage[];
+  limits?: Partial<ComputeLimits>;
+  recheck?: boolean;
+}
+
+interface StaticReadOptions {
+  graphs: readonly GraphStage[];
+  limits: ComputeLimits;
+  recheck: boolean;
+}
+
+interface CacheReader<T> extends ModelReadOptions {
+  read: (stream: CacheStream, offsets: number[]) => Promise<T>;
 }
 
 interface ClearOptions {
@@ -44,7 +61,8 @@ interface WriteOptions extends ClearOptions {
   entries: readonly string[];
   fingerprint: string;
   ir: CompiledSpec;
-  analysis: Analysis;
+  analysis?: Analysis;
+  limits?: Partial<ComputeLimits>;
   requestTemporary?: () => Promise<TemporaryFile>;
   onTemporary?: (item: TemporaryFile) => void;
 }
@@ -57,11 +75,14 @@ export interface PreparedData {
     transitionOutcomes?: Analysis["transitionOutcomes"];
     recoveryPlans?: Analysis["recoveryPlans"];
     metrics: Analysis["metrics"] & { structural: GraphMetrics };
+    usage: ComputeUsage;
   } & Partial<Pick<Analysis, "data" | "behavior">>;
 }
 
+type PreparedSource = PreparedData | { ir: CompiledSpec };
+
 const magic = "@spec-validation/contracts/prepared";
-const version = 3;
+const version = 4;
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const compiler = fileURLToPath(import.meta.resolve("@typespec/compiler/package.json"));
@@ -225,29 +246,36 @@ function row<T extends object>(value: T, ...keys: Row) {
   return keys;
 }
 
-const irLists = ["operations", "types", "rules", "formalizationExceptions", "diagnostics", "analysis", "transitionOutcomes",
-  "recoveryPlans"] as const;
+const irLists = ["operations", "types", "rules", "formalizationExceptions", "diagnostics"] as const;
 const graphNames = ["structural", "data", "behavior"] as const satisfies readonly GraphStage[];
 
-function* records(ir: CompiledSpec, analysis: Analysis, inputs: ImportRecord[]): Generator<Row> {
+function* listRecords(name: string, values: readonly object[]): Generator<Row> {
+  yield [name, values.length];
+  for (const value of values) yield row(value);
+}
+
+function* dictionaryRecords(name: string, dict: Record<string, unknown>): Generator<Row> {
+  const keys = Object.keys(dict);
+  yield [name, keys.length];
+  for (const key of keys) yield [key, dict[key]];
+}
+
+function* irRecords(ir: CompiledSpec, inputs: ImportRecord[], limits: ComputeLimits | null): Generator<Row> {
   yield ["inputs", inputs.length];
   yield* inputs;
+  yield ["structural", ir.structural.order, ir.structural.size, limits];
+  yield* dictionaryRecords("operationAliases", ir.operationAliases);
+  yield* listRecords("conditionSources", ir.conditionSources ?? []);
+  for (const name of irLists) yield* listRecords(name, ir[name]);
+}
+
+function* analysisRecords(analysis: Analysis): Generator<Row> {
   for (const name of graphNames) yield [name, analysis.metrics[name]];
-  for (const [section, dict] of [["operationAliases", ir.operationAliases], ["protocols", analysis.metrics.protocols]] as const) {
-    const keys = Object.keys(dict);
-    yield [section, keys.length];
-    for (const key of keys) yield [key, dict[key]];
-  }
-  const sources = ir.conditionSources ?? [];
-  yield ["conditionSources", sources.length];
-  for (const value of sources) yield row(value);
-  for (const name of irLists) {
-    const list = name === "analysis" ? analysis.diagnostics :
-      name === "transitionOutcomes" ? analysis.transitionOutcomes ?? [] :
-      name === "recoveryPlans" ? analysis.recoveryPlans ?? [] : ir[name];
-    yield [name, list.length];
-    for (const value of list) yield row(value);
-  }
+  yield ["usage", analysis.usage];
+  yield* dictionaryRecords("protocols", analysis.metrics.protocols);
+  yield* listRecords("analysis", analysis.diagnostics);
+  yield* listRecords("transitionOutcomes", analysis.transitionOutcomes ?? []);
+  yield* listRecords("recoveryPlans", analysis.recoveryPlans ?? []);
 }
 
 function* graphRecords(name: GraphStage, graph: MultiDirectedGraph): Generator<Row> {
@@ -274,15 +302,17 @@ function* encode(rows: Iterable<Row>, buffer = "") {
   if (buffer) yield buffer;
 }
 
-// Четыре конечных смещения в байтах позволяют пропустить целые графы.
+// Конечные смещения в байтах позволяют пропустить анализ и целые графы.
 // Индекс входит в ту же контрольную сумму, что и все разделы.
-const digestSize = 65, indexSize = 16 * (1 + graphNames.length) + 1;
-function* chunks(header: string, ir: CompiledSpec, analysis: Analysis, inputs: ImportRecord[]) {
+const digestSize = 65, offsetSize = 16;
+const sectionCount = 5;
+function* chunks(header: string, ir: CompiledSpec, inputs: ImportRecord[], limits: ComputeLimits | null, analysis?: Analysis) {
   const digest = createHash("sha256");
-  const sections = [encode(records(ir, analysis, inputs), header)];
-  for (const name of graphNames) {
-    sections.push(encode(graphRecords(name, name === "structural" ? ir.structural : analysis[name])));
-  }
+  const sections: Iterable<string>[] = [encode(irRecords(ir, inputs, limits), header),
+    encode(graphRecords("structural", ir.structural))];
+  if (analysis) sections.push(encode(analysisRecords(analysis)), encode(graphRecords("data", analysis.data)),
+    encode(graphRecords("behavior", analysis.behavior)));
+  else sections.push([], [], []);
   let position = 0, index = "";
   for (const section of sections) {
     for (const text of section) {
@@ -291,7 +321,7 @@ function* chunks(header: string, ir: CompiledSpec, analysis: Analysis, inputs: I
       position += bytes.length;
       yield bytes;
     }
-    index += String(position).padStart(16, "0");
+    index += String(position).padStart(offsetSize, "0");
   }
   yield index + "\n" + digest.update(index + "\n").digest("hex") + "\n";
 }
@@ -340,46 +370,75 @@ const protocolMetrics: Check<ProtocolMetrics> = (value): value is ProtocolMetric
   graphMetrics(value) && "unreachable" in value && Array.isArray(value.unreachable) &&
   "deadEnds" in value && Array.isArray(value.deadEnds);
 
+const source = (v: unknown) => object(v) && string(v.file) && count(v.line) && v.line > 0 && count(v.column) && v.column > 0;
+const limit = (v: unknown) => object(v) && string(v.kind) && count(v.threshold) && count(v.observed) && string(v.path);
+const origin = (v: unknown) => object(v) && source(v.definition) && source(v.use) && string(v.expressionPath) &&
+  Array.isArray(v.references) && v.references.every(source);
+const diagnosticPath = (v: unknown) => object(v) && string(v.path) && string(v.selector) &&
+  (v.context === undefined || string(v.context));
+const diagnostic = (v: unknown): v is Diagnostic => object(v) && string(v.code) && string(v.message) &&
+  (v.severity === "error" || v.severity === "warning") && (v.conditionLimit === undefined || limit(v.conditionLimit)) &&
+  (v.conditionOrigin === undefined || origin(v.conditionOrigin)) &&
+  (v.conditionPath === undefined || diagnosticPath(v.conditionPath)) &&
+  (v.dependsOn === undefined || Array.isArray(v.dependsOn) && v.dependsOn.every(string));
+
+function computeUsage(value: unknown): value is ComputeUsage {
+  if (!object(value)) return false;
+  const keys = ["condition-nodes", "condition-work", "condition-depth", "outcome-work"] as const;
+  return Object.keys(value).length === keys.length && keys.every(key => {
+    const item = value[key];
+    return object(item) && count(item.total) && count(item.max) && count(item.hits) && Array.isArray(item.expensive) &&
+      item.expensive.length <= 8 && item.expensive.every(example =>
+        object(example) && count(example.used) && typeof example.limited === "boolean" &&
+        (key === "outcome-work" ? string(example.operation) && string(example.state) && string(example.outcome)
+          : string(example.rule)));
+  });
+}
+
+async function collection(next: ReadRow, name: string, append: (row: Row) => void) {
+  const header = await next();
+  requireValid(header.length === 2 && header[0] === name && count(header[1]));
+  for (let i = 0; i < header[1]; i++) append(await next());
+}
+
+async function dictionary<T>(next: ReadRow, name: string, valid: Check<T>) {
+  const result: Record<string, T> = Object.create(null);
+  await collection(next, name, item => {
+    const [key, value] = item;
+    requireValid(item.length === 2 && string(key) && valid(value) && !Object.hasOwn(result, key));
+    result[key] = value;
+  });
+  Object.setPrototypeOf(result, Object.prototype);
+  return result;
+}
+
+async function list<T>(next: ReadRow, name: string, valid: Check<T>) {
+  const list: T[] = [];
+  await collection(next, name, item => {
+    const value = unpack(item);
+    requireValid(valid(value));
+    list.push(value);
+  });
+  return list;
+}
+
+type GraphSize = Pick<GraphMetrics, "nodes" | "edges">;
+
 // После сверки версии, контрольной суммы и исходников проверяем заголовки
 // и обязательные поля записей. Повторный анализ модели здесь не нужен.
-async function restore(next: ReadRow): Promise<PreparedData> {
-  async function collection(name: string, append: (row: Row) => void) {
-    const header = await next();
-    requireValid(header.length === 2 && header[0] === name && count(header[1]));
-    for (let i = 0; i < header[1]; i++) append(await next());
-  }
-  async function dictionary<T>(name: string, valid: Check<T>) {
-    const result: Record<string, T> = Object.create(null);
-    await collection(name, item => {
-      const [key, value] = item;
-      requireValid(item.length === 2 && string(key) && valid(value) && !Object.hasOwn(result, key));
-      result[key] = value;
-    });
-    Object.setPrototypeOf(result, Object.prototype);
-    return result;
-  }
-  async function list<T>(name: typeof irLists[number], valid: Check<T>) {
-    const list: T[] = [];
-    await collection(name, item => {
-      const value = unpack(item);
-      requireValid(valid(value));
-      list.push(value);
-    });
-    return list;
-  }
-  async function metric(name: GraphStage) {
-    const header = await next(), metrics = header[1];
-    requireValid(header.length === 2 && header[0] === name && graphMetrics(metrics));
-    return metrics;
-  }
-
+async function restoreIr(next: ReadRow) {
   const inputs: Row[] = [];
-  await collection("inputs", item => inputs.push(item));
+  await collection(next, "inputs", item => inputs.push(item));
   await verifyImports(inputs);
-  const structural = await metric("structural"), data = await metric("data"), behavior = await metric("behavior");
-  const operationAliases = await dictionary("operationAliases", string);
-  const protocols = await dictionary("protocols", protocolMetrics);
-  const source = (v: unknown) => object(v) && string(v.file) && count(v.line) && v.line > 0 && count(v.column) && v.column > 0;
+  const header = await next(), [name, nodes, edges, storedLimits] = header;
+  requireValid(header.length === 4 && name === "structural" && count(nodes) && count(edges));
+  let limits: ComputeLimits | null = null;
+  if (storedLimits !== null) {
+    requireValid(object(storedLimits));
+    limits = normalizeLimits(storedLimits);
+    requireValid(Object.keys(storedLimits).length === Object.keys(limits).length);
+  }
+  const operationAliases = await dictionary(next, "operationAliases", string);
   const sources: ConditionSource[] = [];
   let highestReference = -1;
   const reference = (v: unknown): v is number => {
@@ -387,7 +446,7 @@ async function restore(next: ReadRow): Promise<PreparedData> {
     highestReference = Math.max(highestReference, v);
     return true;
   };
-  await collection("conditionSources", item => {
+  await collection(next, "conditionSources", item => {
     const value = unpack(item);
     requireValid(source(value.source) && (value.target === undefined || reference(value.target)) &&
       (value.parameter === undefined || reference(value.parameter)) &&
@@ -399,62 +458,94 @@ async function restore(next: ReadRow): Promise<PreparedData> {
     sources.push(value as unknown as ConditionSource);
   });
   requireValid(highestReference < sources.length);
-  const limit = (v: unknown) => object(v) && string(v.kind) && count(v.threshold) && count(v.observed) && string(v.path);
-  const origin = (v: unknown) => object(v) && source(v.definition) && source(v.use) && string(v.expressionPath) &&
-    Array.isArray(v.references) && v.references.every(source);
-  const path = (v: unknown) => object(v) && string(v.path) && string(v.selector) && (v.context === undefined || string(v.context));
-  const diagnostic = (v: unknown): v is Diagnostic => object(v) && string(v.code) && string(v.message) &&
-    (v.severity === "error" || v.severity === "warning") && (v.conditionLimit === undefined || limit(v.conditionLimit)) &&
-    (v.conditionOrigin === undefined || origin(v.conditionOrigin)) && (v.conditionPath === undefined || path(v.conditionPath)) &&
-    (v.dependsOn === undefined || Array.isArray(v.dependsOn) && v.dependsOn.every(string));
   const ir: Spec = {
     operationAliases,
     ...(sources.length && {conditionSources: sources}),
-    operations: await list("operations", (v): v is Operation =>
+    operations: await list(next, "operations", (v): v is Operation =>
       object(v) && string(v.id) && Array.isArray(v.parameters) && Array.isArray(v.returns)),
-    types: await list("types", (v): v is SpecType => object(v) && string(v.id) && string(v.kind)),
-    rules: await list("rules", (v): v is Rule =>
+    types: await list(next, "types", (v): v is SpecType => object(v) && string(v.id) && string(v.kind)),
+    rules: await list(next, "rules", (v): v is Rule =>
       object(v) && string(v.id) && string(v.kind) && string(v.owner) && Array.isArray(v.args) &&
       (v.conditionSource === undefined || object(v.conditionSource) && count(v.conditionSource.root) &&
         v.conditionSource.root < sources.length && (v.conditionSource.member === undefined || string(v.conditionSource.member)))),
-    formalizationExceptions: await list("formalizationExceptions", (v): v is FormalizationException =>
+    formalizationExceptions: await list(next, "formalizationExceptions", (v): v is FormalizationException =>
       object(v) && string(v.owner) && string(v.reason)),
-    diagnostics: await list("diagnostics", diagnostic),
+    diagnostics: await list(next, "diagnostics", diagnostic),
   };
-  const diagnostics = await list("analysis", diagnostic);
-  const transitionOutcomes = await list("transitionOutcomes", (v): v is NonNullable<Analysis["transitionOutcomes"]>[number] =>
+  requireValid(!ir.diagnostics.some(item => item.severity === "error"));
+  return {ir, size:{nodes, edges}, limits};
+}
+
+async function restoreAnalysis(next: ReadRow): Promise<PreparedData["analysis"]> {
+  async function metric(name: GraphStage) {
+    const header = await next(), metrics = header[1];
+    requireValid(header.length === 2 && header[0] === name && graphMetrics(metrics));
+    return metrics;
+  }
+  const structural = await metric("structural"), data = await metric("data"), behavior = await metric("behavior");
+  const header = await next(), usage = header[1];
+  requireValid(header.length === 2 && header[0] === "usage" && computeUsage(usage));
+  const protocols = await dictionary(next, "protocols", protocolMetrics);
+  const diagnostics = await list(next, "analysis", diagnostic);
+  const transitionOutcomes = await list(next, "transitionOutcomes", (v): v is NonNullable<Analysis["transitionOutcomes"]>[number] =>
       object(v) && string(v.operation) && string(v.protocol) && string(v.state) && string(v.outcome) && string(v.rule) &&
       typeof v.applicable === "boolean" && ["forbidden", "allowed", "unknown", "contradiction"].some(s => s === v.status) &&
       string(v.reason) && Array.isArray(v.rules) && v.rules.every(string) && (v.transition === undefined || string(v.transition)));
-  const recoveryPlans = await list("recoveryPlans", (v): v is NonNullable<Analysis["recoveryPlans"]>[number] =>
+  const recoveryPlans = await list(next, "recoveryPlans", (v): v is NonNullable<Analysis["recoveryPlans"]>[number] =>
     object(v) && string(v.operation) && string(v.rule) && (v.status === "unchecked"
       ? v.faultPoints === undefined && (v.reason === "invalid-plan" || v.reason === "invalid-dependency")
       : count(v.faultPoints) && v.faultPoints >= 4 && v.faultPoints % 2 === 0 &&
         (v.status === "verified" && v.reason === "abstract-fault-model" ||
          v.status === "violated" && v.reason === "recovery-violation")));
-  return {ir, analysis:{
-    metrics:{structural, data, behavior, protocols}, diagnostics,
+  return {
+    metrics:{structural, data, behavior, protocols}, diagnostics, usage,
     ...(transitionOutcomes.length && {transitionOutcomes}),
     ...(recoveryPlans.length && {recoveryPlans}),
-  }};
+  };
 }
 
-async function restoreGraph(next: ReadRow, name: GraphStage, metrics: GraphMetrics) {
+async function restoreGraph(next: ReadRow, name: GraphStage, size: GraphSize) {
   const header = await next();
   requireValid(header.length === 1 && header[0] === name);
   const graph = contractGraph(), nodes: string[] = [];
-  for (let i = 0; i < metrics.nodes; i++) {
+  for (let i = 0; i < size.nodes; i++) {
     const item = await next();
     requireValid(string(item[0]));
     graph.addNode(item[0], unpack(item, 1));
     nodes.push(item[0]);
   }
-  for (let i = 0; i < metrics.edges; i++) {
+  for (let i = 0; i < size.edges; i++) {
     const item = await next(), [id, source, target] = item;
     requireValid(string(id) && count(source) && source < nodes.length && count(target) && target < nodes.length);
     graph.addDirectedEdgeWithKey(id, nodes[source], nodes[target], unpack(item, 3));
   }
   return graph;
+}
+
+async function restoreModel(stream: CacheStream, [start, structuralAt, analysisAt, dataAt]: number[]) {
+  const model = await section(stream(start, structuralAt), restoreIr);
+  requireValid((model.limits !== null) === (analysisAt < dataAt));
+  return model;
+}
+
+async function restorePrepared(stream: CacheStream, offsets: number[], request: StaticReadOptions): Promise<PreparedSource> {
+  const [, structuralAt, analysisAt, dataAt, behaviorAt, end] = offsets;
+  const {ir, size, limits} = await restoreModel(stream, offsets);
+  // Схему атрибутов определяет записавший граф компилятор той же версии.
+  const structuralGraph = async () =>
+    await section(stream(structuralAt, analysisAt), next => restoreGraph(next, "structural", size)) as StructuralGraph;
+  if (request.recheck || limits === null || !isDeepStrictEqual(limits, request.limits)) {
+    return {ir:{...ir, structural:await structuralGraph()}};
+  }
+  const analysis = await section(stream(analysisAt, dataAt), restoreAnalysis);
+  requireValid(analysis.metrics.structural.nodes === size.nodes && analysis.metrics.structural.edges === size.edges);
+  const {graphs} = request;
+  if (graphs.includes("structural")) ir.structural = await structuralGraph();
+  if (graphs.includes("data")) analysis.data =
+    await section(stream(dataAt, behaviorAt), next => restoreGraph(next, "data", analysis.metrics.data));
+  if (graphs.includes("behavior")) analysis.behavior =
+    await section(stream(behaviorAt, end), next => restoreGraph(next, "behavior", analysis.metrics.behavior));
+  return {ir, analysis};
 }
 
 // Заголовок и контрольная сумма имеют фиксированную длину. При очистке
@@ -464,8 +555,9 @@ const headerOf = (root: string, key: string) => prefix(root) + String(version).p
 const sameFile = (a: FileIdentity, b: FileIdentity) => a.dev === b.dev && a.ino === b.ino;
 const info = (path: string) => lstat(path, {bigint:true});
 
-async function inspect(file: string, options: Required<ReadOptions> | ClearOptions) {
+async function inspect<T>(file: string, options: CacheReader<T> | ClearOptions) {
   const {root} = options;
+  if ("entries" in options) requireValid(Array.isArray(options.entries));
   const path = pathOf(file), original = await info(path);
   if (!original.isFile() || original.nlink !== 1n ||
       (process.getuid && original.uid !== BigInt(process.getuid()))) {
@@ -476,13 +568,21 @@ async function inspect(file: string, options: Required<ReadOptions> | ClearOptio
     const opened = await handle.stat({bigint:true});
     requireValid(sameFile(original, opened) && opened.isFile());
     const size = Number(opened.size), start = headerOf(root, sha("")).length, end = size - digestSize;
-    requireValid(Number.isSafeInteger(size) && start < end - indexSize);
-    const header = Buffer.alloc(start), tail = Buffer.alloc(indexSize + digestSize);
+    requireValid(Number.isSafeInteger(size) && start < end);
+    const header = Buffer.alloc(start);
     requireValid((await handle.read(header, 0, start, 0)).bytesRead === start);
-    if (!header.toString().startsWith(prefix(root))) {
+    const signature = header.toString(), owner = prefix(root);
+    if (!signature.startsWith(owner)) {
       throw new InputError("Файл не является кешем контрактов этого проекта");
     }
-    requireValid(/^\d{4} [0-9a-f]{64}\n$/.test(header.toString().slice(prefix(root).length)));
+    const metadata = signature.slice(owner.length);
+    requireValid(/^\d{4} [0-9a-f]{64}\n$/.test(metadata));
+    const storedVersion = Number(metadata.slice(0, 4));
+    requireValid(storedVersion > 0 && storedVersion <= version);
+    const legacy = storedVersion < version;
+    const sections = legacy ? 4 : sectionCount, indexSize = offsetSize * sections + 1;
+    requireValid(start < end - indexSize);
+    const tail = Buffer.alloc(indexSize + digestSize);
     requireValid((await handle.read(tail, 0, tail.length, end - indexSize)).bytesRead === tail.length);
     const stream = (from: number, until: number) => handle.createReadStream({
       start:from, end:until - 1, autoClose:false, highWaterMark:512 * 1024,
@@ -491,23 +591,16 @@ async function inspect(file: string, options: Required<ReadOptions> | ClearOptio
     for await (const chunk of stream(0, end)) hash.update(chunk);
     requireValid(hash.digest("hex") + "\n" === tail.toString("utf8", indexSize));
     const index = tail.toString("utf8", 0, indexSize);
-    requireValid(/^\d{64}\n$/.test(index));
-    const offsets = [start, ...index.match(/\d{16}/g)!.map(Number)];
-    requireValid(offsets.at(-1) === end - indexSize && offsets.every((x, i) => !i || x > offsets[i - 1]));
+    requireValid(index.length === indexSize && index.endsWith("\n") && !/\D/.test(index.slice(0, -1)));
+    const offsets = [start, ...Array.from({length:sections}, (_, i) => Number(index.slice(offsetSize * i, offsetSize * (i + 1))))];
+    const lengths = offsets.slice(1).map((offset, i) => offset - offsets[i]);
+    requireValid(offsets.at(-1) === end - indexSize && (lengths.every(length => length > 0) ||
+      !legacy && lengths[0] > 0 && lengths[1] > 0 && lengths.slice(2).every(length => length === 0)));
 
-    let result: PreparedData | undefined;
+    let result: T | undefined;
     if ("entries" in options) {
-      const {entries, graphs} = options;
-      if (header.toString() !== headerOf(root, await fingerprint(root, entries))) throw stale();
-      result = await section(stream(start, offsets[1]), restore);
-      for (const [i, name] of graphNames.entries()) {
-        if (!graphs.includes(name)) continue;
-        const metrics = result.analysis.metrics[name];
-        const graph = await section(stream(offsets[i + 1], offsets[i + 2]), next => restoreGraph(next, name, metrics));
-        // Схему атрибутов определяет записавший граф компилятор той же версии.
-        if (name === "structural") result.ir.structural = graph as StructuralGraph;
-        else result.analysis[name] = graph;
-      }
+      if (legacy || signature !== headerOf(root, await fingerprint(root, options.entries))) throw stale();
+      result = await options.read(stream, offsets);
     } else await options.beforeCommit?.();
     const current = await info(path);
     requireValid(sameFile(opened, current) && opened.ctimeNs === current.ctimeNs);
@@ -518,10 +611,20 @@ async function inspect(file: string, options: Required<ReadOptions> | ClearOptio
   }
 }
 
-export async function readPrepared(file: string, {root, entries, graphs = graphNames}: ReadOptions): Promise<PreparedData> {
+export async function readPrepared(file: string, {root, entries, graphs = graphNames, limits, recheck = false}: ReadOptions):
+  Promise<PreparedSource> {
   return checked(async () => {
-    requireValid(Array.isArray(entries) && Array.isArray(graphs) && graphs.every(name => graphNames.includes(name)));
-    const result = await inspect(file, {root, entries, graphs});
+    requireValid(Array.isArray(graphs) && graphs.every(name => graphNames.includes(name)) && typeof recheck === "boolean");
+    const request = {graphs, limits:normalizeLimits(limits), recheck};
+    const result = await inspect(file, {root, entries, read:(stream, offsets) => restorePrepared(stream, offsets, request)});
+    requireValid(result);
+    return result;
+  });
+}
+
+export async function readPreparedModel(file: string, {root, entries}: ModelReadOptions): Promise<Spec> {
+  return checked(async () => {
+    const result = await inspect(file, {root, entries, read:async (stream, offsets) => (await restoreModel(stream, offsets)).ir});
     requireValid(result);
     return result;
   });
@@ -562,16 +665,33 @@ export async function discardTemporary(item: Omit<TemporaryFile, "fd"> | undefin
   }
 }
 
-export async function writePrepared(file: string, {root, entries, fingerprint:key, ir, analysis, requestTemporary,
+export async function writePrepared(file: string, {root, entries, fingerprint:key, ir, analysis, limits, requestTemporary,
   onTemporary, beforeCommit}: WriteOptions) {
   return checked(async () => {
     const path = pathOf(file), inputs = preparedInputs.get(ir);
     requireValid(inputs && /^[0-9a-f]{64}$/.test(key));
+    requireValid(!ir.diagnostics.some(item => item.severity === "error"));
+    let storedLimits: ComputeLimits | null = null;
+    if (analysis) {
+      requireValid(analysis.focus === undefined && computeUsage(analysis.usage));
+      const {limitsOfAnalysis} = await import("./analysis.mjs");
+      const applied = limitsOfAnalysis(analysis);
+      if (!applied) throw new InputError("Для кеша нужны лимиты, применённые при статическом анализе");
+      if (limits !== undefined && !isDeepStrictEqual(normalizeLimits(limits), applied)) {
+        throw new InputError("Лимиты кеша отличаются от лимитов статического анализа");
+      }
+      storedLimits = applied;
+      const graphs = {structural:ir.structural, data:analysis.data, behavior:analysis.behavior};
+      for (const name of graphNames) {
+        const metrics = analysis.metrics[name], graph = graphs[name];
+        requireValid(metrics && metrics.nodes === graph.order && metrics.edges === graph.size);
+      }
+    }
     await assertAvailable(path);
     const item = requestTemporary ? await requestTemporary() : createTemporary(path);
     try {
       onTemporary?.(item);
-      for (const chunk of chunks(headerOf(root, key), ir, analysis, inputs)) await write(item.fd, chunk);
+      for (const chunk of chunks(headerOf(root, key), ir, inputs, storedLimits, analysis)) await write(item.fd, chunk);
       await sync(item.fd);
       if (await fingerprint(root, entries) !== key) throw stale();
       await verifyImports(inputs);

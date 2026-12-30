@@ -5,6 +5,7 @@ import type { Result } from "../cli.mjs";
 import type { ContractOptions, Format, Timeouts } from "../plan.mjs";
 import { runNode, TimedOut } from "../process.mjs";
 import { deadline, TOOLKIT } from "../runtime.mjs";
+import { focusSelectors } from "../skips.mjs";
 import { isContractPhase } from "../timeout-options.mjs";
 import { summary, type ContractReport } from "./summary.mjs";
 
@@ -42,6 +43,8 @@ function contractCommand(root: string, options: ContractOptions, limits: Timeout
   option("prepared", options.prepared);
   option("clear-cache", options.clearCache);
   option("stage", options.stage);
+  for (const name of focusSelectors) option(name, options[name]);
+  for (const [name, value] of Object.entries(options.limits ?? {})) option("limit", `${name}=${value}`);
   for (const name of options.skip ?? []) option("skip", name);
   const phases = Object.entries(limits).filter(([key]) => isContractPhase(key));
   for (const [name, seconds] of phases) args.push("--timeout", `${name}=${seconds}`);

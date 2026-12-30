@@ -1,7 +1,7 @@
 import { DirectedGraph, type MultiDirectedGraph } from 'graphology';
 import { contractGraph, prepareGraph, traversalGraph } from './contract-graph.mjs';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { analyzeCondition, conditionPaths, validateExpression } from './conditions.mjs';
+import { analyzeCheckedCondition, conditionGroupIssue, conditionPaths, validateCondition, validateExpression } from './conditions.mjs';
 import { conditionOrigin } from './condition-origin.mjs';
 import { prepareCondition } from './expression-run.mjs';
 import { predicate } from './coverage.mjs';
@@ -19,6 +19,9 @@ import { checkParentFlow, dynamicReturnIndex, parentFlow } from './parent-flow.m
 import { checkTiming, timingPolicy } from './timing.mjs';
 import { behavioralRule } from './formalization.mjs';
 import { acceptsOutcome } from './call-outcomes.mjs';
+import { planFocus, type AnalysisFocus, type FocusReport } from './analysis-focus.mjs';
+import { ruleSignatures } from './analysis-signatures.mjs';
+import { currentLimits, measureComputation, withRule, type ComputeLimits, type ComputeUsage } from './compute-limits.mjs';
 
 import type { ExpressionOptions, SkipPath } from './expression-model.mjs';
 import type { Constraints, Diagnostic, Operation, ReportRule, Rule, Spec, SpecType,
@@ -43,6 +46,8 @@ export interface ProtocolMetrics extends GraphMetrics {
 
 export interface Analysis {
   diagnostics: Diagnostic[];
+  focus?: FocusReport;
+  usage?: ComputeUsage;
   transitionOutcomes?: TransitionOutcome[];
   recoveryPlans?: RecoveryPlanResult[];
   data: MultiDirectedGraph;
@@ -54,6 +59,9 @@ export interface Analysis {
     protocols: Record<string, ProtocolMetrics>;
   };
 }
+
+const appliedLimits = new WeakMap<Analysis, ComputeLimits>();
+export const limitsOfAnalysis = (analysis: Analysis) => appliedLimits.get(analysis);
 
 interface Protocol {
   rule: Rule;
@@ -174,10 +182,6 @@ function argumentBounds(op: Operation | undefined, types: Map<string, SpecType>)
   return constraints;
 }
 
-function contradiction(clauses: unknown[]) {
-  return analyzeCondition({ and: clauses }).find(d => d.code === 'condition.contradiction');
-}
-
 function snapshot(member: string) {
   const keys = member.split('.');
   const tail = keys.pop()!;
@@ -188,7 +192,7 @@ function snapshot(member: string) {
 function stateCondition(rule: Rule) {
   const expr = predicate(rule);
   if (expr === undefined) return;
-  const condition = prepareCondition(expr);
+  const condition = withRule(rule.id, () => prepareCondition(expr));
   const protocol = condition?.paths.find(p => p.startsWith('state.'))?.slice('state.'.length);
   if (!condition || !protocol || condition.paths.some(p =>
     /^(old|new|state)(\.|$)/.test(p) && p.slice(p.indexOf('.') + 1) !== protocol)) return;
@@ -220,14 +224,34 @@ function stateConflicts(annotations: ReadonlyMap<string, Rule[]>) {
   };
 }
 
-export function analyzeSpec(ir: Spec): Analysis {
+export function analyzeSpec(ir: Spec, input?: AnalysisFocus): Analysis {
+  const focus = input === undefined ? undefined : planFocus(ir, input);
+  const limits = currentLimits();
+  const { value, usage } = measureComputation(() => {
+    const result = analyzeSelectedSpec(ir, focus);
+    if (focus) {
+      const dependencies = new Set(focus.report.dependencies.rules);
+      focus.report.dependencyErrors = [...new Set(result.diagnostics.flatMap(diagnostic =>
+        diagnostic.severity === 'error' && diagnostic.rule && dependencies.has(diagnostic.rule) ? [diagnostic.rule] : []))];
+      result.focus = focus.report;
+    }
+    return result;
+  });
+  const analysis = { ...value, usage };
+  appliedLimits.set(analysis, limits);
+  return analysis;
+}
+
+function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): Analysis {
+  const rulesToCheck = focus?.rules ?? ir.rules;
+  const ruleSignature = ruleSignatures();
   const behavior = contractGraph(), data = contractGraph();
   const snapshots = new Map<string, Rule>(), snapshotScopes = new Map<string, string | undefined>();
   const diagnostics: Diagnostic[] = [], protocols = new Map<string, Protocol>();
   const protocolMetrics = new Map<string, ProtocolMetrics>(), calls = new Map<string, Rule>();
   const transitions = new Map<string, Rule[]>(), rulesByOwner = new Map<string, Rule[]>();
   const declaredTransitions = new Map<string, Rule[]>(), outcomeDeclarations = new Map<string, Rule[]>();
-  const precedences = new Map<string, DirectedGraph>(), signatures = new Set<string>();
+  const precedences = new Map<string, DirectedGraph>(), signatures = new Set<number>();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
   const index = typeIndex(ir);
   const { types, accepts, known, mismatch, properties, flowTypes } = index;
@@ -264,9 +288,15 @@ export function analyzeSpec(ir: Spec): Analysis {
   const pendingOrder = new Map<string, OrderEdge[]>(), orderQueries = new Map<string, OrderQuery>();
   const callSites = new Map<string, Map<string, Rule[]>>();
   const resources = { acquires: new Set<string>(), releases: new Set<string>() };
+  for (const rule of focus?.resourceFacts ?? []) {
+    if (rule.kind === 'acquires' || rule.kind === 'releases') resources[rule.kind].add(rule.args[0]);
+  }
   const sitesOf = (owner: string, callee: string) => callSites.get(owner)?.get(callee) ?? [];
-  function mappers(owner: string, via: string, from: string, to: string): string[] {
-    return sitesOf(owner, via).filter(q => q.args[0] !== from && q.args[0] !== to).map(q => q.args[0]);
+  function* mappers(owner: string, via: string, from: string, to: string): Generator<string> {
+    for (const call of sitesOf(owner, via)) {
+      const site: string = call.args[0];
+      if (site !== from && site !== to) yield site;
+    }
   }
   const orderEdge = (r: Rule, a: string, b: string, code: string) => {
     const graph = precedences.get(r.owner);
@@ -298,6 +328,7 @@ export function analyzeSpec(ir: Spec): Analysis {
   };
 
   for (const op of ir.operations) {
+    if (focus && !focus.operations.has(op.id)) continue;
     put(behavior, op.id, 'Operation', { source: op.source });
     put(data, op.id, 'Operation', { source: op.source });
     for (const p of op.parameters) {
@@ -313,7 +344,7 @@ export function analyzeSpec(ir: Spec): Analysis {
     }
   }
 
-  for (const r of ir.rules) {
+  for (const r of rulesToCheck) {
     const { owner, kind, args } = r, [a, b, c] = args;
     list(rulesByOwner, owner, r);
     if (kind === 'acquires' || kind === 'releases') resources[kind].add(a);
@@ -321,10 +352,13 @@ export function analyzeSpec(ir: Spec): Analysis {
     // разворачиваем ошибочное условие для сравнения дубликатов. Ниже
     // обычная проверка условия укажет путь и причину отказа.
     const expression = timingPolicy(kind) ? a : predicate(r);
-    if (kind !== 'recoveryPlan' && (!expression || typeof expression !== 'object' || !validateExpression(expression).length)) {
-      const signature = JSON.stringify([owner, kind, args]);
-      if (signatures.has(signature)) report(r, 'rule.duplicate', 'Повтор правила ' + kind);
-      signatures.add(signature);
+    if (kind !== 'recoveryPlan' && (!expression || typeof expression !== 'object' ||
+      !withRule(r.id, () => validateExpression(expression)).length)) {
+      const signature = ruleSignature(r);
+      if (signature !== undefined) {
+        if (signatures.has(signature)) report(r, 'rule.duplicate', 'Повтор правила ' + kind);
+        signatures.add(signature);
+      }
     }
     const schema = optionSchema.get(kind);
     if (schema) {
@@ -438,10 +472,79 @@ export function analyzeSpec(ir: Spec): Analysis {
     });
   }
 
+  function inspectCondition(r: Rule, expr: unknown, policy = false) {
+    const events = new Set<string>(), pathOwners = new Map<string, Set<string>>();
+    const pending: Parameters<ReportRule>[] = [];
+    const defer: ReportRule = (...args) => { pending.push(args); };
+    const options: ExpressionOptions = {
+      valueOnly: !!r.subject,
+      variantPath: true,
+      skipPath: missingOwners.get(r),
+      resolvePath(path, mode, selector, outcome, guards, event = r.owner, expressionPath) {
+        if (mode === undefined) {
+          if (!pathOwners.has(path)) pathOwners.set(path, new Set());
+          pathOwners.get(path)!.add(event);
+        }
+        return checkPath(r, path, mode, selector, outcome, guards, event, expressionPath, defer);
+      },
+      validState: name => protocols.get(parent(name))?.graph.hasNode(name),
+      validEvent(name) {
+        if (!ops.has(name)) return false;
+        events.add(name);
+        return true;
+      },
+      validType: name => ['number', 'array', 'object'].includes(name) || !!known(name),
+    };
+    return withRule(r.id, () => {
+      const validation = policy ? [] : validateCondition(expr, options);
+      const issues = policy || validation.length || pending.length || missingOwners.has(r)
+        ? validation : analyzeCheckedCondition(expr);
+      const paths = policy ? checkTiming(r, options, defer) : conditionPaths(expr);
+      const valid = !issues.length && !pending.length && !missingOwners.has(r);
+      const contradictory = issues.some(issue => issue.code === 'condition.contradiction');
+      return { issues, pending, paths, events, pathOwners, valid, contradictory };
+    });
+  }
+  // Аннотации и охраны вызовов могут потребоваться до обработки их правила.
+  // Диагностики самого предиката публикуем в порядке обработки правил.
+  const checkedPredicates = new Map<Rule, ReturnType<typeof inspectCondition>>();
+  function inspectPredicate(r: Rule, expr: unknown) {
+    let checked = checkedPredicates.get(r);
+    if (!checked) {
+      checked = inspectCondition(r, expr);
+      checkedPredicates.set(r, checked);
+    }
+    return checked;
+  }
+  function groupIssue(r: Rule, operands: readonly unknown[]) {
+    if (operands.length < 2) return;
+    return withRule(r.id, () => conditionGroupIssue(operands));
+  }
+  function reportGroupLimit(r: Rule, gap: ReturnType<typeof groupIssue>, context: string, otherRule?: string) {
+    if (gap?.conditionLimit) report(r, gap.code, context + ' — ' + gap.message, 'error', {
+      conditionLimit: gap.conditionLimit, ...(otherRule !== undefined && { otherRule }),
+    });
+  }
+  function checkGroup(r: Rule, operands: readonly unknown[], context: string, otherRule?: string) {
+    const gap = groupIssue(r, operands);
+    reportGroupLimit(r, gap, context, otherRule);
+    return gap;
+  }
+
   const contextByOwner = new Map<string, unknown[]>(), annotations = new Map<string, Rule[]>();
+  const callContexts = new Map<Rule, ReturnType<typeof groupIssue>>();
+  function callContextIssue(r: Rule, guard: unknown) {
+    const clauses = contextByOwner.get(r.owner);
+    if (!clauses?.length) return;
+    if (!callContexts.has(r)) {
+      callContexts.set(r, groupIssue(r, [...clauses, guard]));
+    }
+    return callContexts.get(r);
+  }
+  const validAnnotations = new Map<string, Rule[]>();
   const invalidAnnotations = new Map<string, Rule[]>(), contradictoryAnnotations = new Map<string, Rule[]>();
   const annotationProtocols = new Map<Rule, Set<string>>();
-  const contradictsState = stateConflicts(annotations);
+  const contradictsState = stateConflicts(validAnnotations);
   const impossible = new Set<string>();
   for (const [owner, rules] of rulesByOwner) {
     const snapshot = snapshots.get(owner);
@@ -473,28 +576,51 @@ export function analyzeSpec(ir: Spec): Analysis {
         }
       },
     });
-    annotations.set(owner, rules.filter(r => annotation.includes(r.kind)));
-    const required = rules.filter(r => ['requires', 'invariant'].includes(r.kind));
-    const clauses = [...argumentBounds(ops.get(owner), types), ...required.map(predicate)];
+    const declared = rules.filter(r => annotation.includes(r.kind));
+    annotations.set(owner, declared);
+    const checked: { rule: Rule; expr: unknown }[] = [];
+    const subjectInvariants = new Map<string, typeof checked>();
+    for (const rule of declared) {
+      const expr = predicate(rule);
+      if (expr === undefined || missingOwners.has(rule)) continue;
+      const { valid, contradictory } = inspectPredicate(rule, expr);
+      if (rule.subject) {
+        const { kind, model, name, type } = rule.subject;
+        if (valid && rule.kind === 'invariant') list(subjectInvariants, JSON.stringify([kind, model, name, type]), { rule, expr });
+        continue;
+      }
+      if (valid) checked.push({ rule, expr });
+      else if (contradictory && rule.kind !== 'ensures') impossible.add(owner);
+    }
+    for (const group of subjectInvariants.values()) {
+      const anchor = group[0].rule;
+      const gap = checkGroup(anchor, group.map(({ expr }) => expr), 'Инварианты одного значения');
+      if (gap?.code === 'condition.contradiction') report(anchor, gap.code, gap.message);
+    }
+    validAnnotations.set(owner, checked.map(({ rule }) => rule));
+    const required = checked.filter(({ rule }) => rule.kind !== 'ensures');
+    const clauses = [...argumentBounds(ops.get(owner), types), ...required.map(({ expr }) => expr)];
     contextByOwner.set(owner, clauses);
-    if (required.length && clauses.length > 1) {
-      const gap = contradiction(clauses);
-      if (gap) {
-        report(required[0], gap.code, gap.message);
+    if (required.length) {
+      const anchor = required[0].rule;
+      const gap = checkGroup(anchor, clauses, 'Предусловия, инварианты и ограничения параметров');
+      if (gap?.code === 'condition.contradiction') {
+        report(anchor, gap.code, gap.message);
         impossible.add(owner);
-        for (const requirement of required) list(contradictoryAnnotations, owner, requirement);
+        for (const { rule } of required) list(contradictoryAnnotations, owner, rule);
       }
     }
-    const post = rules.filter(r => r.kind === 'ensures' || r.kind === 'invariant');
+    const post = checked.filter(({ rule }) => rule.kind !== 'requires');
     if (post.length > 1) {
-      const gap = contradiction(post.map(predicate));
-      if (gap) {
-        report(post[0], gap.code, gap.message);
-        for (const condition of post) list(contradictoryAnnotations, owner, condition);
+      const anchor = post[0].rule;
+      const gap = checkGroup(anchor, post.map(({ expr }) => expr), 'Постусловия и инварианты');
+      if (gap?.code === 'condition.contradiction') {
+        report(anchor, gap.code, gap.message);
+        for (const { rule } of post) list(contradictoryAnnotations, owner, rule);
       }
     }
   }
-  for (const r of ir.rules) {
+  for (const r of rulesToCheck) {
     const { owner, kind, args } = r, [a, b, c, d] = args;
     if (kind === 'protocol' || kind === 'snapshot' || kind === 'recoveryPlan') continue;
     if (kind === 'outcome') {
@@ -521,30 +647,10 @@ export function analyzeSpec(ir: Spec): Analysis {
     const expr = policy ? a : predicate(r);
     let valid = !impossible.has(owner);
     if (expr !== undefined || policy) {
-      const before = diagnostics.length;
-      const events = new Set<string>();
-      const pathOwners = new Map<string, Set<string>>();
-      const options: ExpressionOptions = {
-        valueOnly: !!r.subject,
-        variantPath: true,
-        skipPath: missingOwners.get(r),
-        resolvePath(path, mode, selector, outcome, guards, event = owner, expressionPath) {
-          if (mode === undefined) {
-            if (!pathOwners.has(path)) pathOwners.set(path, new Set());
-            pathOwners.get(path)!.add(event);
-          }
-          return checkPath(r, path, mode, selector, outcome, guards, event, expressionPath);
-        },
-        validState: name => protocols.get(parent(name))?.graph.hasNode(name),
-        validEvent(name) {
-          if (!ops.has(name)) return false;
-          events.add(name);
-          return true;
-        },
-        validType: name => ['number', 'array', 'object'].includes(name) || !!known(name),
-      };
-      const issues = policy ? [] : analyzeCondition(expr, options);
-      const paths = policy ? checkTiming(r, options, report) : conditionPaths(expr);
+      const checked = annotation.includes(kind) || kind === 'call' ? inspectPredicate(r, expr)
+        : inspectCondition(r, expr, policy);
+      const { issues, pending, paths, events, pathOwners, contradictory } = checked;
+      for (const args of pending) report(...args);
       if (annotation.includes(kind) && !r.subject) {
         const used = new Set<string>();
         for (const path of paths) {
@@ -554,14 +660,18 @@ export function analyzeSpec(ir: Spec): Analysis {
         if (used.size) annotationProtocols.set(r, used);
       }
       const clauses = contextByOwner.get(owner);
-      if (!issues.length && valid && ['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow', 'stateFlow'].includes(kind) && clauses?.length) {
-        const gap = contradiction([...clauses, expr]);
-        if (gap) report(r, gap.code, gap.path + ' ' + gap.message);
+      valid &&= checked.valid;
+      if (valid && ['transition', 'call', 'flow', 'derive', 'inputFlow', 'returnFlow', 'stateFlow'].includes(kind) && clauses?.length) {
+        const gap = kind === 'call' ? callContextIssue(r, expr) : groupIssue(r, [...clauses, expr]);
+        reportGroupLimit(r, gap, 'Охрана ' + kind + ' и предусловия операции');
+        if (gap?.code === 'condition.contradiction') {
+          report(r, gap.code, gap.message);
+          valid = false;
+        }
       }
-      valid &&= !issues.length && diagnostics.length === before;
       if (annotation.includes(kind) && !r.subject) {
-        if (issues.some(issue => issue.code === 'condition.contradiction')) list(contradictoryAnnotations, owner, r);
-        else if (issues.length || diagnostics.length !== before || missingOwners.has(r)) list(invalidAnnotations, owner, r);
+        if (contradictory) list(contradictoryAnnotations, owner, r);
+        else if (!checked.valid) list(invalidAnnotations, owner, r);
       }
       for (const { code, path, message, conditionLimit } of issues) {
         if (conditionLimit) report(r, code, message, 'error', { path, conditionLimit, expressionPath: conditionLimit.path });
@@ -678,12 +788,15 @@ export function analyzeSpec(ir: Spec): Analysis {
       if (kind === 'finally' && !sitesOf(owner, a).length) {
         report(r, 'call.finally', 'Не объявлен шаг обязательного завершения ' + a);
       }
-      if (kind === 'forbids' && valid) {
+      if (kind === 'forbids' && valid && !missingOwners.has(r)) {
         for (const call of sitesOf(owner, a)) {
-          const guard = predicate(call) ?? true;
-          if (!analyzeCondition({ and: [expr ?? true, guard] }).length) {
+          const guard = predicate(call);
+          if (guard !== undefined && (!inspectPredicate(call, guard).valid || callContextIssue(call, guard))) continue;
+          const gap = checkGroup(r, [expr, guard].filter(part => part !== undefined),
+            'Запрет вызова ' + a + ' и охрана шага ' + call.args[0], call.id);
+          if (!gap) {
             report(r, 'call.forbidden', 'Операция ' + a + ' вызывается и запрещена',
-              expr === undefined || equal(expr, guard) ? 'error' : 'warning');
+              expr === undefined || equal(expr, guard ?? true) ? 'error' : 'warning');
           }
         }
       }
@@ -709,7 +822,7 @@ export function analyzeSpec(ir: Spec): Analysis {
     }
   }
 
-  const stateRules = ir.rules.filter(rule => rule.kind === 'stateFlow');
+  const stateRules = rulesToCheck.filter(rule => rule.kind === 'stateFlow');
   if (stateRules.length) {
     const invalidRules = new Set(diagnostics.filter(d => d.severity === 'error').map(d => d.rule));
     checkStateFlows(stateRules.filter(rule => !invalidRules.has(rule.id)), {
@@ -739,7 +852,7 @@ export function analyzeSpec(ir: Spec): Analysis {
 
   checkOrder();
   // После регистрации всех шагов и порядка проверяем происхождение и направление данных.
-  for (const r of ir.rules) {
+  for (const r of rulesToCheck) {
     const { owner, kind, args } = r;
     if (kind !== 'flow' && kind !== 'derive') continue;
     const [from, result, to, target] = args;
@@ -776,11 +889,11 @@ export function analyzeSpec(ir: Spec): Analysis {
     }
     if (via) {
       const mapper = ops.get(via);
-      const sites = mappers(owner, via, from, to);
-      if (!sites.length) report(r, 'flow.mapper', 'Нет отдельного шага для преобразования ' + via);
-      if (sites.length === 1) {
-        orderEdge(r, from, sites[0], 'flow.order');
-        orderEdge(r, sites[0], to, 'flow.order');
+      const sites = mappers(owner, via, from, to), first = sites.next();
+      if (first.done) report(r, 'flow.mapper', 'Нет отдельного шага для преобразования ' + via);
+      else if (sites.next().done) {
+        orderEdge(r, from, first.value, 'flow.order');
+        orderEdge(r, first.value, to, 'flow.order');
       }
       const required = mapper?.parameters.filter(p => !p.optional);
       if (!mapper || required?.length !== 1 || !provided.every(id => accepts(required[0].type, id)) ||
@@ -807,9 +920,15 @@ export function analyzeSpec(ir: Spec): Analysis {
     for (const r of rules) {
       if (r.kind === 'derive' && order) {
         const [from, , to, , via] = r.args;
-        const candidates = mappers(owner, via, from, to);
-        if (candidates.length > 1 && !candidates.some(id =>
-          !precedes(id, from) && !precedes(to, id))) {
+        let rejected = 0, found = false;
+        for (const candidate of mappers(owner, via, from, to)) {
+          if (!precedes(candidate, from) && !precedes(to, candidate)) {
+            found = true;
+            break;
+          }
+          rejected++;
+        }
+        if (!found && rejected > 1) {
           report(r, 'flow.order', 'Ни один вызов ' + via + ' не может находиться между ' + from + ' и ' + to);
         }
       }
@@ -822,7 +941,9 @@ export function analyzeSpec(ir: Spec): Analysis {
   }
   const transitionOutcomes: TransitionOutcome[] = [];
   const outcomeGroups = new Map<string, { owner: string; state: string; anchor: Rule; applicable: boolean }>();
+  for (const rule of focus?.outcomeFacts ?? []) list(outcomeDeclarations, key(rule.owner, rule.args[0]), rule);
   function addOutcomeGroup(owner: string, state: string, anchor: Rule, applicable: boolean) {
+    if (focus && !focus.checkOutcomeGroup(owner, state)) return;
     const group = key(owner, state), previous = outcomeGroups.get(group);
     if (!previous || applicable && !previous.applicable) outcomeGroups.set(group, { owner, state, anchor, applicable });
   }
@@ -844,6 +965,10 @@ export function analyzeSpec(ir: Spec): Analysis {
         addOutcomeGroup(owner, state, r, true);
       }
     }
+  }
+  if (focus?.outcomeAnchor) {
+    const { operation, state } = focus.report.scope;
+    addOutcomeGroup(operation!, state!, focus.outcomeAnchor, true);
   }
   const booleans = new Map<string, Map<string, boolean>>();
   const assess = outcomeCheck(index, (rule, path, outcome) => {
@@ -871,7 +996,8 @@ export function analyzeSpec(ir: Spec): Analysis {
       const dependencies = annotationProtocols.get(rule);
       return !dependencies || dependencies.size === 1 && dependencies.has(name);
     }));
-    const { rows, rejected } = assess({ operation, state, states: protocolStates.get(name)!, anchor, applicable,
+    const outcome = focus?.report.scope.outcome;
+    const { rows, rejected } = assess({ operation, state, outcome, states: protocolStates.get(name)!, anchor, applicable,
       declarations: outcomeDeclarations.get(group) ?? [], annotations: byProtocol.get(name)!,
       invalid: invalidAnnotations.get(owner) ?? [], contradictory: contradictoryAnnotations.get(owner) ?? [],
       transitions: rules, declaredTransitions: declaredTransitions.get(group) ?? [], report,
@@ -879,15 +1005,17 @@ export function analyzeSpec(ir: Spec): Analysis {
     for (const row of rows) transitionOutcomes.push(row);
     // Топология описывает объявленные дуги. Конфликт исхода учитывается
     // при проверке полноты и охран, а симуляция сверяет сам вызов.
-    const required = annotations.get(owner)!.filter(r => r.kind !== 'ensures').map(predicate);
+    const required = (validAnnotations.get(owner) ?? []).filter(r => r.kind !== 'ensures').map(predicate);
     const invariants = new Map<string, unknown[]>();
     for (const p of operation?.parameters ?? []) {
       const rows = rulesByOwner.get(owner + '::parameters.' + p.name);
       if (rows) invariants.set(p.name, rows.filter(r => r.subject && r.kind === 'invariant').map(predicate));
     }
-    checkTransitionGroup(rules.filter(rule => !rejected.has(rule)), report, operation, types, required, snapshot(state), mismatch, invariants);
+    checkTransitionGroup(rules.filter(rule => !rejected.has(rule) && (outcome === undefined || rule.args[2] === outcome)),
+      report, operation, types, required, snapshot(state), mismatch, invariants);
   }
   for (const [name, { rule, graph, terminal }] of protocols) {
+    if (focus && focus.topology !== name) continue;
     const visited = reachable(graph, [rule.args[0]], 'out', 'skip');
     const unreachable: string[] = [], deadEnds: string[] = [];
     for (const state of graph.nodes()) {
@@ -901,13 +1029,13 @@ export function analyzeSpec(ir: Spec): Analysis {
     }
     protocolMetrics.set(name, { ...graphMetrics(graph), unreachable, deadEnds });
   }
-  const recoveryRules = ir.rules.filter(rule => rule.kind === 'recoveryPlan');
+  const recoveryRules = rulesToCheck.filter(rule => rule.kind === 'recoveryPlan');
   const recoveryPlans = recoveryRules.length ? checkRecoveryPlans(recoveryRules, {
     index, ops, snapshots, behavior, report, call: (owner, site) => calls.get(key(owner, site)),
     invalid: new Set(diagnostics.filter(d => d.severity === 'error').map(d => d.rule)),
   }) : undefined;
   const metrics = {
-    structural: ir.structural ? graphMetrics(ir.structural) : null,
+    structural: !focus && ir.structural ? graphMetrics(ir.structural) : null,
     data: graphMetrics(data), behavior: graphMetrics(behavior), protocols: Object.fromEntries(protocolMetrics),
   };
   return { diagnostics, data, behavior, metrics, ...(transitionOutcomes.length && { transitionOutcomes }),

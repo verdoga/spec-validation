@@ -1,4 +1,5 @@
 import type { ValidationOmission } from "./validation-omissions.mjs";
+import type { AnalysisFocus } from "./analysis-focus.mjs";
 
 /** Общий каталог API и обоих CLI. Для справки и проверки флагов загрузка TypeSpec не нужна. */
 const descriptions = {
@@ -66,12 +67,25 @@ export function buildSkipPlan(skip?: readonly string[]): SkipPlan {
   return plan;
 }
 
-interface ModeOptions {
+export const focusSelectors = ["operation", "state", "outcome", "rule"] as const;
+
+export function focusArguments(options: AnalysisFocus): AnalysisFocus {
+  const focus: AnalysisFocus = {};
+  for (const key of focusSelectors) {
+    const field = Object.getOwnPropertyDescriptor(options, key);
+    if (field && Object.hasOwn(field, "value")) focus[key] = field.value;
+    else if (key in options) throw new InputError("Для --" + key + " нужно строковое значение");
+  }
+  return focus;
+}
+
+interface ModeOptions extends AnalysisFocus {
   stage?: string;
   strong?: boolean;
   requireFormalization?: boolean;
   skip?: readonly string[];
   specOnly?: boolean;
+  graphs?: boolean;
   prepare?: string;
   clearCache?: string;
 }
@@ -80,13 +94,18 @@ interface ModeOptions {
 export function validationMode(options: ModeOptions, skip = buildSkipPlan(options.skip)) {
   const {strong, specOnly, prepare, clearCache} = options;
   let {stage} = options;
+  const focused = Object.values(focusArguments(options)).some(value => value !== undefined);
+  if (focused && (strong || options.requireFormalization || options.graphs || prepare !== undefined ||
+      clearCache !== undefined || (stage !== undefined && stage !== "check"))) {
+    throw new InputError("Точечная проверка требует этап check без --strong, --require-formalization, --graphs, --prepare и --clear-cache");
+  }
   if (strong && stage !== undefined && stage !== "strong") {
     throw new InputError("Выберите --strong или --stage " + stage);
   }
   if (stage === "strong" && strong === false) throw new InputError("Этап strong несовместим с strong=false");
   if (stage === undefined) {
     if (clearCache !== undefined) stage = "clear-cache";
-    else if (prepare !== undefined) stage = "check";
+    else if (focused || prepare !== undefined) stage = "check";
     else stage = (strong ?? !(specOnly || skip.strong)) ? "strong" : "all";
   }
   const requireFormalization = options.requireFormalization ?? (stage === "strong" && !skip["require-formalization"]);

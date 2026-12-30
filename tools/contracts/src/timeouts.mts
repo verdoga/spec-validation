@@ -1,7 +1,6 @@
 import { closeSync } from "node:fs";
-import { resolve as absolute } from "node:path";
 import { startWorker } from "./start-worker.mjs";
-import { InputError, type ValidationOptions } from "./pipeline-options.mjs";
+import { analysisSettings, cacheOptions, copyValidationOptions, InputError, type ValidationOptions } from "./pipeline-options.mjs";
 import { createTemporary, discardTemporary, type TemporaryFile } from "./prepared-cache.mjs";
 import { graphPlan, graphStages, traceAnalysisStages } from "./stages.mjs";
 import { restoreTypes } from "./report-transfer.mjs";
@@ -79,7 +78,7 @@ export function phaseLimits(options: ValidationOptions): Limits | undefined {
 }
 
 function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds: number,
-    completedPhases: ReadonlySet<string>): ValidationReport {
+    completedPhases: ReadonlySet<string>, {focus, limits}: ReturnType<typeof analysisSettings>): ValidationReport {
   const {stage, skip, requireFormalization} = validationMode(options);
   const message = "Этап " + stage + ", фаза " + phase + " — превышено время проверки (" + timeoutSeconds + " с)";
   const selected = selectedSections(stage, requireFormalization);
@@ -89,7 +88,7 @@ function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds
     for (const section of aliases[key] ?? []) completed.add(section);
     if (key === "cache" && options.prepared) {
       completed.add("compile");
-      completed.add("check");
+      if (!focus && phase !== "check") completed.add("check");
     }
   }
   const skipped = (key: string, scenario = false) => ({status:"not-evaluated", reason:!selected.has(key) ? "stage"
@@ -99,6 +98,7 @@ function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds
     diagnostics:[{severity:"error", code:"TIMEOUT", stage, phase, timeoutSeconds, message}],
     metrics:{}, entries:[], features:[], scenarios:[],
     coverage:skipped("coverage", true), sensitivity:skipped("sensitivity", true), mutations:skipped("mutations", true),
+    ...(focus && {requestedFocus:focus}), ...(limits && {limits}),
   };
   for (const key of designFields) if (selected.has(key)) report[key] = skipped(key, key === "minimize");
   recordSkips(report, skip);
@@ -113,12 +113,15 @@ export function runTimed(options: ValidationOptions, limits?: Limits, format?: u
   progress?: Progress): Promise<ValidationReport>;
 export function runTimed(options: ValidationOptions, limits: Limits | undefined, format: ReportFormat,
   progress?: Progress): Promise<ValidationReport | RenderedReport>;
-export function runTimed(options: ValidationOptions, limits: Limits = {}, format?: ReportFormat,
+export function runTimed(input: ValidationOptions, limits: Limits = {}, format?: ReportFormat,
   progress?: Progress): Promise<ValidationReport | RenderedReport> {
-  const prepare = typeof options.prepare === "string" && options.prepare.trim()
-    ? absolute(options.prepare) : options.prepare;
+  const options = copyValidationOptions(input);
+  const cache = cacheOptions(options);
+  const settings = analysisSettings(options);
+  const {prepare} = cache;
   const sequence = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-  const workerData: WorkerRequest = {options:{...options, prepare, timeouts:undefined}, format, sequence};
+  const workerOptions: ValidationOptions = {...options, ...cache, limits:settings.limits, timeouts:undefined};
+  const workerData: WorkerRequest = {options:workerOptions, format, sequence};
   const worker = startWorker(new URL("./validation-worker.mjs", import.meta.url), workerData);
   const reply = (message: ParentMessage) => worker.postMessage(message);
   return new Promise((resolve, reject) => {
@@ -133,7 +136,7 @@ export function runTimed(options: ValidationOptions, limits: Limits = {}, format
       void worker.terminate();
     }
     function expire(phase: string) {
-      result = timeoutReport(options, phase, limits[phase], completed);
+      result = timeoutReport(workerOptions, phase, limits[phase], completed, settings);
       void worker.terminate();
     }
     function watch(id: number) {

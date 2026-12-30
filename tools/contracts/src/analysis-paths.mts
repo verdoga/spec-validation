@@ -79,7 +79,7 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
     return [...current];
   }
   function checkPath(rule: Rule, path: string, mode: PathMode, selector = path, outcome?: string, guards?: PathGuard[],
-      owner = rule.owner, expressionPath?: string) {
+      owner = rule.owner, expressionPath?: string, reportIssue = report) {
     const failure: ProjectionFailure | undefined = expressionPath !== undefined && mode === undefined
       ? { depth: -1, types: new Set() } : undefined;
     const invalid = () => {
@@ -88,7 +88,7 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
       // причин нужны типы, дошедшие до самого глубокого ошибочного сегмента.
       const context = failure?.types.size ? createHash('sha256')
         .update(JSON.stringify([failure.depth, [...failure.types].sort()])).digest('hex') : undefined;
-      report(rule, 'condition.path', 'Неизвестный путь ' + path, 'error', {
+      reportIssue(rule, 'condition.path', 'Неизвестный путь ' + path, 'error', {
         expressionPath, conditionPath: { path, selector, ...(context !== undefined && { context }) },
       });
       return 'dynamic';

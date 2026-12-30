@@ -33,6 +33,7 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/approval --skip
 
 На отдельных этапах с TypeSpec, включая `compile` и `structural`, флаг
 `--require-formalization` добавляет проверку правил и требование к операциям.
+Флаг несовместим с [селекторами](focus.md) и с `--stage compile --prepare`.
 В обычном `all` и на этапе `formalization` оценка по умолчанию информационная.
 В [наборе](suite.md) и [API](api.md) используйте `requireFormalization`.
 Ошибки компиляции исключают оценку.

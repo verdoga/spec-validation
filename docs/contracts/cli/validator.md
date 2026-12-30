@@ -26,6 +26,8 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch \
 - `--stage NAME` запускает только указанный [этап контрактов](stages.md)
   и его зависимости. Это относится также к `--stage strong` и `--stage all`.
   Из проверок верхнего уровня вместе с ним допустима только `--check contracts`.
+- [Селекторы](focus.md) `--operation`, `--state`, `--outcome` и `--rule`
+  открывают отдельный `check`.
 - `--strong` усиливает выбранную проверку контрактов. Если `contracts`
   нет в списке `--check` или действует `--skip contracts`, этот флаг
   ничего не меняет. Для выбранных контрактов без точек входа `.tsp`
@@ -35,6 +37,18 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch \
   используйте `--skip strong`.
 - [`--skip NAME`](skips.md) исключает проверки из полного запуска.
   Перечень имён и зависимостей даёт `--list-skips`.
+
+Чтобы разобрать правила одной операции, выполните команду на примере счётчиков.
+
+```sh
+node tools/validators/validate.mjs --root tools/contracts/examples/counters \
+  --operation Meter.finish --format json
+```
+
+Ожидаются код `0`, единственный элемент `results` с `id: "contracts"`
+и `report.focus.partial: true`. [`--limit`](limits.md) задаёт лимиты
+логического анализа. С `--suite` вычислительные значения объединяются
+[по ключам](suite.md#лимиты-в-наборе).
 
 ## Набор и точки входа
 
@@ -49,7 +63,8 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch \
 доступны при проверке одних контрактов.
 
 С набором передавайте `--entry` при отдельном запуске контрактов через
-`--stage`, `--prepare` или `--prepared` без выбора других проверок.
+`--stage`, `--prepare`, `--prepared` или [селекторы](focus.md) без выбора
+других проверок. Селекторы выбирают `check` и без явного `--stage check`.
 Если в `contracts` не заданы `entries`, используются `typespec.entries`.
 Этап `gherkin` читает только сценарии.
 
@@ -69,14 +84,17 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch \
 
 ## Подготовка модели
 
-`--prepare` выполняет только `check` и создаёт [кеш](cache.md).
+`--prepare` выполняет `check` и при успехе создаёт [кеш](cache.md).
+`--stage compile --prepare` сохраняет модель сразу после компиляции.
 `--prepared` без `--check` запускает только контракты. Для совместного
 запуска перечислите `--check contracts` и другие проверки. Кеш используется
-только для контрактов. В примере [заявки](../design/example.md) проверяем
+только для контрактов. С селекторами или новыми лимитами `check` выполняется
+на сохранённой модели. В примере [заявки](../design/example.md) проверяем
 влияние изменения, затем все строгие требования, кроме наличия правил
 у каждой операции.
 
 ```sh
+(
 set -eu
 cli=tools/validators/validate.mjs
 root=tools/contracts/examples/approval
@@ -90,6 +108,7 @@ node "$cli" --root "$root" --suite suite.json --prepared "$file" \
   --skip require-formalization --format json
 node "$cli" --root "$root" --clear-cache "$file"
 rmdir "$work"
+)
 ```
 
 В JSON найдите элемент `results` с `id: "contracts"`. Поле `report.stage`

@@ -1,6 +1,7 @@
 import { predicate } from './coverage.mjs';
-import { record } from './expression-values.mjs';
-import { checkOutcomeConditions, outcomeSpend, outcomeTypeTests } from './outcome-conditions.mjs';
+import { primitive, record } from './expression-values.mjs';
+import { boundedOutcomeTypeTests, checkOutcomeConditions } from './outcome-conditions.mjs';
+import { currentLimits, recordOutcome } from './compute-limits.mjs';
 import { protocolOf } from './termination.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 import type { Operation, ReportRule, Rule } from './model.mjs';
@@ -31,21 +32,30 @@ export function outcomePolicy(rule: Rule) {
 // от переходов. Упоминание чужого состояния в постусловии или охране этого не делает.
 export function requiredStates(rule: Rule): string[] {
   if (rule.kind !== 'requires') return [];
-  const states: string[] = [], pending: unknown[] = [predicate(rule)];
+  const states = new Set<string>(), visited = new WeakSet<object>();
+  const pending: Record<string, unknown>[] = [];
+  function enqueue(expr: unknown) {
+    if (!record(expr) || visited.has(expr)) return;
+    visited.add(expr);
+    pending.push(expr);
+  }
+  enqueue(predicate(rule));
   for (const expr of pending) {
-    if (!record(expr)) continue;
-    if (typeof expr.inState === 'string') states.push(expr.inState);
-    else if (Array.isArray(expr.and)) for (const item of expr.and) pending.push(item);
-    else if (Array.isArray(expr.eq)) {
+    if (typeof expr.inState === 'string') states.add(expr.inState);
+    else if (Array.isArray(expr.and)) {
+      if (visited.has(expr.and)) continue;
+      visited.add(expr.and);
+      for (const item of expr.and) enqueue(item);
+    } else if (Array.isArray(expr.eq)) {
       const [a, b] = expr.eq;
       const [path, value] = typeof a === 'string' ? [b, a] : [a, b];
       if (typeof value !== 'string' || !record(path)) continue;
       const name = typeof path.old === 'string' ? path.old :
         typeof path.path === 'string' ? /^(?:old|state)\.(.+)$/.exec(path.path)?.[1] : undefined;
-      if (name) states.push(name + '.' + value);
+      if (name) states.add(name + '.' + value);
     }
   }
-  return states;
+  return [...states];
 }
 
 interface Context {
@@ -61,86 +71,170 @@ interface Context {
   transitions: Rule[];
   declaredTransitions: Rule[];
   limit?: boolean;
+  outcome?: string;
   report: ReportRule;
 }
 
 type IsBoolean = (rule: Rule, path: string, outcome: string) => boolean;
-type Incompatible = { status: 'impossible'; rules: Set<Rule> };
-type Potential = { status: 'possible' | 'limit' };
+type Proof = ReturnType<typeof checkOutcomeConditions>;
+type LimitReason = Extract<Proof, { status: 'limit' }>['reason'];
+type OutcomeWork = { used: number; reason?: LimitReason; edge?: Rule };
+
+function needsGuardProof(edge: Rule) {
+  const guard = predicate(edge);
+  if (guard === undefined || guard === true) return false;
+  if (!record(guard)) return true;
+  // Простое равенство на вход не зависит от исхода или состояния.
+  // Для отдельных значений его уже проверяет индекс охран.
+  if (Array.isArray(guard.eq) && guard.eq.length === 2) {
+    const [a, b] = guard.eq;
+    const [path, value] = primitive(a) ? [b, a] : [a, b];
+    if (primitive(value) && record(path) && typeof path.path === 'string' && /^arg\.[^.]+$/.test(path.path)) return false;
+  }
+  return true;
+}
 
 export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
-  const testResult = outcomeTypeTests(index);
+  const testResult = boundedOutcomeTypeTests(index);
   const signatures = new Map<Operation, Set<string>>();
 
   return function check({ operation, state, states, anchor, applicable, declarations, annotations,
-    invalid, contradictory, transitions, declaredTransitions, limit, report }: Context) {
-    const spend = outcomeSpend();
-    const before = annotations.filter(r => r.kind !== 'ensures'), after = annotations.filter(r => r.kind !== 'requires');
-    const protocol = protocolOf(state);
-    const outgoing = Map.groupBy(transitions, rule => String(rule.args[2]));
-    const declared = Map.groupBy(declaredTransitions, rule => String(rule.args[2]));
-    const policies = Map.groupBy(declarations, rule => outcomePolicy(rule)!.outcome);
+    invalid, contradictory, transitions, declaredTransitions, limit, outcome: selected, report }: Context) {
+    const rows: TransitionOutcome[] = [], rejected = new Set<Rule>();
     if (!signatures.has(operation)) signatures.set(operation, new Set(operation.returns));
     const signature = signatures.get(operation)!;
-    const needsProof = annotations.length > 0 || declarations.length > 0 || invalid.length > 0 || contradictory.length > 0;
-    const compact = signature.size > 256 || !!limit;
-    const candidates = compact ? new Set(policies.keys()) : signature;
-    const unconditionallyForbidden = new Map<string, Incompatible | Potential>();
-    const solve = (outcome: string, to: string, guard?: Rule) => checkOutcomeConditions(
-      { protocol, from: state, to, outcome, before, after, guard },
-      (rule, path) => isBoolean(rule, path, outcome), testResult, spend);
+    if (selected !== undefined && !signature.has(selected)) return { rows, rejected };
 
-    function independently(outcome: string): Incompatible | Potential {
+    const protocol = protocolOf(state), group = { operation: operation.id, protocol, state };
+    const maxWork = currentLimits()['outcome-work'];
+    const compact = signature.size > 256 || !!limit;
+    const summarize = compact && selected === undefined;
+    const canProve = !invalid.length && !contradictory.length;
+    const skippedProof = summarize && canProve && annotations.length > 0;
+    const before = annotations.filter(r => r.kind !== 'ensures'), after = annotations.filter(r => r.kind !== 'requires');
+    const byOutcome = (rules: Rule[]) => Map.groupBy(
+      selected === undefined ? rules : rules.filter(rule => rule.args[2] === selected), rule => String(rule.args[2]));
+    const outgoing = byOutcome(transitions), declared = byOutcome(declaredTransitions);
+    const policies = new Map<string, { allow?: Rule; forbid?: Rule }>();
+    const forbids: Rule[] = [];
+    let forbiddenCount = 0;
+    for (const rule of declarations) {
+      const { outcome, mode } = outcomePolicy(rule)!;
+      if (!signature.has(outcome)) continue;
+      if (!policies.has(outcome)) policies.set(outcome, {});
+      const policy = policies.get(outcome)!;
+      if (mode === 'allowed') policy.allow ??= rule;
+      else {
+        if (!policy.forbid) forbiddenCount++;
+        policy.forbid ??= rule;
+        forbids.push(rule);
+      }
+    }
+    const proofs = new Map<string, Proof>();
+    const possibleTargets = new Map<string, string>();
+    const usage = new Map<string, OutcomeWork>();
+
+    function solve(outcome: string, to: string, guard?: Rule): Proof {
+      if (!usage.has(outcome)) usage.set(outcome, { used: 0 });
+      const work = usage.get(outcome)!;
+      if (work.reason) return { status: 'limit', reason: work.reason };
+      function spend(count = 1) {
+        if (work.used + count > maxWork) return false;
+        work.used += count;
+        return true;
+      }
+      const proof = checkOutcomeConditions({ protocol, from: state, to, outcome, before, after, guard },
+        (rule, path) => isBoolean(rule, path, outcome), testResult, spend);
+      if (proof.status === 'limit') Object.assign(work, { reason: proof.reason, edge: guard });
+      return proof;
+    }
+
+    function independently(outcome: string): Proof {
       if (!annotations.length) return { status: 'possible' };
       const rules = new Set<Rule>();
       for (const to of states) {
         const answer = solve(outcome, to);
+        if (answer.status === 'possible') possibleTargets.set(outcome, to);
         if (answer.status !== 'impossible') return answer;
         for (const rule of answer.rules) rules.add(rule);
       }
       return { status: 'impossible', rules };
     }
-    function show(rules: Iterable<Rule>) {
-      return [...new Set([...rules].map(r => r.id))];
-    }
-    if (!compact && !invalid.length && !contradictory.length) {
-      for (const outcome of signature) unconditionallyForbidden.set(outcome, independently(outcome));
-    }
-    const exhausted = (compact && needsProof) || [...unconditionallyForbidden.values()].some(proof => proof.status === 'limit');
-    const possible = [...unconditionallyForbidden].flatMap(([outcome, proof]) => proof.status === 'possible' ? [outcome] : []);
-    const available = possible.filter(outcome => !policies.get(outcome)?.some(rule => outcomePolicy(rule)?.mode === 'forbidden'));
-    const impossible = [...unconditionallyForbidden.values()].flatMap(proof => proof.status === 'impossible' ? [...proof.rules] : []);
-    const forbidden = declarations.filter(rule => outcomePolicy(rule)?.mode === 'forbidden');
-    const inconsistent = contradictory.length > 0 || signature.size > 0 && !compact && !invalid.length && !exhausted && !available.length;
-    const common = contradictory.length ? contradictory : [...impossible, ...forbidden];
-    if (inconsistent && !contradictory.length) {
-      // Если исчезли все исходы, запрет отдельного исхода ничего не объясняет.
-      const rules = show(common);
-      report(common[0] ?? anchor, 'transition.outcome-conflict',
-        'Из ' + state + ' условия и декларации исключают все исходы. Основания — ' + rules.join(', '),
-        'error', { operation: operation.id, protocol, state, rules, reason: 'inconsistent-contract' });
+
+    function proofFor(outcome: string) {
+      if (!canProve || skippedProof || policies.get(outcome)?.forbid) return;
+      if (!proofs.has(outcome)) proofs.set(outcome, independently(outcome));
+      return proofs.get(outcome)!;
     }
 
-    const rows: TransitionOutcome[] = [], missing: TransitionOutcome[] = [];
-    const rejected = new Set<Rule>();
+    function show(rules: Iterable<Rule>) {
+      return [...new Set(Array.from(rules, rule => rule.id))];
+    }
+
+    function reportLimit(outcome: string, { edge, reason, used }: OutcomeWork, forGroup = false) {
+      const detail = { work: 'число шагов', depth: 'глубина условий', 'type-index': 'размер индекса меток типов' }[reason!];
+      report(edge ?? anchor, 'transition.outcome-limit',
+        'Анализ исхода ' + outcome + ' из ' + state + ' достиг предела' +
+          (forGroup ? ' при проверке всей сигнатуры' : '') + '. Ограничение — ' + detail, 'warning',
+        { ...group, value: forGroup ? selected : outcome, reason: 'limit', ...(reason === 'work' && { limit: maxWork }), checked: used });
+    }
+
+    function excludedSignature(): Rule[] | undefined {
+      if (!canProve || !signature.size) return;
+      if (forbiddenCount === signature.size) return forbids;
+      // Для точечной проверки сначала проверяем интересующий исход. Остальные
+      // вычисляем только при необходимости доказать конфликт всей сигнатуры.
+      const proof = selected !== undefined ? proofFor(selected) : undefined;
+      if (selected !== undefined && !policies.get(selected)?.forbid && proof?.status !== 'impossible') return;
+      if (compact) {
+        if (forbiddenCount + 1 === signature.size && proof?.status === 'impossible') return [...proof.rules, ...forbids];
+        return;
+      }
+      const evidence = new Set<Rule>();
+      for (const outcome of signature) {
+        if (policies.get(outcome)?.forbid) continue;
+        const answer = proofFor(outcome);
+        if (answer?.status !== 'impossible') return;
+        for (const rule of answer.rules) evidence.add(rule);
+      }
+      return [...evidence, ...forbids];
+    }
+
+    const common = contradictory.length ? contradictory : excludedSignature();
+    const commonIds = common && show(common);
+    // Для общей причины строке достаточно ссылки на одно исходное правило.
+    // Все причины для пропущенных переходов перечисляются в общей диагностике.
+    const invalidReference = invalid.length ? [invalid[0].id] : [];
+    if (common && !contradictory.length) {
+      // Если исчезли все исходы, запрет отдельного исхода ничего не объясняет.
+      report(common[0] ?? anchor, 'transition.outcome-conflict',
+        'Из ' + state + ' условия и декларации исключают все исходы. Основания — ' + commonIds!.join(', '),
+        'error', { ...group, rules: commonIds, reason: 'inconsistent-contract' });
+    }
+
+    const candidates = selected !== undefined ? [selected] : summarize ? policies.keys() : signature;
+    const missing: TransitionOutcome[] = [];
+    let skippedCovered = false;
     for (const outcome of candidates) {
-      const rules = policies.get(outcome) ?? [];
-      if (!applicable && !rules.length) continue;
-      const allow = rules.find(r => outcomePolicy(r)?.mode === 'allowed');
-      const forbid = rules.find(r => outcomePolicy(r)?.mode === 'forbidden');
-      const proof = unconditionallyForbidden.get(outcome);
+      const policy = policies.get(outcome);
+      if (!applicable && !policy && selected === undefined) continue;
+      const { allow, forbid } = policy ?? {};
+      const proof = proofFor(outcome);
       const edges = declared.get(outcome) ?? [], valid = outgoing.get(outcome) ?? [];
-      const row: TransitionOutcome = { operation: operation.id, protocol, state, outcome, status: 'unknown',
-        reason: 'no-proof', rules: [], rule: anchor.id, applicable };
+      const skippedGuards = summarize && canProve && !forbid && !skippedProof && valid.some(needsGuardProof);
+      const row: TransitionOutcome = { ...group, outcome, status: 'unknown', reason: 'no-proof', rules: [], rule: anchor.id, applicable };
+      const conflictRules = new Set<string>();
       function set(status: TransitionOutcome['status'], reason: TransitionOutcome['reason'], rules: Iterable<Rule> = []) {
         Object.assign(row, { status, reason, rules: show(rules) });
       }
       function conflict(rule: Rule, explanation: string, evidence: Iterable<Rule>) {
-        set('contradiction', 'conflicting-outcome', [...evidence, rule]);
+        const rules = show([...evidence, rule]);
+        row.status = 'contradiction';
+        row.reason = 'conflicting-outcome';
+        for (const id of rules) conflictRules.add(id);
         report(rule, 'transition.outcome-conflict',
-          'Исход ' + outcome + ' из ' + state + ' ' + explanation + '. Основания — ' + row.rules.join(', '),
-          'error', { operation: operation.id, protocol, state, rules: row.rules, value: outcome,
-            otherRule: row.rules.find(id => id !== rule.id), reason: row.reason });
+          'Исход ' + outcome + ' из ' + state + ' ' + explanation + '. Основания — ' + rules.join(', '),
+          'error', { ...group, rules, value: outcome, otherRule: rules.find(id => id !== rule.id), reason: row.reason });
       }
 
       if (allow && forbid) conflict(allow, 'одновременно разрешён и запрещён', [forbid]);
@@ -149,69 +243,108 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
         rejected.add(edge);
       }
       if (proof?.status === 'impossible') {
-        if (allow && !forbid) conflict(allow, 'разрешён декларацией @outcome и исключён условиями', proof.rules);
-        if (!forbid && !inconsistent) for (const edge of valid) {
+        if (allow) conflict(allow, 'разрешён декларацией @outcome и исключён условиями', proof.rules);
+        if (!common) for (const edge of valid) {
           conflict(edge, 'объявлен переходом и исключён условиями', proof.rules);
           rejected.add(edge);
         }
       }
-      if (!forbid && proof?.status === 'possible' && !inconsistent) for (const edge of valid) {
-        if (!annotations.length) break;
-        const answer = solve(outcome, edge.args[1], edge);
-        if (answer.status === 'impossible') {
-          conflict(edge, 'несовместим с условиями для перехода в ' + edge.args[1], answer.rules);
-          rejected.add(edge);
+      if (proof?.status === 'possible' && !common && !summarize) {
+        const unguarded = new Map<string, Proof>();
+        for (const edge of valid) {
+          const to = edge.args[1], guard = predicate(edge);
+          const noGuard = guard === undefined || guard === true;
+          if (!annotations.length && !needsGuardProof(edge) || noGuard && possibleTargets.get(outcome) === to) continue;
+          const answer = (noGuard ? unguarded.get(to) : undefined) ?? solve(outcome, to, edge);
+          if (answer.status === 'limit') break;
+          if (noGuard) unguarded.set(to, answer);
+          if (answer.status === 'impossible') {
+            conflict(edge, 'несовместим с условиями для перехода в ' + to, answer.rules);
+            rejected.add(edge);
+          }
         }
       }
 
-      if (row.status !== 'contradiction') {
-        if (inconsistent) set('contradiction', 'inconsistent-contract', common);
-        else if (invalid.length) set('unknown', 'invalid-condition', invalid);
-        else if (exhausted) set('unknown', 'limit');
+      const work = usage.get(outcome);
+      if (row.status === 'contradiction') row.rules = [...conflictRules];
+      else {
+        if (commonIds) Object.assign(row, { status: 'contradiction', reason: 'inconsistent-contract',
+          rules: summarize ? [forbid?.id ?? commonIds[0]].filter(Boolean) : commonIds });
+        else if (invalid.length) Object.assign(row, { reason: 'invalid-condition', rules: invalidReference });
         else if (forbid) set('forbidden', 'declared-forbidden', [forbid]);
         else if (proof?.status === 'impossible') set('forbidden', 'contract-excludes-outcome', proof.rules);
+        else if (work?.reason || skippedProof || skippedGuards) set('unknown', 'limit', allow ? [allow] : []);
         else if (allow) set('allowed', 'declared-allowed', [allow]);
       }
       const transition = valid.find(edge => !rejected.has(edge));
       if (transition) row.transition = transition.id;
-      if (!transition && applicable && row.status !== 'forbidden') missing.push(row);
+      const isMissing = !transition && applicable && row.status !== 'forbidden';
+      if (isMissing) missing.push(row);
+      if (work?.reason && (!isMissing || row.reason !== 'limit')) {
+        reportLimit(outcome, work);
+      }
+      skippedCovered ||= (skippedProof || skippedGuards) && !!transition && row.reason === 'limit';
       // Обычный объявленный переход уже находится в графе. Сюда попадают
-      // пары с отдельным выводом, декларацией или пропуском.
-      if (row.status !== 'unknown' || !transition || rules.length) rows.push(row);
+      // пары с отдельным выводом, декларацией, ограничением или пропуском.
+      if (selected !== undefined || row.reason === 'limit' || row.status !== 'unknown' || !transition || policy) rows.push(row);
     }
-    let count = missing.length;
+    for (const [outcome, work] of usage) {
+      if (work.reason && selected !== undefined && outcome !== selected) reportLimit(outcome, work, true);
+      recordOutcome({ operation: operation.id, state, outcome, used: work.used, limited: !!work.reason });
+    }
+
+    const transitionMissing = { total: missing.length, allowed: 0, unknown: 0, limited: 0 };
+    const missingRules = new Set<string>(), countedRules = new Set<string[]>();
+    let invalidMissing = false;
+    for (const row of missing) {
+      if (row.status === 'allowed') transitionMissing.allowed++;
+      else if (row.reason === 'no-proof') transitionMissing.unknown++;
+      else if (row.reason === 'limit') transitionMissing.limited++;
+      else if (row.reason === 'invalid-condition') invalidMissing = true;
+      if (countedRules.has(row.rules)) continue;
+      countedRules.add(row.rules);
+      for (const rule of row.rules) missingRules.add(rule);
+    }
     const examples = missing.slice(0, 12).map(row => row.outcome);
-    if (compact && applicable) {
-      let covered = outgoing.size;
-      for (const row of rows) if (!row.transition && outgoing.has(row.outcome)) covered--;
-      count = signature.size - covered;
-      examples.length = 0;
-      const rejectedOutcomes = new Set(rows.filter(row => !row.transition).map(row => row.outcome));
-      for (const type of signature) {
-        if (examples.length === Math.min(12, count)) break;
-        if (!outgoing.has(type) || rejectedOutcomes.has(type)) examples.push(type);
+    if (summarize && applicable) {
+      let implicitMissing = signature.size - policies.size;
+      for (const [outcome, edges] of outgoing) if (!policies.has(outcome)) {
+        implicitMissing--;
+        skippedCovered ||= skippedProof || canProve && edges.some(needsGuardProof);
       }
-      for (const outcome of examples) if (!policies.has(outcome)) {
-        rows.push({ operation: operation.id, protocol, state, outcome, rule: anchor.id, applicable,
-          status: 'unknown', reason: exhausted ? 'limit' : 'no-proof', rules: [] });
+      transitionMissing.total += implicitMissing;
+      if (skippedProof) transitionMissing.limited += implicitMissing;
+      else if (!common) {
+        if (invalid.length) invalidMissing ||= implicitMissing > 0;
+        else transitionMissing.unknown += implicitMissing;
+      }
+      examples.length = 0;
+      const explicitMissing = new Set(missing.map(row => row.outcome));
+      for (const outcome of signature) {
+        if (examples.length === Math.min(12, transitionMissing.total)) break;
+        if (policies.has(outcome)) {
+          if (explicitMissing.has(outcome)) examples.push(outcome);
+        } else if (!outgoing.has(outcome)) {
+          examples.push(outcome);
+          rows.push({ ...group, outcome, rule: anchor.id, applicable, status: common ? 'contradiction' : 'unknown',
+            reason: common ? 'inconsistent-contract' : invalid.length ? 'invalid-condition' : skippedProof ? 'limit' : 'no-proof',
+            rules: commonIds ? commonIds.slice(0, 1) : invalidReference });
+        }
       }
     }
-    if (count) {
-      const withoutRows = count - missing.length;
-      const transitionMissing = { total: count, allowed: 0,
-        unknown: !exhausted && !inconsistent && !invalid.length ? withoutRows : 0,
-        limited: exhausted ? withoutRows : 0 };
-      for (const row of missing) {
-        if (row.status === 'allowed') transitionMissing.allowed++;
-        else if (row.reason === 'no-proof') transitionMissing.unknown++;
-        else if (row.reason === 'limit') transitionMissing.limited++;
-      }
+    if (skippedCovered) {
+      report(anchor, 'transition.outcome-limit', 'Анализ исходов с переходами из ' + state + ' ограничен размером группы',
+        'warning', { ...group, reason: 'limit' });
+    }
+    if (transitionMissing.total) {
+      const { total, limited } = transitionMissing;
+      if (invalidMissing) for (const rule of invalid) missingRules.add(rule.id);
       report(anchor, 'transition.missing',
         'Нет явного перехода из ' + state + ' для ' + examples.join(', ') +
-        (count > examples.length ? ' и ещё ' + (count - examples.length) : '') +
-        (exhausted ? '. Достигнут предел анализа условий' : ''),
-        'warning', { operation: operation.id, protocol, state, rules: [...new Set(missing.flatMap(row => row.rules))],
-          transitionMissing, ...(exhausted && { reason: 'limit' }) });
+        (total > examples.length ? ' и ещё ' + (total - examples.length) : '') +
+        (limited ? '. Достигнут предел анализа условий' : ''),
+        'warning', { ...group, rules: [...missingRules],
+          transitionMissing, ...(limited > 0 && { reason: 'limit' }) });
     }
     return { rows, rejected };
   };

@@ -3,9 +3,11 @@ import { join, resolve } from "node:path";
 import { ignoredDirectories, selectEntries, sourceExtension } from "./entry-pattern.mjs";
 import { mutationKinds, type MutationKind, type MutationOptions } from "./mutations.mjs";
 import { metrics as coverageMetrics, type Thresholds } from "./coverage.mjs";
-import { analysisStages, isGraphStage, type AnalysisStage } from "./stages.mjs";
+import { analysisStages, graphPlan, isGraphStage, type AnalysisStage } from "./stages.mjs";
+import { normalizeFocus, type AnalysisFocus } from "./analysis-focus.mjs";
+import { defaultLimits, normalizeLimits, type ComputeLimits } from "./compute-limits.mjs";
 
-import { InputError, validationMode, type SkipPlan } from "./skip-plan.mjs";
+import { focusArguments, focusSelectors, InputError, validationMode, type SkipPlan } from "./skip-plan.mjs";
 export { InputError };
 
 export const discoveryStages = ["termination", "reachability", "counterexamples"] as const;
@@ -21,7 +23,7 @@ export interface CacheOptions {
 export type ValidationThresholds = Thresholds & Partial<Record<"sensitivity" | "mutations" | "boundaries", number>>;
 
 /** Аргументы API и CLI до проверки имён этапов, метрик, мутаций и фаз. */
-export interface ValidationOptions extends CacheOptions {
+export interface ValidationOptions extends CacheOptions, AnalysisFocus {
   root?: string;
   entries?: readonly string[];
   features?: readonly string[];
@@ -38,6 +40,7 @@ export interface ValidationOptions extends CacheOptions {
   specOnly?: boolean;
   requireFormalization?: boolean;
   timeouts?: Record<string, number>;
+  limits?: Partial<ComputeLimits>;
 }
 
 interface ProjectFiles {
@@ -46,7 +49,12 @@ interface ProjectFiles {
   features: string[];
 }
 
-export interface ProjectOptions extends ProjectFiles, Pick<CacheOptions, "prepare" | "prepared"> {
+interface AnalysisSettings {
+  focus?: AnalysisFocus;
+  limits?: ComputeLimits;
+}
+
+export interface ProjectOptions extends ProjectFiles, AnalysisSettings, Pick<CacheOptions, "prepare" | "prepared"> {
   stage: AnalysisStage;
   skip: SkipPlan;
   strong: boolean;
@@ -70,7 +78,47 @@ const cacheFlags = {prepare:"--prepare", prepared:"--prepared", clearCache:"--cl
 const cacheModes = Object.keys(cacheFlags) as (keyof CacheOptions)[];
 const known = new Set<string>(["root", "entries", "features", "stage", "skip", "thresholds", "graphs", "mutationKinds",
   "mutationBudget", "targets", "depth", "explorationBudget", "strong", "specOnly", "requireFormalization", "timeouts",
-  ...cacheModes] satisfies (keyof ValidationOptions)[]);
+  "limits", ...focusSelectors, ...cacheModes] satisfies (keyof ValidationOptions)[]);
+
+/** Фиксируем все собственные параметры до выбора режима, включая неперечислимые поля. */
+export function copyValidationOptions(options: ValidationOptions): ValidationOptions {
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new InputError("Ожидается объект параметров проверки");
+  }
+  const fields = Object.getOwnPropertyDescriptors(options);
+  for (const name of known) if (name in options && !Object.hasOwn(fields, name)) {
+    throw new InputError("Задайте параметр " + name + " собственным полем объекта");
+  }
+  return Object.fromEntries(Reflect.ownKeys(fields).map(name => {
+    if (typeof name !== "string" || !known.has(name)) throw new InputError("Неизвестный параметр " + String(name));
+    const field = fields[name];
+    if (!Object.hasOwn(field, "value")) throw new InputError("Задайте значение параметра " + name + " полем данных");
+    return [name, field.value];
+  }));
+}
+
+/** Проверяем исходные значения до передачи в поток, где prototype и дескрипторы исчезнут. */
+export function analysisSettings(options: ValidationOptions, {stage, requireFormalization} = validationMode(options)): AnalysisSettings {
+  const focus = normalizeFocus(focusArguments(options));
+  const field = Object.getOwnPropertyDescriptor(options, "limits");
+  if (field ? !Object.hasOwn(field, "value") : "limits" in options) {
+    throw new InputError("Параметр limits должен быть объектом лимитов вычислений");
+  }
+  const value: unknown = field?.value;
+  if (stage === "clear-cache" || stage === "gherkin" || graphPlan(stage, requireFormalization).compileOnly) {
+    if (value !== undefined) throw new InputError("Для --limit нужен этап с логической проверкой TypeSpec");
+    return {focus};
+  }
+  let limits: ComputeLimits;
+  try { limits = normalizeLimits(value); }
+  catch (error) { throw new InputError((error as Error).message, {cause:error}); }
+  if (stage === "strong" && (Object.keys(defaultLimits) as (keyof ComputeLimits)[])
+      .some(name => limits[name] < defaultLimits[name])) {
+    throw new InputError("В режиме strong лимиты вычислений нельзя снижать ниже значений по умолчанию");
+  }
+  return {focus, limits};
+}
+
 export async function sources(root: string) {
   const found: string[] = [], pending = [""];
   while (pending.length) {
@@ -102,7 +150,7 @@ function distinctList<T>(list: unknown, valid: (value: unknown) => value is T): 
   return true;
 }
 
-function cacheOptions(options: ValidationOptions): CacheOptions {
+export function cacheOptions(options: ValidationOptions): CacheOptions {
   const modes = cacheModes.filter(key => options[key] !== undefined);
   if (!modes.length) return {};
   if (modes.length > 1) throw new InputError("Выберите только один из --prepare, --prepared, --clear-cache");
@@ -110,8 +158,11 @@ function cacheOptions(options: ValidationOptions): CacheOptions {
   if (typeof file !== "string" || !file.trim() || file.includes("\0")) {
     throw new InputError("Укажите путь к файлу кеша для " + cacheFlags[key]);
   }
-  if (key === "prepare" && (options.strong || (options.stage !== undefined && options.stage !== "check"))) {
-    throw new InputError("С --prepare допустим только этап check без strong");
+  if (key === "prepare" && (options.strong || (options.stage !== undefined && !["check", "compile"].includes(options.stage)))) {
+    throw new InputError("С --prepare допустимы этапы check и compile без strong");
+  }
+  if (key === "prepare" && options.stage === "compile" && options.requireFormalization) {
+    throw new InputError("Этап compile с --prepare несовместим с --require-formalization");
   }
   if (key === "clearCache" && Object.entries(options).some(([name, value]) =>
     value !== undefined && !["root", "timeouts", "clearCache"].includes(name))) {
@@ -213,8 +264,10 @@ export async function input(options: ValidationOptions): Promise<ProjectOptions 
   const { root, entries, features, thresholds = {}, graphs = false,
     mutationBudget: budget, targets, depth, explorationBudget } = options;
   const cache = cacheOptions(options);
-  const {stage, requireFormalization, skip} = validationMode(options);
+  const mode = validationMode(options);
+  const {stage, requireFormalization, skip} = mode;
   const checked = checkOptions(options, stage, thresholds, skip);
+  const settings = analysisSettings(options, mode);
   if (typeof root !== "string" || !root || !(await stat(root).catch(() => null))?.isDirectory()) {
     throw new InputError("Укажите существующий корень проекта (--root)");
   }
@@ -229,7 +282,7 @@ export async function input(options: ValidationOptions): Promise<ProjectOptions 
   if (analysis.features === "required" && !scenarios.length) {
     throw new InputError("Для этапа " + stage + " нужен хотя бы один файл .feature");
   }
-  return {root: project, stage: analysis.id, strong, thresholds, skip, ...cache,
+  return {root: project, stage: analysis.id, strong, thresholds, skip, ...cache, ...settings,
     graphs: stage === "graphs" || isGraphStage(stage) || graphs,
     entries: tsp, features: scenarios, targets, depth, explorationBudget, specOnly: options.specOnly,
     requireFormalization,

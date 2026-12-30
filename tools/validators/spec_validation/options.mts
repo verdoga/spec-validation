@@ -1,6 +1,12 @@
 import { parseArgs } from "node:util";
-import { skipCatalog, skipListing, skipNames, type SkipName } from "./skips.mjs";
+import type { AnalysisFocus } from "@spec-validation/contracts/src/analysis-focus.mjs";
+import type { ComputeLimits } from "@spec-validation/contracts/src/compute-limits.mjs";
+import { contractSource } from "./runtime.mjs";
+import { focusSelectors, skipCatalog, skipListing, skipNames, validationMode, type SkipName } from "./skips.mjs";
 import { MAX_SECONDS, NAMES, parseTimeouts, type Timeouts } from "./timeout-options.mjs";
+
+const { maxLimits, parseComputeLimits }: typeof import("@spec-validation/contracts/src/compute-limits.mjs") =
+  await import(contractSource("compute-limits"));
 
 export const CHECKS = {
   typespec: "Компиляция TypeSpec и проверка контрактов",
@@ -12,7 +18,7 @@ export type Check = keyof typeof CHECKS;
 export const checkNames = Object.keys(CHECKS) as Check[];
 export type Format = "text" | "json";
 
-export interface Args {
+export interface Args extends AnalysisFocus {
   format: Format;
   timeouts: Timeouts;
   root?: string;
@@ -30,6 +36,7 @@ export interface Args {
   specOnly?: boolean;
   requireFormalization?: boolean;
   stage?: string;
+  limits?: Partial<ComputeLimits>;
   prepare?: string;
   prepared?: string;
   clearCache?: string;
@@ -63,7 +70,12 @@ const options = {
   "list-skips": flag("перечислить имена для --skip и зависимые проверки"),
   format: parameter("{text,json}", "формат отчёта"),
   stage: parameter("NAME", "выбрать один этап из --list-stages, без остальных проверок набора"),
-  prepare: parameter("FILE", "на этапе check создать новый файл кеша относительно текущего каталога"),
+  operation: parameter("NAME", "проверить выбранную операцию на этапе check"),
+  state: parameter("NAME", "выбрать состояние протокола для --operation"),
+  outcome: parameter("NAME", "выбрать исход для --operation и --state"),
+  rule: parameter("ID", "проверить правило по точному идентификатору на этапе check"),
+  limit: parameter("NAME=INTEGER", "лимит вычислений, можно повторить для разных имён — " + Object.keys(maxLimits).join(", ")),
+  prepare: parameter("FILE", "создать кеш на этапе check или compile относительно текущего каталога"),
   prepared: parameter("FILE", "использовать готовую модель из кеша. Без --check выполняются только контракты"),
   "clear-cache": parameter("FILE", "удалить указанный кеш проекта, допустимы только --root, --format и --timeout"),
   feature: parameter("PATTERN", "файл или маска Gherkin от корня проекта, можно повторить"),
@@ -184,7 +196,8 @@ export function parse(argv: readonly string[]): Args {
   const check = values.check?.map(checkName);
   const cache = [values.prepare, values.prepared, values["clear-cache"]].filter(Boolean);
   if (cache.length > 1) throw new Error("Выберите только один из --prepare, --prepared, --clear-cache");
-  function single(key: "prepare" | "prepared" | "clear-cache" | "root" | "stage" | "depth" | "exploration-budget" | "mutation-budget") {
+  function single(key: "prepare" | "prepared" | "clear-cache" | "root" | "stage" | "operation" | "state" | "outcome" |
+      "rule" | "depth" | "exploration-budget" | "mutation-budget") {
     const list = values[key];
     if (list && list.length > 1) throw new Error("Задайте --" + key + " только один раз");
     return list?.[0];
@@ -193,6 +206,7 @@ export function parse(argv: readonly string[]): Args {
     format, timeouts: {}, check, entry: values.entry, suite: values.suite?.at(-1),
     prepare: single("prepare"), prepared: single("prepared"), clearCache: single("clear-cache"),
     root: cache.length ? single("root") : values.root?.at(-1), stage: single("stage"),
+    operation: single("operation"), state: single("state"), outcome: single("outcome"), rule: single("rule"),
     depth: single("depth"), explorationBudget: single("exploration-budget"), mutationBudget: single("mutation-budget"),
     list: values.list, listStages: values["list-stages"], listSkips: values["list-skips"], vocabulary: values.vocabulary,
     strong: values.strong, specOnly: values["spec-only"], requireFormalization: values["require-formalization"],
@@ -206,8 +220,14 @@ export function parse(argv: readonly string[]): Args {
   if ((args.list || args.listStages || args.listSkips || args.vocabulary) && used.length > 1) {
     throw new Error("Со списком или словарём можно указать только --format");
   }
-  if (args.prepare !== undefined && (args.strong || (args.stage !== undefined && args.stage !== "check"))) {
-    throw new Error("С --prepare допустим только этап check без strong");
+  if (focusSelectors.some(key => args[key] !== undefined)) {
+    args.stage = validationMode(args).stage;
+  }
+  if (args.prepare !== undefined && (args.strong || (args.stage !== undefined && !["check", "compile"].includes(args.stage)))) {
+    throw new Error("С --prepare допустимы этапы check и compile без strong");
+  }
+  if (args.prepare !== undefined && args.stage === "compile" && args.requireFormalization) {
+    throw new Error("--stage compile с --prepare несовместим с --require-formalization");
   }
   if (args.strong && args.stage !== undefined && args.stage !== "strong") {
     throw new Error("Выберите --strong или --stage " + args.stage);
@@ -219,5 +239,6 @@ export function parse(argv: readonly string[]): Args {
   }
   if (values.skip) parseSkips(values.skip, args);
   args.timeouts = parseTimeouts(values.timeout ?? []);
+  args.limits = parseComputeLimits(values.limit);
   return args;
 }

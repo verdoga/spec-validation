@@ -55,7 +55,27 @@ op guarded(a: boolean, b: boolean, document: Document): void;
   const {verification} = report.summary!;
   assert.equal(verification.unknown.find(row => row.reason === "incomplete-input")?.count, 1);
   assert.equal(verification.unknown.find(row => row.label === "Исходы без перехода и без доказанного запрета")?.count, 256);
-  assert.equal(verification.limits.find(row => row.label === "Исходы без перехода, анализ которых достиг предела")?.count, 256);
+  const missingLimit = verification.limits.find(row => row.label === "Исходы без перехода, анализ которых достиг предела");
+  assert.equal(missingLimit?.count, 256);
+  const missingIndex = report.diagnostics.findIndex(d => d.code === "transition.missing" && d.reason === "limit");
+  const outcomeIndex = report.diagnostics.findIndex(d => d.code === "transition.outcome-limit" && d.operation === "Review.limited");
+  assert.ok(missingIndex >= 0 && outcomeIndex >= 0);
+  assert.deepEqual(missingLimit?.diagnosticIndices, [missingIndex]);
+  const outcomeLimit = verification.limits.find(row => row.reason === "limit");
+  assert.equal(outcomeLimit?.count, 1);
+  assert.deepEqual(outcomeLimit?.diagnosticIndices, [outcomeIndex]);
+  const {omissions} = report.summary!;
+  const gapIndex = report.diagnostics.indexOf(gap!);
+  assert.ok(omissions?.some(item => item.reason === "incomplete-input" && item.sections.includes("check") &&
+    item.diagnosticIndices?.includes(gapIndex)));
+  const limitOmissions = omissions?.filter(item => item.kind === "limit" && item.sections.includes("check"));
+  assert.deepEqual(limitOmissions?.map(({reason, diagnosticIndices}) => [reason, diagnosticIndices]), [
+    ["transition-limit", [missingIndex]], ["limit", [outcomeIndex]],
+  ]);
+  assert.match([...validationVerdictLines(report.summary!, report.diagnostics)].join("\n"),
+    /Проверки исходов, достигшие предела \(1\)/);
+  assert.match([...validationSummaryLines(report.summary!, report.diagnostics)].join("\n"),
+    /Причина неполной проверки \(limit\) — check\n.*\(transition\.outcome-limit\)/);
   assert.equal(verification.violations.find(row => row.label === "Явно разрешённые исходы без перехода")?.count, 1);
   assert.ok(verification.violations.every(row => row.label !== "Входы без действующей охраны"));
 });

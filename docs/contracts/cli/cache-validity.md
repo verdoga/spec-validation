@@ -29,10 +29,15 @@
 обнаруживает повреждения, но не подтверждает происхождение данных.
 
 При несовпадении входов или повреждении `--prepared` выдаёт ошибку с кодом
-`2`. Повторной компиляции при этом нет. Для целого, но устаревшего файла
-выполните `--root DIR --clear-cache FILE`, затем `--root DIR --prepare FILE`
-с нужными точками входа. При очистке допустимы только `--root`, `--format`
-и `--timeout`. Валидатор проверяет принадлежность кеша проекту, владельца
+`2`. Повторной компиляции при этом нет. Если меняется только набор
+вычислительных лимитов или область точечной проверки, `check` повторяется
+по сохранённой модели. Для целого, но устаревшего файла выполните
+`--root DIR --clear-cache FILE`, затем `--root DIR --prepare FILE` с нужными
+точками входа. Если TypeSpec компилируется, а логическая проверка находит
+нарушения, для подготовки укажите `--stage compile`. При очистке допустимы
+только `--root`, `--format` и `--timeout`. Кеш формата v3 считается устаревшим.
+Его можно удалить через `--clear-cache` и подготовить заново новой версией
+инструмента. Валидатор проверяет принадлежность кеша проекту, владельца
 файла на Unix и контрольную сумму. Каталоги, символьные ссылки, файлы
 с несколькими жёсткими ссылками и кеш другого проекта он не удаляет.
 
@@ -41,3 +46,34 @@
 Если завершить весь процесс принудительно, например по общему лимиту
 `contracts`, в выбранном каталоге может остаться `.spec-contracts-*.tmp`.
 Частично записанный файл не публикуется по указанному пути кеша.
+
+## Проверка на изменённом файле
+
+Выполните этот пример из корня инструментария. Он меняет только временную
+копию TypeSpec. Даже добавление комментария меняет содержимое `.tsp`
+и требует новой подготовки.
+
+```sh
+cli=tools/contracts/src/cli.mjs
+work=$(mktemp -d)
+root="$work/project"
+file="$work/counters.cache"
+mkdir "$root"
+cp tools/contracts/examples/counters/main.tsp "$root/main.tsp"
+
+node "$cli" --root "$root" --entry main.tsp --prepare "$file" --format json
+printf '\n// Проверка актуальности\n' >> "$root/main.tsp"
+exit_code=0
+node "$cli" --root "$root" --entry main.tsp --stage check --prepared "$file" --format json || exit_code=$?
+printf 'Код выхода %s, ожидается 2\n' "$exit_code"
+node "$cli" --root "$root" --clear-cache "$file" --format json
+node "$cli" --root "$root" --entry main.tsp --prepare "$file" --format json
+node "$cli" --root "$root" --entry main.tsp --stage check --prepared "$file" --format json
+node "$cli" --root "$root" --clear-cache "$file" --format json
+rm "$root/main.tsp"
+rmdir "$root" "$work"
+```
+
+Первый `--prepared` даёт код `2` и `INPUT`, поскольку исходник изменился.
+После очистки и новой подготовки второй `--prepared` даёт код `0` и
+`cache.status: "reused"`.

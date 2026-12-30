@@ -3,7 +3,7 @@ import { fstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { runValidation } from "@spec-validation/contracts";
+import { runValidation, type ValidationReport } from "@spec-validation/contracts";
 import { check } from "../spec_validation/checks/contract-runner.mjs";
 import { summary, type ContractReport } from "../spec_validation/checks/summary.mjs";
 import { writeResults, type Result } from "../spec_validation/cli.mjs";
@@ -101,6 +101,78 @@ const Compare = #{eq: #[Bad, 6]};
   assert.match(full.message, /Применение main\.tsp:4:1 .*first, ссылки main\.tsp:4:\d+/);
   assert.match(full.message, /Применение main\.tsp:5:1 .*second, ссылки main\.tsp:5:\d+/);
   assert.match(full.message, /Общая часть цепочек ссылок — main\.tsp:3:\d+/);
+});
+
+test("Точечная сводка обоих CLI сохраняет исход, основания и измеренный расход", async t => {
+  const root = directory(t);
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+using Spec;
+namespace Example;
+@protocol(Phase.Pending) enum Phase { Pending }
+@requires(#{and: #[true, true]})
+@transition(Phase.Pending, Phase.Pending, 0)
+@outcome(Phase.Pending, 0, "allowed")
+op advance(): 0 | 1;
+@requires(false) op rejected(): void;`);
+  const focus = {operation:"Example.advance", state:"Example.Phase.Pending", outcome:"0"};
+  const limits = {"outcome-work":60000};
+  const contractsCli = join(import.meta.dirname, "../../contracts/src/cli.mjs");
+  const report = await runValidation({root, ...focus, limits});
+  const row = report.transitionOutcomes?.[0];
+  assert.ok(row?.transition && row.rules.length === 1);
+  assert.equal(report.ok, true);
+  for (const [options, args] of [
+    [focus, ["--operation=Example.advance", "--state=Example.Phase.Pending", "--outcome=0"]],
+    [{rule:row.transition}, ["--rule=" + row.transition]],
+  ] as const) {
+    const {full, compact} = await compareFormats(t, root, {...options, limits});
+    assert.equal(full.ok, true, full.message);
+    const fullReport = full.report as ContractReport;
+    const scope = fullReport.summary?.scope;
+    assert.equal(scope?.status, "partial");
+    assert.deepEqual(scope?.outcome, {status:"allowed", reason:"declared-allowed", rules:row.rules, transition:row.transition});
+    const spent = fullReport.usage?.["outcome-work"];
+    assert.ok(spent?.expensive.length);
+    assert.equal(compact.report?.usage, undefined);
+    const standalone = await runNode([contractsCli, "--root", root, "--limit=outcome-work=60000", ...args], {phase:"cli"});
+    assert.equal(standalone.code, 0, standalone.stderr);
+    assert.match(standalone.stdout, /^OK check/m);
+    for (const message of [standalone.stdout, compact.message]) {
+      assert.match(message, /Частичная проверка — операция Example\.advance, состояние Example\.Phase\.Pending, исход 0/);
+      assert.match(message, /Выбрано правил \d+, зависимостей \d+ .*правил контекста с ошибками 0/);
+      assert.ok(message.includes(`Анализ исхода — allowed, причина declared-allowed, переход ${row.transition}, правила ${row.rules[0]}`));
+      assert.ok(message.includes(`outcome-work — порог 60000, максимум ${spent.max}, суммарно ${spent.total}, проверок исходов с отсечкой ${spent.hits}`));
+      assert.equal(message.match(/Расход вычислений статической проверки/g)?.length, 1);
+    }
+  }
+});
+
+test("Точечная проверка операции показывает идентификаторы выбранных правил и остаток", async t => {
+  const root = directory(t);
+  const names = Array.from({length:7}, (_, index) => "flag" + index);
+  const conditions = names.map(name => `@Spec.requires(#{path:"arg.${name}"})`).join("\n");
+  const parameters = names.map(name => name + ": boolean").join(", ");
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+${conditions}
+op inspect(${parameters}): void;`);
+  const {full, compact} = await compareFormats(t, root, {operation:"inspect"});
+  assert.ok(full.ok, full.message);
+  const selected = (full.report?.focus as ValidationReport["focus"])?.selectedRules;
+  assert.ok(selected?.length === 7);
+  const scope = (compact.report as ContractReport | undefined)?.summary?.scope;
+  assert.ok(scope?.status === "partial");
+  assert.equal(scope.selectedRules, 7);
+  assert.deepEqual(scope.selectedRuleExamples, selected.slice(0, 5));
+  assert.equal(scope.outcome, undefined);
+
+  const contractsCli = join(import.meta.dirname, "../../contracts/src/cli.mjs");
+  const standalone = await runNode([contractsCli, "--root", root, "--operation=inspect"], {phase:"cli"});
+  assert.equal(standalone.code, 0, standalone.stderr);
+  const line = `  Выбранные правила — ${selected.slice(0, 5).join(", ")}, ещё правил 2, полный список — --format json`;
+  for (const message of [standalone.stdout, compact.message]) {
+    assert.match(message, /^Частичная проверка — операция inspect$/m);
+    assert.ok(message.split("\n").includes(line), message);
+  }
 });
 
 test("Частичная полнота сохраняет причину и полный счётчик при сокращении примеров", async t => {

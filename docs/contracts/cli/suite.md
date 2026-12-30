@@ -67,8 +67,11 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch --su
 - `thresholds` — непустой объект [порогов](report.md). `mutationKinds` —
   непустой список [видов мутаций](../mutations/operators.md) без повторов.
   `mutationBudget` ограничивает число повторов. Настройки зависят от этапа.
+- `limits` — непустой объект [вычислительных лимитов](limits.md) с целыми
+  значениями. Допустимость настройки зависит от этапа.
 - [`timeouts`](../../timeouts.md) задаются в корне набора, рядом с `version`.
-  [Кеш](cache.md) и [отключения](skips.md) указываются в команде.
+  [Селекторы](focus.md), [кеш](cache.md) и [отключения](skips.md) указываются
+  в команде.
 
 Списки из CLI заменяют соответствующие списки набора целиком, пороги
 и таймеры — по ключу. Унаследованные параметры, неприменимые на выбранном
@@ -84,5 +87,55 @@ CLI даёт ошибку. Перечень изменённых настрое�
 Отдельный `--skip coverage` сохраняет порог границ.
 Явный `--threshold` проверяется даже без наблюдений. Например, сочетание
 `--spec-only --threshold boundaries=100` на этапе `all` даёт `BOUNDARIES_MISSING`.
+
+## Лимиты в наборе
+
+`--limit` меняет значения из `contracts.limits` по ключам. В примере
+`condition-nodes` переопределяется, `outcome-work` сохраняет значение из набора,
+два остальных ключа получают значения по умолчанию. Файл набора размещён вне
+[примера заявки](../../../tools/contracts/examples/approval/). Выполните блок
+из корня инструментария.
+
+```sh
+root=tools/contracts/examples/approval
+cli=tools/validators/validate.mjs
+work=$(mktemp -d)
+suite="$work/suite.json"
+cat > "$suite" <<'JSON'
+{
+  "version": 1,
+  "contracts": {
+    "stage": "check",
+    "entries": ["main.tsp"],
+    "limits": {"condition-nodes": 1, "outcome-work": 60000}
+  },
+  "timeouts": {"check": 30}
+}
+JSON
+
+exit_code=0
+node "$cli" --root "$root" --suite "$suite" --format json || exit_code=$?
+printf 'Код выхода %s, ожидается 1\n' "$exit_code"
+node "$cli" --root "$root" --suite "$suite" --limit condition-nodes=4096 --format json
+rm "$suite"
+rmdir "$work"
+```
+
+Первая команда даёт код `1` и `condition.limit`. Вторая даёт код `0`.
+У элемента `results` с `id: "contracts"` ожидаются
+`report.limits["condition-nodes"]: 4096`, `report.limits["outcome-work"]: 60000`
+и `report.overrides: ["limits.condition-nodes"]`.
+
+В наборе этапы `compile` и `structural` допускают `limits` только вместе с
+`"requireFormalization": true`. Этап `gherkin` запрещает `limits`. Если
+команда выбирает этап без логической проверки, например `--stage compile`
+без требования формализации или `--stage gherkin`, унаследованные лимиты
+исключаются. Явный `--limit` в такой команде даёт код `2`.
+
+Значения ниже порогов по умолчанию дают ошибку параметров в `strong`,
+в том числе при усилении набора через `--strong`. Переопределите такие
+ключи через `--limit` или выберите обычный этап. При пустом объекте `limits`,
+неизвестном имени, неверном типе или значении за границами схемы отклоняется
+весь набор. В JSON общего CLI это `ok: false` и поле `error`.
 
 [Выбор проверок](validator.md) · [Схема JSON](../../../tools/validators/spec_validation/schemas/suite.schema.json)

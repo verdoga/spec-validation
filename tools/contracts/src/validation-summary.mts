@@ -1,11 +1,13 @@
 import { metrics as coverageMetrics, type Metric, type MetricCoverage } from "./coverage.mjs";
+import type { AnalysisFocus, FocusReport } from "./analysis-focus.mjs";
 import type { CompletenessMetric } from "./completeness.mjs";
 import type { FormalizationSection } from "./formalization.mjs";
 import type { Diagnostic, TransitionBranch, TransitionMissing } from "./model.mjs";
 import type { ValidationReport } from "./validation-report.mjs";
 import { collectOmissions, omissionDetails, selectedSections, type OmissionDiagnostic, type OmissionObservation,
   type ValidationOmission } from "./validation-omissions.mjs";
-import type { SkipName } from "./skip-plan.mjs";
+import { focusSelectors, type SkipName } from "./skip-plan.mjs";
+import type { TransitionOutcome } from "./transition-outcomes.mjs";
 
 type NotEvaluated = { status: "not-evaluated"; reason: string };
 type Evaluated = { status: "evaluated" | "partial"; reason?: string };
@@ -37,7 +39,17 @@ interface RuleCounts {
 }
 type DescriptionCounts = Evaluated & Pick<CompletenessMetric, "total" | "checked" | "missing" | "unchecked" | "percent">;
 type CoverageCounts = Pick<MetricCoverage, "total" | "covered" | "percent">;
+type ValidationScope = { status: "requested"; target: AnalysisFocus } | {
+  status: "partial";
+  target: FocusReport["scope"];
+  selectedRules: number;
+  selectedRuleExamples: string[];
+  dependencies: Record<keyof FocusReport["dependencies"], number>;
+  dependencyErrors: number;
+  outcome?: Pick<TransitionOutcome, "status" | "reason" | "rules" | "transition">;
+};
 export interface ValidationSummary {
+  scope?: ValidationScope;
   rulePresence: NotEvaluated | { status: "evaluated" } & Record<"operations" | "models" | "properties", RuleCounts>;
   descriptionCompleteness: NotEvaluated | Evaluated & Record<"structural" | "data" | "transfers" | "behavior",
     NotEvaluated | DescriptionCounts> & { gapCount: number; examplesTruncated?: true };
@@ -73,7 +85,33 @@ function descriptionCounts({status, reason, total, checked, missing, unchecked, 
   return {status, reason, total, checked, missing, unchecked, percent:status === "partial" ? null : percent};
 }
 
-function summarizeVerification(report: ValidationReport, context: SummaryContext, fallback: (key: string) => string): VerificationSummary {
+function summarizeScope({focus, requestedFocus, transitionOutcomes}: ValidationReport): ValidationScope | undefined {
+  if (!focus) return requestedFocus && {status:"requested", target:requestedFocus};
+  const {scope, selectedRules, dependencies, dependencyErrors} = focus;
+  const match = scope.outcome === undefined ? undefined : transitionOutcomes?.find(row =>
+    row.operation === scope.operation && row.state === scope.state && row.outcome === scope.outcome);
+  return {status:"partial", target:scope, selectedRules:selectedRules.length, dependencyErrors:dependencyErrors.length,
+    selectedRuleExamples:selectedRules.slice(0, 5),
+    dependencies:{rules:dependencies.rules.length, operations:dependencies.operations.length, protocols:dependencies.protocols.length},
+    ...(match && {outcome:{status:match.status, reason:match.reason, rules:match.rules,
+      ...(match.transition !== undefined && {transition:match.transition})}})};
+}
+
+function staticReasons(diagnostics: readonly Diagnostic[]) {
+  // Порядок задаёт основную причину в checks.check. В omissions попадают все группы.
+  return {
+    "condition.limit": diagnostics.filter(item => item.code === "condition.limit"),
+    "transition-limit": diagnostics.filter(item => item.code === "transition.limit" ||
+      item.code === "transition.missing" && item.reason === "limit"),
+    limit: diagnostics.filter(item => item.code === "transition.outcome-limit" && item.reason === "limit"),
+    "enumeration-unavailable": diagnostics.filter(item => item.transitionOverlap?.status === "unknown"),
+    "incomplete-input": diagnostics.filter(item => item.code === "transition.gap" && item.reason === "incomplete-input"),
+    "unchecked-paths": diagnostics.filter(item => item.uncheckedPaths?.length),
+  };
+}
+
+function summarizeVerification(report: ValidationReport, context: SummaryContext, fallback: (key: string) => string,
+    checkReasons: ReturnType<typeof staticReasons>): VerificationSummary {
   const {staticDiagnostics, gherkinRan, scenarioError} = context;
   const {skipReasons, dataflow, resources, termination, reachability, counterexamples, boundaries} = report;
   const result: VerificationSummary = {checks:{}, confirmed:[], violations:[], unknown:[], limits:[]};
@@ -97,25 +135,20 @@ function summarizeVerification(report: ValidationReport, context: SummaryContext
     const count = sources.reduce((sum, d) => sum + (d.transitionMissing?.[category] ?? 0), 0);
     addDiagnostics(group, label, sources, undefined, count);
   }
-  const conditionLimits = found(d => d.code === "condition.limit");
-  const guardLimits = found(d => d.code === "transition.limit");
-  const outcomeLimits = missingTransitions.filter(d => d.reason === "limit");
+  const {"condition.limit":conditionLimits, "transition-limit":transitionLimits, limit:outcomeLimits,
+    "enumeration-unavailable":possibleOverlaps, "incomplete-input":possibleGaps, "unchecked-paths":unchecked} = checkReasons;
+  const guardLimits = transitionLimits.filter(d => d.code === "transition.limit");
+  const uncountedMissingLimits = transitionLimits.filter(d => d.code === "transition.missing" && !d.transitionMissing?.limited);
   const contradictions = found(d => d.code === "condition.contradiction");
   const outcomeConflicts = found(d => d.code === "transition.outcome-conflict");
   const provenOverlaps = found(d => d.transitionOverlap?.status === "confirmed");
-  const possibleOverlaps = found(d => d.transitionOverlap?.status === "unknown");
-  const possibleGaps = found(d => d.code === "transition.gap" && d.reason === "incomplete-input");
   const excludedOutcomes = report.transitionOutcomes?.filter(row => row.status === "forbidden").length ?? 0;
-  const staticExcluded = new Set([...conditionLimits, ...guardLimits, ...outcomeLimits]);
+  const staticExcluded = new Set([...conditionLimits, ...transitionLimits, ...outcomeLimits]);
   const shownErrors = new Set([...contradictions, ...outcomeConflicts, ...provenOverlaps]);
   const otherErrors = found(d => d.severity === "error" && !staticExcluded.has(d) && !shownErrors.has(d));
-  let uncheckedPaths = 0;
-  for (const diagnostic of staticDiagnostics ?? []) {
-    uncheckedPaths += diagnostic.uncheckedPaths?.length ?? 0;
-  }
+  const uncheckedPaths = unchecked.reduce((sum, diagnostic) => sum + (diagnostic.uncheckedPaths?.length ?? 0), 0);
   const errors = otherErrors.length + [...shownErrors].filter(d => d.severity === "error").length;
-  const staticPartial = conditionLimits.length ? "condition.limit" : guardLimits.length || outcomeLimits.length ? "transition-limit" :
-    possibleOverlaps.length ? "enumeration-unavailable" : possibleGaps.length ? "incomplete-input" : uncheckedPaths ? "unchecked-paths" : undefined;
+  const staticPartial = Object.entries(checkReasons).find(([, diagnostics]) => diagnostics.length)?.[0];
   checks.compile = context.compiled ? evaluated() : notEvaluated(fallback("compile"));
   checks.check = staticDiagnostics ? {...evaluated(staticPartial), errors} : notEvaluated(fallback("check"));
   if (context.compiled && context.blocker === "compile-error") {
@@ -135,7 +168,8 @@ function summarizeVerification(report: ValidationReport, context: SummaryContext
   addDiagnostics(limits, "Условия, анализ которых достиг предела", conditionLimits);
   addDiagnostics(limits, "Группы охран, анализ которых достиг предела", guardLimits);
   addMissing(limits, "Исходы без перехода, анализ которых достиг предела", "limited");
-  addDiagnostics(limits, "Проверки исходов, достигшие предела", outcomeLimits.filter(d => !d.transitionMissing?.limited));
+  addDiagnostics(limits, "Другие исходы без перехода, анализ которых достиг предела", uncountedMissingLimits);
+  addDiagnostics(limits, "Проверки исходов, достигшие предела", outcomeLimits, "limit");
   const protocols = Object.values(report.metrics.protocols ?? {});
   if (protocols.length) {
     const unreachable = protocols.reduce((total, protocol) => total + protocol.unreachable.length, 0);
@@ -235,8 +269,11 @@ export function summarizeValidation(report: ValidationReport, context: SummaryCo
     return scenarioReason && ["gherkin", "scenarios", "coverage", "sensitivity", "mutations", "minimize"].includes(key)
       ? scenarioReason : "stage";
   }
-  const verification = summarizeVerification(report, context, fallback);
+  const checkReasons = staticReasons(context.staticDiagnostics ?? []);
+  const verification = summarizeVerification(report, context, fallback, checkReasons);
+  const scope = summarizeScope(report);
   const summary: ValidationSummary = {
+    ...(scope && {scope}),
     rulePresence: formalization?.status === "evaluated" ? {status:"evaluated", operations:ruleCounts(formalization.operations),
       models:ruleCounts(formalization.models), properties:ruleCounts(formalization.properties)}
       : notEvaluated(formalization?.reason ?? fallback("formalization")),
@@ -265,16 +302,15 @@ export function summarizeValidation(report: ValidationReport, context: SummaryCo
       observe(key, check, causes);
       continue;
     }
-    const details = key === "check" ? {diagnostics:context.staticDiagnostics} : report[key as keyof ValidationReport];
+    if (key === "check" && check.status !== "not-evaluated") {
+      for (const [reason, diagnostics] of Object.entries(checkReasons)) {
+        if (diagnostics.length) observe(key, evaluated(reason), diagnostics);
+      }
+      continue;
+    }
+    const details = report[key as keyof ValidationReport];
     const diagnostics = details && typeof details === "object" && "diagnostics" in details ? details.diagnostics : undefined;
     observe(key, check, diagnostics?.filter(item => {
-      if (key === "check") {
-        if (check.reason === "condition.limit") return item.code === "condition.limit";
-        if (check.reason === "transition-limit") return item.code === "transition.limit" || item.code === "transition.missing" && item.reason === "limit";
-        if (check.reason === "enumeration-unavailable") return item.transitionOverlap?.status === "unknown";
-        if (check.reason === "incomplete-input") return item.code === "transition.gap" && item.reason === "incomplete-input";
-        return item.uncheckedPaths?.length;
-      }
       if (key === "resources") return check.reason === "limit" ? item.code === "resource.limit" : item.code === "resource.unknown";
       if (key === "system") return item.code === "system.trace";
       if (key === "impact") return item.code === "impact.unknown";
@@ -337,10 +373,54 @@ function branchText({target, source}: TransitionBranch) {
   return target + (source ? ` (${source.file}:${source.line}:${source.column})` : "");
 }
 
+function* scopeLines(scope: ValidationScope) {
+  const labels = {operation:"операция", state:"состояние", outcome:"исход", rule:"правило"};
+  const target = focusSelectors.flatMap(key => {
+    const value = scope.target[key];
+    return value === undefined ? [] : [labels[key] + " " + value];
+  });
+  if (scope.status === "requested") {
+    yield "Запрошена частичная проверка — " + target.join(", ") + ". Результат недоступен";
+    return;
+  }
+  if (scope.target.protocol && scope.target.state === undefined) target.push("протокол " + scope.target.protocol);
+  yield "Частичная проверка — " + target.join(", ");
+  const {selectedRules, selectedRuleExamples, dependencies: {rules, operations, protocols}, dependencyErrors, outcome} = scope;
+  yield `  Выбрано правил ${selectedRules}, зависимостей ${rules + operations + protocols} ` +
+    `(правил ${rules}, операций ${operations}, протоколов ${protocols}), правил контекста с ошибками ${dependencyErrors}`;
+  if (selectedRuleExamples.length) {
+    const remaining = selectedRules - selectedRuleExamples.length;
+    yield "  Выбранные правила — " + selectedRuleExamples.join(", ") +
+      (remaining ? ", ещё правил " + remaining + ", полный список — --format json" : "");
+  }
+  if (outcome) {
+    const rules = outcome.rules.slice(0, 5);
+    const remaining = outcome.rules.length - rules.length;
+    yield `  Анализ исхода — ${outcome.status}, причина ${outcome.reason}` +
+      (outcome.transition ? ", переход " + outcome.transition : "") + (rules.length ? ", правила " + rules.join(", ") : "") +
+      (remaining ? ", ещё правил " + remaining + ", полный список — --format json" : "");
+  }
+}
+
+/** Показываем счётчики статического прохода. Подробные цели остаются в JSON. */
+export function* computationLines({limits, usage}: Pick<ValidationReport, "limits" | "usage">) {
+  if (!limits && !usage) return;
+  yield usage ? "Расход вычислений статической проверки" : "Лимиты вычислений — данные о расходе недоступны";
+  for (const name of ["condition-nodes", "condition-work", "condition-depth", "outcome-work"] as const) {
+    const measured = usage?.[name], threshold = limits?.[name];
+    const values: string[] = [];
+    if (threshold !== undefined) values.push("порог " + threshold);
+    if (measured) values.push(`максимум ${measured.max}`, `суммарно ${measured.total}`,
+      (name === "outcome-work" ? "проверок исходов с отсечкой " : "обходов условий с отсечкой ") + measured.hits);
+    yield `  ${name} — ${values.join(", ")}`;
+  }
+}
+
 /** Краткое заключение перед показателями и подробностями проверок. */
-export function* validationVerdictLines({verification}: ValidationSummary, diagnostics: readonly VerdictDiagnostic[] = []) {
+export function* validationVerdictLines({scope, verification}: ValidationSummary, diagnostics: readonly VerdictDiagnostic[] = []) {
   const exampleLimit = 5;
-  yield "Заключение о рисках";
+  if (scope) yield* scopeLines(scope);
+  yield "Заключение о рисках" + (scope?.status === "partial" ? " в выбранной области" : "");
   for (const [label, findings] of [["Подтверждённые свойства", verification.confirmed],
     ["Подтверждённые дефекты", verification.violations], ["Открытые вопросы", verification.unknown],
     ["Пределы анализа", verification.limits]] as const) {

@@ -47,8 +47,13 @@ CLI выполняет все объявленные проверки. При н
 | [`links`](#ссылки) | Локальные ссылки Markdown |
 
 Объект [`timeouts`](timeouts.md) задаёт лимиты в секундах. Он находится в
-корне набора рядом с `version`. Путь [кеша](contracts/cli/cache.md) и
-[отключения](contracts/cli/skips.md) передаются при запуске.
+корне набора рядом с `version`. Вычислительные пороги задаются отдельно в
+[`contracts.limits`](contracts/cli/suite.md#лимиты-в-наборе). Допустимые ключи
+`condition-nodes`, `condition-work`, `condition-depth` и `outcome-work`
+принимают целые значения в [своих пределах](contracts/cli/limits.md).
+`--limit NAME=INTEGER` меняет один ключ в текущем запуске. Селекторы для
+[точечной проверки](contracts/cli/focus.md), путь [кеша](contracts/cli/cache.md)
+и [отключения](contracts/cli/skips.md) передаются при запуске.
 
 ## Пути
 

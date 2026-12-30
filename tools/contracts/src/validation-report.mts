@@ -1,6 +1,8 @@
 import type { Analysis, GraphMetrics } from "./analysis.mjs";
+import type { AnalysisFocus, FocusReport } from "./analysis-focus.mjs";
 import type { BoundaryReport } from "./boundaries.mjs";
 import type { CompletenessReport } from "./completeness.mjs";
+import type { ComputeLimits, ComputeUsage } from "./compute-limits.mjs";
 import type { ComplexityReport } from "./complexity.mjs";
 import type { Coverage } from "./coverage.mjs";
 import type { DataFlowReport } from "./dataflow.mjs";
@@ -45,6 +47,10 @@ export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagn
   stage: string;
   strong: boolean;
   diagnostics: Diagnostic[];
+  focus?: FocusReport;
+  requestedFocus?: AnalysisFocus;
+  limits?: ComputeLimits;
+  usage?: ComputeUsage;
   conditionGroups?: ConditionDiagnosticGroup[];
   transitionOutcomes?: Analysis["transitionOutcomes"];
   recoveryPlans?: Analysis["recoveryPlans"];

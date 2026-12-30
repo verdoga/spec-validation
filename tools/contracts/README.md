@@ -20,4 +20,5 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage a
 - [Язык контрактов](../../docs/contracts/README.md) и [справочник декораторов](../../docs/contracts/decorators/README.md).
 - [Словарь Gherkin RU / EN](../../docs/contracts/gherkin/vocabulary.md) и [покрытие](../../docs/contracts/gherkin/coverage.md).
 - [Команды](../../docs/contracts/cli/README.md), [этапы](../../docs/contracts/cli/stages.md) и [отключения](../../docs/contracts/cli/skips.md).
+- [Точечные проверки](../../docs/contracts/cli/focus.md), [анализ исхода](../../docs/contracts/cli/focus-outcomes.md) и [вычислительные лимиты](../../docs/contracts/cli/limits.md).
 - [Подготовка модели](../../docs/contracts/cli/cache.md), [тайм-ауты](../../docs/contracts/cli/timeouts.md) и [API Node.js](../../docs/contracts/cli/api.md).

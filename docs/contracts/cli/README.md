@@ -19,6 +19,7 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/counters
 | Полная проверка с исключениями | Один или несколько [`--skip NAME`](skips.md) |
 | Обычный анализ с информационной оценкой формализации | `--stage all` или `--skip strong` |
 | Один [этап](stages.md) и его зависимости | `--stage NAME` |
+| Проверка отдельной операции, состояния, исхода или правила | [Селекторы `--operation`, `--state`, `--outcome`, `--rule`](focus.md) |
 | Обычный анализ без чтения сценариев | `--spec-only` |
 | Потребовать правило или обоснованное исключение на этапе с TypeSpec | [`--require-formalization`](formalization.md) |
 
@@ -48,8 +49,11 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage i
 - `--graphs` добавляет [экспорты графов](../graphs/README.md). В `spec-contracts`
   этот флаг и графовые этапы выбирают JSON. Формат можно задать явно
   через `--format text` или `--format json`.
-- [`--prepare FILE`](cache.md) сохраняет проверенную модель. `--prepared FILE`
-  использует её повторно, `--clear-cache FILE` удаляет указанный кеш.
+- [`--prepare FILE`](cache.md) сохраняет проверенную модель. С `--stage compile`
+  можно сохранить модель, если проверку правил нужно провести позже.
+  `--prepared FILE` использует модель повторно, `--clear-cache FILE` удаляет кеш.
+- [`--limit NAME=INTEGER`](limits.md) задаёт вычислительный порог для
+  логической проверки. Измеренный расход доступен в `usage`.
 - [`--timeout NAME=SECONDS`](timeouts.md) ограничивает время фазы. Для разных
   имён повторите параметр.
 
@@ -70,4 +74,4 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage i
 При `TYPESPEC_DEPTH` разбейте длинную цепочку вложенных типов и повторите
 проверку. Допустимая глубина зависит от версии Node.js и структуры модели.
 
-[Общий CLI](validator.md) · [Набор JSON](suite.md) · [API Node.js](api.md)
+[Общий CLI](validator.md) · [Набор JSON](suite.md) · [API Node.js](api.md) · [Исходы из состояния](focus-outcomes.md)

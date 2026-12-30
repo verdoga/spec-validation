@@ -1,5 +1,7 @@
 import { skipLines } from "../skips.mjs";
-import { validationSummaryLines, validationVerdictLines, type ValidationSummary, type VerdictDiagnostic } from "@spec-validation/contracts/src/validation-summary.mjs";
+import { computationLines, validationSummaryLines, validationVerdictLines,
+  type ValidationSummary, type VerdictDiagnostic } from "@spec-validation/contracts/src/validation-summary.mjs";
+import type { ComputeLimits, ComputeUsage } from "@spec-validation/contracts/src/compute-limits.mjs";
 import { diagnosticLines, type ConditionDiagnosticGroup, type ReportDiagnostic } from "@spec-validation/contracts/src/diagnostic-groups.mjs";
 import { formalizationMatrixLines, type OperationFormalization } from "@spec-validation/contracts/src/formalization-matrix.mjs";
 import { diagnosticReferences, type OmissionDiagnostic } from "@spec-validation/contracts/src/validation-omissions.mjs";
@@ -76,6 +78,9 @@ export interface ContractReport extends Partial<Record<typeof sections[number], 
   [key: string]: unknown;
   ok: boolean;
   summary?: ValidationSummary;
+  computation?: string[];
+  limits?: ComputeLimits;
+  usage?: ComputeUsage;
   stage?: string;
   strong?: boolean;
   skipped?: string[];
@@ -242,6 +247,7 @@ function* reportLines(report: ContractReport) {
   if (report.stage === "clear-cache" || "error" in report) return;
   const { metrics, coverage, sensitivity, mutations } = report;
   if (metrics?.operations !== undefined) yield `операций ${metrics.operations}, правил ${metrics.rules}`;
+  yield* report.computation ?? computationLines(report);
   if (report.summary) yield* validationSummaryLines(report.summary, report.diagnostics);
   if (report.formalization && !report.skipReasons?.formalization) {
     yield* formalizationLines(report.formalization, !report.summary, report.diagnostics ?? []);

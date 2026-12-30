@@ -47,8 +47,8 @@ export function read(obj: unknown, path: string, root = true): unknown {
 }
 
 // Один счётчик на всю проверку, в том числе на функции, ключи и вложенные обходы.
-export function budget() {
-  let left = 100000;
+export function budget(work = 100000) {
+  let left = work, skipped = false;
   const spend = (n = 1) => (left -= n) >= 0;
   const text = (s: string) => s.length <= 65536 && spend(Math.floor(s.length / 64));
 
@@ -86,22 +86,25 @@ export function budget() {
   // При сравнении данных сортируем ключи. В синтаксисе выражений порядок
   // полей литерала может влиять на результат keys и entries.
   // Числа получают общий ключ для обычного и точного представления.
-  function key(x: unknown, options?: { preserveOrder: boolean }): string | typeof unknown {
+  function key(x: unknown, options?: { preserveOrder: boolean; checkedExpression?: boolean }): string | typeof unknown {
     const tokens: string[] = [];
+    // Проверенный AST уже прошёл свой предел глубины. Длину его строк
+    // учитываем в общем бюджете, ограничивая место под сохранённые ключи.
+    const keyText = options?.checkedExpression ? (s: string) => spend(Math.floor(s.length / 8)) : text;
     function append(v: unknown, depth: number): boolean {
-      if (!spend() || depth > 64 || unavailable(v)) return false;
+      if (!spend() || (!options?.checkedExpression && depth > 64) || unavailable(v)) return false;
       if (isNumeric(v)) {
         const n = numberKey(v);
         // Потерянные разряды JS-целого нельзя восстановить даже для
         // сравнения с точным значением внутри массива или объекта.
-        if (n === undefined || n.startsWith('unsafe:') || !text(n)) return false;
+        if (n === undefined || n.startsWith('unsafe:') || !keyText(n)) return false;
         tokens.push('n', n);
       } else if (isOpaque(v)) {
         const type = fixtureType(v)!; // Конструктор Opaque всегда регистрирует тип.
-        if (!text(v.$opaque) || !text(type)) return false;
+        if (!keyText(v.$opaque) || !keyText(type)) return false;
         tokens.push('o', JSON.stringify([type, v.$opaque]));
       } else if (typeof v === 'string') {
-        if (!text(v)) return false;
+        if (!keyText(v)) return false;
         tokens.push(JSON.stringify(v));
       } else if (v === null || typeof v === 'boolean') tokens.push(String(v));
       else if (Array.isArray(v)) {
@@ -113,7 +116,11 @@ export function budget() {
         tokens.push(']');
       } else if (record(v)) {
         const fields = Object.keys(v);
-        if (fields.length > left || !fields.every(text)) return false;
+        if (fields.length > left) {
+          skipped = true;
+          return false;
+        }
+        if (!fields.every(keyText)) return false;
         tokens.push('{');
         for (const field of options?.preserveOrder ? fields : fields.sort()) {
           tokens.push(JSON.stringify(field), ':');
@@ -136,5 +143,6 @@ export function budget() {
     return x === unknown || y === unknown ? unknown : x === y;
   }
   const fits = (x: unknown): x is FixtureValue => !!size(x);
-  return { unknown, missing, blocked, spend, key, equal, fits, exhausted: () => left < 0 } as const;
+  return { unknown, missing, blocked, spend, key, equal, fits, exhausted: () => left < 0,
+    limited: () => skipped || left < 0, used: () => skipped || left < 0 ? work : work - left } as const;
 }

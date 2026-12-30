@@ -31,12 +31,14 @@ node tools/validators/validate.mjs --root . --check links
 | Загрузить [набор проверок](../../docs/inputs.md) | `--suite PATH` относительно корня проекта или абсолютный путь |
 | Выбрать проверку верхнего уровня | `--check NAME`. Повторите для нескольких проверок |
 | Выбрать только [этап контрактов](../../docs/contracts/cli/stages.md) | `--stage NAME` |
+| [Проверить одну область контрактов](../../docs/contracts/cli/focus.md) | `--operation`, `--state`, `--outcome` или `--rule` |
 | Задать пути или маски от корня проекта | `--entry PATTERN` для входов, `--feature PATTERN` для сценариев |
 | Отключить часть [проверок](../../docs/contracts/cli/skips.md) | Повторяемый `--skip NAME`. Список даёт `--list-skips` |
 | Усилить выбранные контракты | `--strong` |
 | Проверить обязательства операций на отдельном этапе | `--require-formalization` |
 | Выполнить обычный анализ без Gherkin | `--spec-only` |
 | Ограничить [время](../../docs/timeouts.md) | `--timeout NAME=SECONDS` |
+| Настроить [вычислительные лимиты](../../docs/contracts/cli/limits.md) | Повторяемый `--limit NAME=INTEGER` для разных имён |
 | Получить справку | `--help`, `--list`, `--list-stages`, `--list-skips` или `--vocabulary` |
 
 [Выбор проверок с набором и кешем](../../docs/contracts/cli/validator.md)

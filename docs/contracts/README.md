@@ -42,6 +42,7 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage a
 ## Запуск и автоматизация
 
 - [Команды](cli/README.md), [этапы проверки](cli/stages.md), [строгая проверка](cli/strong.md) и [отключения](cli/skips.md).
+- [Точечная проверка](cli/focus.md), [анализ исхода из состояния](cli/focus-outcomes.md) и [вычислительные лимиты](cli/limits.md).
 - [Общий валидатор](cli/validator.md), [набор JSON](cli/suite.md) и [API Node.js](cli/api.md).
 - [Заключение и сводка проверки](cli/summary.md), [отчёт и пороги](cli/report.md), [подготовка модели](cli/cache.md) и [тайм-ауты](cli/timeouts.md).
 

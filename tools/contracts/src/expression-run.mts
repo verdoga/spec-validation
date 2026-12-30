@@ -248,6 +248,11 @@ function evaluateChecked(expr: unknown, context: EvaluationContext, observed: Ev
   return !meter.fits(value) || meter.exhausted() ? unknown : value;
 }
 
+// Условие уже проверено analyzeCondition со схемой вызывающего контекста.
+export function evaluateCheckedCondition(expr: unknown) {
+  return evaluateChecked(expr, {}, undefined, true);
+}
+
 // Для повторных вычислений внутри одного анализа. У каждого вычисления
 // своя область переменных и свой бюджет, общая только проверенная форма.
 export function prepareCondition(expr: unknown) {

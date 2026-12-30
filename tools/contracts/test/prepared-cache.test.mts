@@ -9,8 +9,10 @@ import { fileURLToPath } from "node:url";
 import { MultiDirectedGraph } from "graphology";
 import { analyzeSpec } from "../src/analysis.mjs";
 import { compileSpec } from "../src/compiler.mjs";
+import { normalizeLimits, withComputeLimits } from "../src/compute-limits.mjs";
 import { InputError } from "../src/pipeline-options.mjs";
-import { assertAvailable, clearPrepared, discardTemporary, fingerprint, readPrepared, writePrepared } from "../src/prepared-cache.mjs";
+import { assertAvailable, clearPrepared, discardTemporary, fingerprint, readPrepared, readPreparedModel, writePrepared }
+  from "../src/prepared-cache.mjs";
 
 const entries = ["main.tsp"];
 
@@ -42,6 +44,7 @@ test("Кеш сохраняет IR и упорядоченные мультиг�
     await writePrepared(file, prepared);
     assert.equal((await lstat(file)).mode & 0o777, 0o600);
     const loaded = await readPrepared(file, {root, entries});
+    assert.ok("analysis" in loaded);
     assert.deepEqual(loaded.ir, {...ir, structural:loaded.ir.structural});
     assert.deepEqual(loaded.analysis, {...analysis, data:loaded.analysis.data, behavior:loaded.analysis.behavior});
     for (const [key, graph] of Object.entries({structural, data, behavior})) {
@@ -52,6 +55,101 @@ test("Кеш сохраняет IR и упорядоченные мультиг�
     await clearPrepared(file, {root});
     await assert.rejects(lstat(file), {code:"ENOENT"});
   }
+});
+
+test("Кеш компиляции восстанавливает полный структурный граф для нового анализа", async t => {
+  const {root, file} = await project(t, "model Item {value: string;} op load(): Item;");
+  const ir = await compileSpec({root, entries, prepare:file});
+  await writePrepared(file, {root, entries, fingerprint:await fingerprint(root, entries), ir});
+  const body = await readFile(file, "utf8");
+  for (const name of ["usage", "analysis", "protocols", "data", "behavior"]) {
+    assert.ok(!body.includes('["' + name + '"'));
+  }
+  const limits = normalizeLimits({"condition-work":20});
+  const loaded = await readPrepared(file, {root, entries, graphs:[], limits});
+  assert.ok(!("analysis" in loaded));
+  assert.deepEqual(loaded.ir.structural.export(), ir.structural.export());
+  assert.deepEqual(loaded.ir, {...ir, structural:loaded.ir.structural});
+  assert.deepEqual(withComputeLimits(limits, () => analyzeSpec(loaded.ir).metrics),
+    withComputeLimits(limits, () => analyzeSpec(ir).metrics));
+  await clearPrepared(file, {root});
+});
+
+test("Полный кеш переиспользует статический анализ при совпадении лимитов и отдаёт IR при повторной проверке", async t => {
+  const opts = await project(t, `import "@spec-validation/contracts";
+@Spec.requires(#{gt: #[#{path: "arg.value"}, 0]})
+op run(value: int32): void;
+`);
+  const prepared = await compile(opts), {ir} = prepared;
+  const limits = normalizeLimits({"condition-work":1000});
+  const analysis = withComputeLimits(limits, () => analyzeSpec(ir));
+  assert.ok(analysis.usage?.["condition-work"].total);
+  await assert.rejects(writePrepared(opts.file, {...prepared, analysis, limits:{"condition-work":1}}),
+    /Лимиты кеша отличаются/);
+  await assert.rejects(lstat(opts.file), {code:"ENOENT"});
+  await writePrepared(opts.file, {...prepared, analysis});
+  const selected = await readPrepared(opts.file, {...opts, graphs:["behavior"], limits});
+  assert.ok("analysis" in selected);
+  assert.deepEqual(selected.analysis.usage, analysis.usage);
+  assert.deepEqual(selected.analysis.behavior?.export(), analysis.behavior.export());
+  assert.equal(selected.analysis.data, undefined);
+  assert.equal(selected.ir.structural, undefined);
+
+  for (const request of [{limits, recheck:true}, {limits:{"condition-work":1}}, {}]) {
+    const loaded = await readPrepared(opts.file, {...opts, graphs:[], ...request});
+    assert.ok(!("analysis" in loaded));
+    assert.deepEqual(loaded.ir.structural.export(), ir.structural.export());
+    assert.deepEqual(loaded.ir, {...ir, structural:loaded.ir.structural});
+  }
+  const bytes = await readFile(opts.file);
+  const offset = bytes.indexOf('["usage",');
+  assert.ok(offset > 0);
+  bytes[offset + 2] ^= 1;
+  await writeFile(opts.file, bytes);
+  await assert.rejects(readPrepared(opts.file, {...opts, recheck:true}), InputError);
+  await assert.rejects(readPreparedModel(opts.file, opts), InputError);
+});
+
+test("Чтение IR для фокуса не материализует графы обоих форматов кеша", async t => {
+  const opts = await project(t, "model Item {value: string;} op load(): Item;");
+  const prepared = await compile(opts), {structural, ...expected} = prepared.ir;
+  assert.ok(structural.order);
+  for (const analysis of [undefined, prepared.analysis]) {
+    await writePrepared(opts.file, {...prepared, analysis});
+    const mock = t.mock.method(MultiDirectedGraph.prototype, "addNode", () => assert.fail("граф не нужен"));
+    try {
+      const ir = await readPreparedModel(opts.file, opts);
+      assert.deepEqual(ir, expected);
+    } finally {
+      mock.mock.restore();
+    }
+    await clearPrepared(opts.file, opts);
+  }
+});
+
+test("Ошибочная компиляция и анализ с фокусом не сохраняются", async t => {
+  const opts = await project(t, "op run(): UnknownType;");
+  const ir = await compileSpec({root:opts.root, entries, prepare:opts.file});
+  assert.ok(ir.diagnostics.some(item => item.severity === "error"));
+  await assert.rejects(writePrepared(opts.file, {...opts, fingerprint:await fingerprint(opts.root, entries), ir}), InputError);
+  await writeFile(join(opts.root, entries[0]), "op run(): void;");
+  const prepared = await compile(opts), analysis = analyzeSpec(prepared.ir, {operation:"run"});
+  assert.ok(analysis.focus?.partial);
+  await assert.rejects(writePrepared(opts.file, {...prepared, analysis}), InputError);
+  assert.deepEqual(await readdir(opts.dir), ["project"]);
+});
+
+test("Кеш предыдущей версии можно удалить после проверки владельца и суммы", async t => {
+  const opts = await project(t);
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  const header = "@spec-validation/contracts/prepared " + hash(opts.root) + " 0003 " + hash("") + "\n";
+  const section = "[]\n";
+  const index = Array.from({length:4}, (_, i) => String(header.length + (i + 1) * section.length).padStart(16, "0")).join("");
+  const payload = header + section.repeat(4) + index + "\n";
+  await writeFile(opts.file, payload + hash(payload) + "\n");
+  await assert.rejects(readPrepared(opts.file, opts), stale);
+  await clearPrepared(opts.file, opts);
+  await assert.rejects(lstat(opts.file), {code:"ENOENT"});
 });
 
 test("Точки входа и все .tsp учитываются по содержимому, сценарии остаются независимыми", async t => {
@@ -179,11 +277,13 @@ test("Чтение пропускает незапрошенные графы и
   const mock = t.mock.method(MultiDirectedGraph.prototype, "addNode", () => assert.fail("граф не нужен"));
   const onlyModel = await readPrepared(opts.file, {...opts, graphs:[]});
   mock.mock.restore();
+  assert.ok("analysis" in onlyModel);
   assert.deepEqual(onlyModel.ir.types, prepared.ir.types);
-  assert.deepEqual(onlyModel.analysis, {metrics:prepared.analysis.metrics, diagnostics:[]});
+  assert.deepEqual(onlyModel.analysis, {metrics:prepared.analysis.metrics, diagnostics:[], usage:prepared.analysis.usage});
   assert.equal(onlyModel.ir.structural, undefined);
   assert.equal(JSON.stringify(onlyModel.analysis.metrics), JSON.stringify(prepared.analysis.metrics));
   const selected = await readPrepared(opts.file, {...opts, graphs:["data"]});
+  assert.ok("analysis" in selected);
   assert.equal(selected.ir.structural, undefined);
   assert.equal(selected.analysis.behavior, undefined);
   assert.deepEqual(selected.analysis.data.export(), prepared.analysis.data.export());

@@ -50,6 +50,39 @@ test("Некорректная схема останавливает чтени�
   await assert.rejects(load(path), /suite\.json[\s\S]*contracts/);
 });
 
+test("Набор принимает частичные вычислительные лимиты и отклоняет селекторы", async t => {
+  const { path, write } = fixture(t);
+  const limits = { "condition-nodes": 16384, "condition-depth": 1, "outcome-work": 1000000 };
+  write({ contracts: { stage: "check", limits } });
+  assert.deepEqual((await load(path)).contracts?.limits, limits);
+  for (const invalid of [null, [], {}, { typo: 10 }, { "condition-nodes": 0 }, { "condition-depth": 129 },
+    { "outcome-work": 2.5 }, { "condition-work": "9" }]) {
+    write({ contracts: { limits: invalid } });
+    await assert.rejects(load(path), /suite\.json[\s\S]*limits/);
+  }
+  write({ contracts: { stage: "gherkin", limits } });
+  await assert.rejects(load(path), /suite\.json[\s\S]*contracts\/limits/);
+  for (const name of ["operation", "state", "outcome", "rule", "focus"]) {
+    write({ contracts: { [name]: "Service.send" } });
+    await assert.rejects(load(path), /suite\.json[\s\S]*additional properties/);
+  }
+  writeFileSync(path, '{"version":1,"contracts":{"limits":{"condition-work":8,"condition-work":9}}}');
+  await assert.rejects(load(path), /Повтор ключа JSON — condition-work/);
+});
+
+test("Compile и structural в наборе принимают лимиты при обязательной формализации", async t => {
+  const { path, write } = fixture(t);
+  const limits = { "condition-work": 1 };
+  for (const stage of ["compile", "structural"]) {
+    for (const requireFormalization of [undefined, false]) {
+      write({ contracts: { stage, requireFormalization, limits } });
+      await assert.rejects(load(path), /suite\.json[\s\S]*contracts\/limits/);
+    }
+    write({ contracts: { stage, requireFormalization: true, limits } });
+    assert.deepEqual((await load(path)).contracts?.limits, limits);
+  }
+});
+
 test("Запрещены выход за каталог набора и внешние символические ссылки", async t => {
   const { path, dir, root, write } = fixture(t);
   const outside = join(root, "outside.json");

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { maxLimits } from "@spec-validation/contracts/src/compute-limits.mjs";
 import {
   CHECKS, CliSyntaxError, formatOf, help, list, listSkips, parse, plan, type Config,
 } from "../spec_validation/plan.mjs";
@@ -23,6 +24,8 @@ test("Справка, списки и словарь доступны без к�
   assert.ok(parse(["--help"]).help);
   assert.match(help(), /--timeout NAME=SECONDS/);
   assert.match(help(), /--exploration-budget N/);
+  assert.match(help(), /--operation NAME/);
+  assert.match(help(), /--limit NAME=INTEGER/);
   assert.deepEqual(JSON.parse(list("json")), CHECKS);
   assert.equal(list("text").split("\n").length, 4);
   assert.ok(parse(["--list"]).list);
@@ -76,7 +79,8 @@ test("Кеш и одиночные параметры проверяются д�
   assert.equal(parse(roots).root, "b");
   assert.throws(() => parse([...roots, "--prepared=x"]), /--root/);
   assert.throws(() => parse(["--prepare=x", "--prepared=y"]), /только один из/);
-  for (const key of ["stage", "prepare", "prepared", "clear-cache", "depth", "exploration-budget", "mutation-budget"]) {
+  for (const key of ["stage", "prepare", "prepared", "clear-cache", "operation", "state", "outcome", "rule",
+    "depth", "exploration-budget", "mutation-budget"]) {
     assert.throws(() => parse([`--${key}=1`, `--${key}=2`]), /только один раз/);
   }
   for (const key of ["--list", "--check=links", "--suite=x", "--graphs", "--entry=x", "--stage=check"]) {
@@ -84,11 +88,75 @@ test("Кеш и одиночные параметры проверяются д�
   }
   assert.deepEqual(select(["--clear-cache=x", "--timeout=cache=0"]), [["contracts", { clearCache: "x" }]]);
   assert.throws(() => parse(["--prepare=x", "--stage=all"]), /--prepare/);
+  assert.throws(() => parse(["--prepare=x", "--stage=compile", "--require-formalization"]), /--require-formalization/);
   assert.throws(() => parse(["--strong", "--stage=check"]), /--strong/);
   assert.throws(() => parse(["--stage=all", "--check=links"]), /--check contracts/);
   assert.throws(() => parse([...suite, "--entry=x.tsp"]), /--entry/);
   assert.throws(() => select(["--stage=strong", "--spec-only"]), /--spec-only/);
   assert.throws(() => select([...suite, "--strong", "--feature=x"], { contracts: {} }), /--feature/);
+});
+
+test("Точечная проверка изолирует контракты и сохраняет точки входа и лимиты набора", () => {
+  const config: Config = {
+    links: true, typespec: { entries: ["serv*.tsp"] },
+    contracts: {
+      stage: "all", requireFormalization: true, graphs: true, targets: ["Before"],
+      features: ["*.feature"], limits: { "condition-depth": 50, "outcome-work": 90 },
+    },
+  };
+  const before = structuredClone(config);
+  assert.deepEqual(select([...suite, "--prepared=cache", "--operation=Service.send", "--state=Service.Phase.Start",
+    "--outcome=void", "--limit=condition-depth=80", "--limit", "condition-work=200000"], config), [["contracts", {
+    stage: "check", prepared: "cache", entries: ["serv*.tsp"],
+    operation: "Service.send", state: "Service.Phase.Start", outcome: "void",
+    limits: { "condition-depth": 80, "outcome-work": 90, "condition-work": 200000 },
+    overrides: ["stage", "requireFormalization", "graphs", "targets", "features", "limits.condition-depth"],
+  }]]);
+  assert.deepEqual(select(["--operation=Service.send", "--rule=rule-id"]), [["contracts", {
+    stage: "check", operation: "Service.send", rule: "rule-id",
+  }]]);
+  assert.deepEqual(select(["--rule=rule-id"]), [["contracts", { stage: "check", rule: "rule-id" }]]);
+  assert.deepEqual(config, before);
+  for (const conflict of ["--strong", "--stage=all", "--require-formalization", "--graphs", "--prepare=x",
+    "--check=links", "--skip=strong"]) {
+    assert.throws(() => parse(["--operation=Service.send", conflict]), /--stage|--check|--skip|check/);
+  }
+});
+
+test("Границы вычислительных лимитов CLI и схемы совпадают с ядром", () => {
+  const limits = schema.properties.contracts.properties.limits;
+  assert.deepEqual(Object.fromEntries(Object.entries(limits.properties).map(([name, entry]) => [name, entry.maximum])), maxLimits);
+  assert.ok(Object.values(limits.properties).every(entry => entry.minimum === 1 && entry.type === "integer"));
+  for (const [name, value] of Object.entries(maxLimits)) {
+    assert.deepEqual(parse([`--limit=${name}=${value}`]).limits, { [name]: value });
+    assert.throws(() => parse([`--limit=${name}=${value + 1}`]));
+  }
+  for (const raw of ["unknown=1", "condition-depth", "condition-depth=0", "condition-depth=-1", "condition-depth=1.5",
+    "condition-work=1e3", "outcome-work=+1", "outcome-work=1 ", "outcome-work=1\n", "__proto__=1"]) {
+    assert.throws(() => parse(["--limit", raw]), /лимит|--limit/i);
+  }
+  assert.throws(() => parse(["--limit=condition-depth=1", "--limit=condition-depth=2"]), /повтор/i);
+  assert.throws(() => select(["--check=links", "--limit=condition-depth=4"]), /contracts/);
+});
+
+test("Подготовка на compile снимает унаследованные параметры статической проверки", () => {
+  const config: Config = { contracts: {
+    stage: "strong", strong: true, requireFormalization: true, entries: ["main.tsp"],
+    graphs: true, limits: { "condition-depth": 80 },
+  } };
+  assert.deepEqual(select([...suite, "--stage=compile", "--prepare=x"], config), [["contracts", {
+    stage: "compile", entries: ["main.tsp"], prepare: "x",
+    overrides: ["stage", "strong", "requireFormalization", "graphs", "limits.condition-depth"],
+  }]]);
+  assert.deepEqual(select([...suite, "--stage=compile", "--prepare=x", "--graphs", "--limit=condition-nodes=4096"], config),
+    [["contracts", {
+      stage: "compile", entries: ["main.tsp"], prepare: "x", graphs: true, limits: { "condition-nodes": 4096 },
+      overrides: ["stage", "strong", "requireFormalization", "limits.condition-depth"],
+    }]]);
+  assert.deepEqual(select([...suite, "--prepare=x"], config), [["contracts", {
+    stage: "check", entries: ["main.tsp"], prepare: "x", requireFormalization: true, graphs: true,
+    limits: { "condition-depth": 80 }, overrides: ["stage", "strong"],
+  }]]);
 });
 
 test("Порядок явных проверок, маски и смешанные точки входа", () => {

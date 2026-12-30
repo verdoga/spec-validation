@@ -6,9 +6,14 @@ import test, { type TestContext } from 'node:test';
 import { analyzeSpec } from '../src/analysis.mjs';
 import { compileSpec } from '../src/compiler.mjs';
 import { analyzeCompleteness } from '../src/completeness.mjs';
+import { maxLimits, measureComputation, normalizeLimits, withComputeLimits } from '../src/compute-limits.mjs';
 import { parseFeature } from '../src/gherkin.mjs';
+import type { Diagnostic, Rule } from '../src/model.mjs';
+import { boundedOutcomeTypeTests, checkOutcomeConditions } from '../src/outcome-conditions.mjs';
 import { topology } from '../src/termination.mjs';
 import { simulate } from '../src/trace.mjs';
+import { outcomeCheck, requiredStates } from '../src/transition-outcomes.mjs';
+import { typeIndex } from '../src/trace-types.mjs';
 
 const base = `import "@spec-validation/contracts";
 using Spec;
@@ -266,4 +271,230 @@ test('Ссылка на поле результата может сохрани�
       And parent is Service.Entry = $child.data`);
   assert.deepEqual(diagnostics, []);
   assert.equal(simulate(ir, scenarios[0]).scenario.status, 'passed');
+});
+
+const from = 'Service.Phase.Pending', to = 'Service.Phase.Ready';
+const outcomeRule = (id: string, kind: string, ...args: unknown[]): Rule => ({ id, kind, args,
+  owner: 'run', source: { file: 'main.tsp', line: 1, column: 1 } });
+
+function checkOutcomeGroup(returns: string[], options: {
+  annotations?: Rule[]; declarations?: Rule[]; edges?: Rule[]; invalid?: Rule[]; selected?: string;
+  limits?: Record<string, number>;
+} = {}) {
+  const { annotations = [], declarations = [], edges = [], invalid = [], selected, limits } = options;
+  const operation = { id: 'run', parameters: [], returns };
+  const assess = outcomeCheck(typeIndex({ operations: [operation], types: [], rules: [] }), () => false);
+  const diagnostics: Diagnostic[] = [];
+  const { value, usage } = withComputeLimits(normalizeLimits(limits), () => measureComputation(() => assess({
+    operation, state: from, states: [from, to], anchor: edges[0] ?? annotations[0] ?? declarations[0] ?? invalid[0], applicable: true,
+    outcome: selected, annotations, declarations, transitions: edges, declaredTransitions: edges, invalid, contradictory: [],
+    report: (rule, code, message, severity = 'error', details) => diagnostics.push({ code, message, severity, rule: rule.id, ...details }),
+  })));
+  return { ...value, diagnostics, work: usage['outcome-work'] };
+}
+
+const resultIs = (value: number | boolean) => ({ eq: [{ path: 'result' }, value] });
+const largeCondition = { and: Array.from({ length: 600 }, () => true) };
+
+test('Предел одного исхода сохраняет выводы, конфликты и счётчики соседних исходов', () => {
+  const common = outcomeRule('availability', 'ensures', { if: [resultIs(0), largeCondition,
+    { if: [resultIs(5), largeCondition, { not: resultIs(1) }] }] });
+  const expected = outcomeRule('expected-key', 'ensures', { implies: [resultIs(4), { eq: [{ path: 'arg.key' }, 1] }] });
+  const covered = outcomeRule('covered', 'transition', from, from, '0');
+  const conflict = outcomeRule('conflicting-edge', 'transition', from, from, '4', {}, { eq: [{ path: 'arg.key' }, 2] });
+  const allowed = outcomeRule('declaration', 'outcome', from, '2', 'allowed');
+  const { rows, diagnostics, work } = checkOutcomeGroup(['0', '1', '2', '3', '4', '5'], {
+    annotations: [common, expected], declarations: [allowed], edges: [covered, conflict], limits: { 'outcome-work': 400 },
+  });
+  assert.deepEqual(rows.map(row => [row.outcome, row.status, row.reason, row.transition]), [
+    ['0', 'unknown', 'limit', 'covered'], ['1', 'forbidden', 'contract-excludes-outcome', undefined],
+    ['2', 'allowed', 'declared-allowed', undefined], ['3', 'unknown', 'no-proof', undefined],
+    ['4', 'contradiction', 'conflicting-outcome', undefined], ['5', 'unknown', 'limit', undefined],
+  ]);
+  assert.deepEqual(rows[1].rules, ['availability']);
+  assert.deepEqual(diagnostics.filter(d => d.code === 'transition.outcome-conflict').map(d => d.value), ['4']);
+  assert.deepEqual(diagnostics.find(d => d.code === 'transition.missing')?.transitionMissing,
+    { total: 4, allowed: 1, unknown: 1, limited: 1 });
+  assert.deepEqual(diagnostics.filter(d => d.code === 'transition.outcome-limit').map(d => [d.value, d.limit]), [['0', 400]]);
+  assert.equal(work.hits, 2);
+  assert.equal(work.expensive.length, 6);
+});
+
+test('Один бюджет учитывает допустимость и дуги, сохраняя установленный конфликт', () => {
+  const before = outcomeRule('require', 'requires', { eq: [{ path: 'arg.key' }, 1] });
+  const good = outcomeRule('good', 'transition', from, from, '0');
+  const rejected = outcomeRule('rejected', 'transition', from, from, '0', {}, { eq: [{ path: 'arg.key' }, 0] });
+  const expensive = outcomeRule('expensive', 'transition', from, from, '0', {}, largeCondition);
+  const baseline = checkOutcomeGroup(['0'], { annotations: [before], edges: [good, rejected] });
+  const { rows, diagnostics, work } = checkOutcomeGroup(['0'], {
+    annotations: [before], edges: [good, rejected, expensive], limits: { 'outcome-work': baseline.work.total + 1 },
+  });
+  assert.deepEqual(rows.map(row => [row.status, row.reason, row.transition, row.rules]),
+    [['contradiction', 'conflicting-outcome', 'good', ['require', 'rejected']]]);
+  assert.deepEqual(diagnostics.map(d => [d.code, d.rule]), [
+    ['transition.outcome-conflict', 'rejected'], ['transition.outcome-limit', 'expensive'],
+  ]);
+  assert.equal(work.hits, 1);
+  assert.equal(work.total, baseline.work.total + 1);
+});
+
+test('Точечный вывод включает покрытый исход и вычисляет только нужные альтернативы', () => {
+  const wide = Array.from({ length: 257 }, (_, i) => String(i));
+  const annotation = outcomeRule('only-one', 'ensures', resultIs(1));
+  const edge = outcomeRule('edge', 'transition', from, from, '1');
+  const compact = checkOutcomeGroup(wide, { annotations: [annotation], edges: [edge], selected: '1' });
+  assert.deepEqual(compact.rows.map(row => [row.outcome, row.reason, row.transition]), [['1', 'no-proof', 'edge']]);
+  assert.deepEqual(compact.diagnostics, []);
+  assert.deepEqual(compact.work.expensive.map(entry => entry.outcome), ['1']);
+
+  const excluded = checkOutcomeGroup(['0', '1', '2'], { annotations: [annotation], selected: '0' });
+  assert.deepEqual(excluded.rows.map(row => [row.outcome, row.status]), [['0', 'forbidden']]);
+  assert.deepEqual(excluded.diagnostics, []);
+  assert.deepEqual(excluded.work.expensive.map(entry => entry.outcome).sort(), ['0', '1']);
+
+  const conditional = outcomeRule('conditional', 'ensures', { if: [resultIs(1), largeCondition, false] });
+  const partial = checkOutcomeGroup(['0', '1', '2'], { annotations: [conditional], selected: '0', limits: { 'outcome-work': 100 } });
+  assert.deepEqual(partial.rows.map(row => [row.outcome, row.status]), [['0', 'forbidden']]);
+  assert.deepEqual(partial.diagnostics.map(d => [d.code, d.value]), [['transition.outcome-limit', '0']]);
+  assert.match(partial.diagnostics[0].message, /исхода 1/);
+});
+
+test('Компактный подсчёт сохраняет явный запрет и выявляет исключение всей сигнатуры', () => {
+  const wide = Array.from({ length: 257 }, (_, i) => String(i));
+  const annotation = outcomeRule('annotation', 'ensures', true);
+  const declaration = (outcome: string) => outcomeRule('forbid-' + outcome, 'outcome', from, outcome, 'forbidden');
+  const mixed = checkOutcomeGroup(wide, { annotations: [annotation], declarations: [declaration('0')] });
+  assert.equal(mixed.rows.find(row => row.outcome === '0')?.reason, 'declared-forbidden');
+  assert.deepEqual(mixed.diagnostics.find(d => d.code === 'transition.missing')?.transitionMissing,
+    { total: 256, allowed: 0, unknown: 0, limited: 256 });
+  assert.equal(mixed.work.total, 0);
+  const all = checkOutcomeGroup(wide, { declarations: wide.map(declaration) });
+  assert.ok(all.rows.every(row => row.reason === 'inconsistent-contract'));
+  assert.deepEqual(all.diagnostics.filter(d => d.code === 'transition.outcome-conflict').map(d => d.reason), ['inconsistent-contract']);
+  assert.equal(all.diagnostics[0].rules?.length, wide.length);
+});
+
+test('Лимит исходного условия не применяется повторно после подстановки значения', () => {
+  const annotation = outcomeRule('must-return-true', 'ensures', resultIs(true));
+  const { rows, diagnostics } = checkOutcomeGroup(['true', 'false'], {
+    annotations: [annotation], selected: 'false', limits: { 'condition-nodes': 4, 'condition-depth': 1 },
+  });
+  assert.deepEqual(rows.map(row => [row.outcome, row.reason]), [['false', 'contract-excludes-outcome']]);
+  assert.deepEqual(diagnostics, []);
+});
+
+test('Глубокая охрана сохраняет предупреждение при объявленном переходе', () => {
+  let guard: unknown = { path: 'arg.key' };
+  for (let i = 0; i < 100; i++) guard = { not: guard };
+  const deep = outcomeRule('deep', 'transition', from, from, '0', {}, guard);
+  const simple = outcomeRule('simple', 'transition', from, from, '1');
+  const { rows, diagnostics, work } = checkOutcomeGroup(['0', '1'], { edges: [deep, simple] });
+  assert.deepEqual(rows.map(row => [row.outcome, row.reason, row.transition]), [['0', 'limit', 'deep']]);
+  assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.value]), [['transition.outcome-limit', 'deep', '0']]);
+  assert.match(diagnostics[0].message, /глубина условий/);
+  assert.equal(work.hits, 1);
+});
+
+test('Поиск проходит более 140 решений и останавливается по бюджету работы', () => {
+  const wide = outcomeRule('wide', 'ensures', { and: Array.from({ length: 150 }, (_, i) => ({
+    or: [{ path: 'arg.first' + i }, { path: 'arg.second' + i }],
+  })) });
+  const edge = outcomeRule('edge', 'transition', from, from, '0');
+  const options = { annotations: [wide], edges: [edge], selected: '0' };
+  const full = checkOutcomeGroup(['0'], options);
+  assert.deepEqual(full.rows.map(row => [row.status, row.reason, row.transition]), [['unknown', 'no-proof', 'edge']]);
+  assert.deepEqual(full.diagnostics, []);
+  assert.equal(full.work.hits, 0);
+
+  const limited = checkOutcomeGroup(['0'], { ...options, limits: { 'outcome-work': 3_000 } });
+  assert.deepEqual(limited.rows.map(row => [row.status, row.reason, row.transition]), [['unknown', 'limit', 'edge']]);
+  assert.deepEqual(limited.diagnostics.map(d => [d.code, d.limit]), [['transition.outcome-limit', 3_000]]);
+  assert.match(limited.diagnostics[0].message, /число шагов/);
+  assert.equal(limited.work.hits, 1);
+});
+
+function solveConditions(before: Rule[], after: Rule[], limit = 50_000) {
+  const testResult = boundedOutcomeTypeTests(typeIndex({ operations: [], types: [], rules: [] }));
+  let used = 0;
+  const answer = checkOutcomeConditions({ protocol: 'Service.Phase', from, to, outcome: '0', before, after },
+    () => true, testResult, (count = 1) => {
+      if (used + count > limit) return false;
+      used += count;
+      return true;
+    });
+  return { answer, used };
+}
+
+test('Откат восстанавливает условия и объединяет основания обеих ветвей', () => {
+  const path = (name: string) => ({ path: 'arg.' + name });
+  const forced = outcomeRule('forced', 'requires', { not: path('flag') });
+  const first = outcomeRule('first', 'ensures', { or: [path('a'), path('b')] });
+  const positive = outcomeRule('positive', 'ensures', { or: [{ not: path('a') }, path('flag')] });
+  const negative = outcomeRule('negative', 'ensures', { or: [{ not: path('b') }, path('flag')] });
+  assert.deepEqual(solveConditions([forced], [first, positive]).answer, { status: 'possible' });
+  const after = [first, positive, negative];
+  const full = solveConditions([forced], after);
+  assert.equal(full.answer.status, 'impossible');
+  assert.deepEqual([...full.answer.rules].map(rule => rule.id), ['first', 'forced', 'negative', 'positive']);
+  assert.deepEqual(solveConditions([forced], after, full.used - 1).answer, { status: 'limit', reason: 'work' });
+});
+
+function deepBindings(initial: unknown, wrap: (value: unknown) => unknown, body: (value: unknown) => unknown) {
+  // Глубина AST ограничена, но после подстановки разворачиваются 4465 обёрток.
+  let expression = body({ path: 'v93' });
+  for (let i = 93; i >= 0; i--) {
+    let binding = i ? { path: 'v' + (i - 1) } : initial;
+    for (let j = 0; j < 94 - i; j++) binding = wrap(binding);
+    expression = { let: ['v' + i, binding, expression] };
+  }
+  return expression;
+}
+
+test('Глубокая формула после подстановки let вычисляется в пределах бюджета', () => {
+  const a = { path: 'arg.a' }, b = { path: 'arg.b' };
+  const falseA = outcomeRule('false-a', 'requires', { not: a });
+  const trueB = outcomeRule('true-b', 'requires', b);
+  const deep = outcomeRule('deep-formula', 'requires', deepBindings(a, value => ({ xor: [value, b] }),
+    value => ({ not: value })));
+  const before = [falseA, trueB, deep];
+  const { answer } = solveConditions(before, [], maxLimits['outcome-work']);
+  assert.equal(answer.status, 'impossible');
+  assert.deepEqual(answer.rules, new Set(before));
+  assert.deepEqual(solveConditions(before, [], 40_000).answer, { status: 'limit', reason: 'work' });
+});
+
+test('Глубокий массив после подстановки let учитывается в бюджете', () => {
+  const deep = outcomeRule('deep-array', 'requires', deepBindings(0, value => [value], value => ({ eq: [value, []] })));
+  assert.deepEqual(solveConditions([deep], [], maxLimits['outcome-work']).answer, { status: 'possible' });
+  assert.deepEqual(solveConditions([deep], [], 11_000).answer, { status: 'limit', reason: 'work' });
+});
+
+test('Выбор исходного состояния ограничен размером графа предусловия', () => {
+  const cyclic: { and: unknown[] } = { and: [] };
+  cyclic.and.push(cyclic, { inState: from });
+  assert.deepEqual(requiredStates(outcomeRule('cyclic', 'requires', cyclic)), [from]);
+
+  let shared: unknown = { eq: [{ old: 'Service.Phase' }, 'Ready'] };
+  for (let i = 0; i < 30; i++) shared = { and: [shared, shared] };
+  assert.deepEqual(requiredStates(outcomeRule('shared', 'requires', shared)), [to]);
+});
+
+test('Ошибочные условия представлены одной ссылкой на исход и полным списком в диагностике', () => {
+  const invalid = Array.from({ length: 300 }, (_, i) => outcomeRule('invalid-' + i, 'ensures', {}));
+  const edge = outcomeRule('edge', 'transition', from, from, '1');
+  const policy = outcomeRule('policy', 'outcome', from, '0', 'allowed');
+  for (const [size, declarations] of [[4, [policy]], [257, [policy]], [257, []]] as const) {
+    const outcomes = Array.from({ length: size }, (_, i) => String(i));
+    const { rows, diagnostics, work } = checkOutcomeGroup(outcomes, { edges: [edge], declarations: [...declarations], invalid });
+    assert.ok(rows.length);
+    for (const row of rows) {
+      assert.equal(row.status, 'unknown');
+      assert.equal(row.reason, 'invalid-condition');
+      assert.deepEqual(row.rules, ['invalid-0']);
+    }
+    const missing = diagnostics.find(d => d.code === 'transition.missing');
+    assert.deepEqual(missing?.rules, invalid.map(rule => rule.id));
+    assert.deepEqual(missing?.transitionMissing, { total: size - 1, allowed: 0, unknown: 0, limited: 0 });
+    assert.equal(work.total, 0);
+  }
 });

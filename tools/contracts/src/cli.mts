@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
-import { InputError, runValidation, mutationKinds, vocabulary } from "./index.mjs";
+import { InputError, runValidation, mutationKinds, parseComputeLimits, vocabulary } from "./index.mjs";
 import { renderReport } from "./cli-report.mjs";
 import { parseTimeouts, phaseLimits, runTimed, timeoutPhases } from "./timeouts.mjs";
 
@@ -17,9 +17,12 @@ const help = `spec-contracts --root DIR [--prepared FILE] [--stage STAGE | --str
                [--entry PATTERN] [--feature PATTERN | --spec-only]
                [--require-formalization] [--target NAME] [--depth N] [--exploration-budget N]
                [--mutation-kind KIND] [--mutation-budget N]
-               [--threshold METRIC=PERCENT] [--timeout NAME=SECONDS] [--graphs] [--format text|json]
-spec-contracts --root DIR --prepare FILE [--entry PATTERN] [--stage check] [--require-formalization]
-               [--timeout NAME=SECONDS] [--graphs] [--format text|json]
+               [--threshold METRIC=PERCENT] [--limit NAME=INTEGER] [--timeout NAME=SECONDS] [--graphs] [--format text|json]
+spec-contracts --root DIR [--prepared FILE] [--entry PATTERN]
+               [--operation NAME [--state NAME [--outcome NAME]]] [--rule ID]
+               [--limit NAME=INTEGER] [--timeout NAME=SECONDS] [--format text|json]
+spec-contracts --root DIR --prepare FILE [--entry PATTERN] [--stage check|compile] [--require-formalization]
+               [--limit NAME=INTEGER] [--timeout NAME=SECONDS] [--graphs] [--format text|json]
 spec-contracts --root DIR --clear-cache FILE [--timeout NAME=SECONDS] [--format text|json]
 spec-contracts --vocabulary [--format text|json]  словарь шагов Gherkin
 
@@ -34,9 +37,16 @@ spec-contracts --list-skips [--format text|json]  что можно отключ
 --skip gherkin исключает чтение сценариев. --skip scenarios оставляет только их разбор.
 --stage NAME выбирает отдельный этап. Сочетать его с --skip можно только для strong и all.
 --prepare создаёт новый файл кеша с проверенной моделью и тремя графами на этапе check.
---prepared использует сохранённую модель без повторной компиляции и проверки TypeSpec.
+На этапе compile этот режим сохраняет модель и структурный граф после компиляции.
+Для --require-formalization и --limit при подготовке выберите этап check.
+--prepared использует сохранённую модель без повторной компиляции. Логическая проверка
+запускается при точечном запросе, других вычислительных лимитах или кеше этапа compile.
 Повторите исходный выбор --entry. Сценарии читаются заново. Этап gherkin не использует кеш.
 --clear-cache удаляет только указанный кеш проекта. Пути кеша задаются от текущего каталога.
+--operation, --state, --outcome и --rule выбирают область точечной проверки на этапе check.
+Для --state укажите --operation. Для --outcome добавьте --state. --rule можно сочетать с --operation.
+--limit задаёт вычислительный предел логической проверки. Повторяйте для разных имён.
+Лимиты — condition-nodes, condition-work, condition-depth, outcome-work. В strong их можно повышать.
 --target выбирает цель анализа влияния, можно повторять для разных имён.
 Большой отчёт impact содержит общий граф зависимостей. Для подробностей укажите --target.
 --spec-only отключает Gherkin на этапах с необязательными сценариями, кроме strong.
@@ -64,13 +74,20 @@ type Command =
   | {kind: "dictionary"; format: ReportFormat}
   | {kind: "validate"; format: ReportFormat; options: ValidationOptions};
 
-function argumentsOfCommand() {
+function argumentsOfCommand(argv: readonly string[]) {
   const str = {type: "string"} as const;
   const many = {...str, multiple: true} as const;
+  // Отрицательный числовой литерал может быть исходом TypeSpec.
+  const args: string[] = [];
+  for (const arg of argv) {
+    if (args.at(-1) === "--outcome" && /^-(?:\d+|\d*\.\d+)$/.test(arg)) {
+      args[args.length - 1] = "--outcome=" + arg;
+    } else args.push(arg);
+  }
   try {
-    return parseArgs({options: {
+    return parseArgs({args, options: {
       root: many, stage: many, skip: many, format: str, entry: many, feature: many, threshold: many, timeout: many,
-      prepare: many, prepared: many, "clear-cache": many,
+      prepare: many, prepared: many, "clear-cache": many, operation: many, state: many, outcome: many, rule: many, limit: many,
       strong: {type:"boolean"}, "spec-only":{type:"boolean"}, "require-formalization":{type:"boolean"},
       target: many, depth: many, "exploration-budget": many,
       list: {type:"boolean"}, "list-stages": {type:"boolean"}, "list-skips": {type:"boolean"},
@@ -80,11 +97,11 @@ function argumentsOfCommand() {
   } catch (e) { throw new InputError(e instanceof Error ? e.message : String(e)); }
 }
 
-function parse(): Command {
-  const {values} = argumentsOfCommand();
+function parse(args: readonly string[]): Command {
+  const {values} = argumentsOfCommand(args);
   if (values.help) return {kind: "help"};
   const {entry: entries, feature: features, graphs} = values;
-  function single(name: "prepare" | "prepared" | "clear-cache" | "root" | "stage") {
+  function single(name: "prepare" | "prepared" | "clear-cache" | "root" | "stage" | "operation" | "state" | "outcome" | "rule") {
     const list = values[name];
     if (list && list.length > 1) throw new InputError("Задайте --" + name + " только один раз");
     return list?.[0];
@@ -128,6 +145,8 @@ function parse(): Command {
     return Number(list[0]);
   }
   const options: ValidationOptions = {root, stage, entries, features, graphs, prepare, prepared, clearCache, skip:values.skip,
+    operation:single("operation"), state:single("state"), outcome:single("outcome"), rule:single("rule"),
+    limits:parseComputeLimits(values.limit),
     thresholds:values.threshold ? thresholds : undefined,
     timeouts:parseTimeouts(values.timeout), requireFormalization:values["require-formalization"],
     strong:values.strong, specOnly:values["spec-only"], targets:values.target, depth:integer("depth"),
@@ -143,7 +162,7 @@ const args = process.argv.slice(2);
 let json = args.includes("--format=json") || args.some((a,i) => a === "--format" && args[i+1] === "json");
 let writing = false;
 try {
-  const command = parse();
+  const command = parse(args);
   if (command.kind === "help") console.log(help);
   else if (command.kind === "catalog") console.log(command.format === "json" ? JSON.stringify(analysisStages) : listing);
   else if (command.kind === "skips") console.log(command.format === "json" ? JSON.stringify(skipCatalog) : skipListing);

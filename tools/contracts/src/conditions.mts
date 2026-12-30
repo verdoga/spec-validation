@@ -1,7 +1,8 @@
 /** JSON-AST выражений Spec. Не выполняет код проверяемого проекта. */
+import { conditionMeasurement, currentLimits } from './compute-limits.mjs';
 import { validateCondition } from './expression-check.mjs';
-import { evaluateCondition } from './expression-run.mjs';
-import { budget, issue, own, primitive, record, unknown, type Primitive } from './expression-values.mjs';
+import { evaluateCheckedCondition } from './expression-run.mjs';
+import { budget, issue, own, primitive, record, unknown, type Budget, type Primitive } from './expression-values.mjs';
 import type { ExpressionOptions, Inspection } from './expression-model.mjs';
 
 export { validateCondition, conditionPaths, expressionType, validateExpression } from './expression-check.mjs';
@@ -17,12 +18,15 @@ export type Restriction =
   | { op: 'gt' | 'ge' | 'lt' | 'le'; value: Bound };
 type Limits = { label: string; rules: Restriction[] };
 
-function flatten(part: unknown, target: unknown[]) {
-  if (own(part, 'and') && Array.isArray(part.and)) for (const child of part.and) flatten(child, target);
-  else target.push(part);
+const unwrap = (x: unknown) => own(x, 'literal') && primitive(x.literal) ? x.literal : x;
+
+function flatten(part: unknown, target: unknown[], visit: () => boolean): boolean {
+  if (!visit()) return false;
+  if (own(part, 'and') && Array.isArray(part.and)) return part.and.every(child => flatten(child, target, visit));
+  if (unwrap(part) !== true) target.push(part);
+  return true;
 }
 
-const unwrap = (x: unknown) => own(x, 'literal') && primitive(x.literal) ? x.literal : x;
 const comparison = (name: string): name is Comparison => Object.hasOwn(reverse, name);
 const ordered = (x: Primitive): x is Bound => typeof x === 'string' || typeof x === 'number';
 
@@ -61,25 +65,57 @@ export function compatibleComparisons(rules: Restriction[]) {
 /** Проверяем совместность ограничений конъюнкции без предположений о неизвестных значениях. */
 export function analyzeCondition(expr: unknown, options?: ExpressionOptions): Inspection['diagnostics'] {
   const diagnostics = validateCondition(expr, options);
-  if (diagnostics.length) return diagnostics;
-  const impossible = (reason: string) => [issue('condition.contradiction', '$', reason)];
-  if (evaluateCondition(expr) === false) return impossible('Условие заведомо ложно');
+  return diagnostics.length ? diagnostics : analyzeCheckedCondition(expr);
+}
+
+export function analyzeCheckedCondition(expr: unknown): Inspection['diagnostics'] {
+  const reason = evaluateCheckedCondition(expr) === false ? 'Условие заведомо ложно'
+    : conjunctionConflict([expr], budget());
+  return reason === undefined ? [] : [issue('condition.contradiction', '$', reason)];
+}
+
+/** Операнды уже проверены по отдельности, включая их собственную совместность. */
+export function conditionGroupIssue(operands: readonly unknown[]): Inspection['diagnostics'][number] | undefined {
+  const threshold = currentLimits()['condition-work'], meter = budget(threshold);
+  const reason = conjunctionConflict(operands, meter, true);
+  const path = 'group';
+  const diagnostic: Inspection['diagnostics'][number] | undefined = meter.limited() ? {
+    ...issue('condition.limit', path, 'Достигнут предел совместной проверки условий (' + threshold + ' шагов)'),
+    conditionLimit: { kind: 'work' as const, threshold, observed: threshold, path },
+  } : reason === undefined ? undefined : issue('condition.contradiction', path, reason);
+  conditionMeasurement()?.(0, meter.used(), 0, diagnostic ? [diagnostic] : []);
+  return diagnostic;
+}
+
+function conjunctionConflict(operands: readonly unknown[], meter: Budget, bounded = false): string | undefined {
   const clauses: unknown[] = [], required = new Set<string>(), limits = new Map<string, Limits>();
   const negative: (string | typeof unknown)[][] = [];
-  flatten(expr, clauses);
-  const meter = budget();
-  const signature = (part: unknown) => meter.key(part, { preserveOrder: true });
+  const visit = bounded ? meter.spend : () => true;
+  if (!operands.every(part => flatten(part, clauses, visit))) return;
+  const keyOptions = { preserveOrder: true, checkedExpression: bounded };
+  const signature = (part: unknown) => meter.key(part, keyOptions);
+  // Ключ всего сравнения нужен для сопоставления с отрицанием. Для
+  // ограничений достаточно ключа левой части и самого правого значения.
+  const fullKeys = !bounded || clauses.some(part => own(part, 'not'));
   for (const part of clauses) {
+    if (bounded && (meter.limited() || !meter.spend())) return;
     // Для not(and(...)) нужны все части отрицаемой группы. Не раскрываем
     // альтернативы и не строим ключ заново для каждого уровня вложенных and.
     if (own(part, 'not')) {
       const group: unknown[] = [];
-      flatten(part.not, group);
-      negative.push(group.map(signature));
+      if (!flatten(part.not, group, visit)) return;
+      const keys: (string | typeof unknown)[] = [];
+      for (const item of group) {
+        keys.push(signature(item));
+        if (bounded && meter.limited()) return;
+      }
+      negative.push(keys);
     }
-    const key = signature(part);
-    if (key === unknown) continue;
-    required.add(key);
+    if (fullKeys) {
+      const key = signature(part);
+      if (key !== unknown) required.add(key);
+      else if (!bounded || meter.limited()) continue;
+    }
     if (!record(part)) continue;
     const [name] = Object.keys(part);
     if (!comparison(name)) continue;
@@ -94,6 +130,11 @@ export function analyzeCondition(expr: unknown, options?: ExpressionOptions): In
     if (!record(a) || !primitive(b)) continue;
     // Сравниваем целые выражения в одном контексте, не их отдельные пути.
     const path = typeof a.path === 'string' ? a.path : undefined;
+    if (bounded) {
+      if (typeof b === 'number' && (!Number.isFinite(b) || Number.isInteger(b) && !Number.isSafeInteger(b))) continue;
+      const length = (path?.length ?? 0) + (typeof b === 'string' ? b.length : 0);
+      if (!meter.spend(1 + Math.floor(length / 64))) return;
+    }
     const subject = path ?? signature(a);
     if (subject === unknown) continue;
     let entry = limits.get(subject);
@@ -105,10 +146,9 @@ export function analyzeCondition(expr: unknown, options?: ExpressionOptions): In
     else if (ordered(b)) entry.rules.push({ op, value: b });
   }
   if (negative.some(group => group.every(key => key !== unknown && required.has(key)))) {
-    return impossible('Встретились условие и его отрицание');
+    return 'Встретились условие и его отрицание';
   }
   for (const { label, rules } of limits.values()) {
-    if (!compatibleComparisons(rules)) return impossible('Нет совместного значения для ' + label);
+    if (!compatibleComparisons(rules)) return 'Нет совместного значения для ' + label;
   }
-  return [];
 }

@@ -1,10 +1,11 @@
 import { compileInWorker, compileSpec } from "./compiler.mjs";
-import { analyzeSpec, graphMetrics } from "./analysis.mjs";
+import { analyzeSpec, graphMetrics, type Analysis } from "./analysis.mjs";
+import { defaultLimits, withComputeLimits } from "./compute-limits.mjs";
 import { analyzeFormalization } from "./formalization.mjs";
 import { runScenarios } from "./gherkin.mjs";
 import { assessSensitivity } from "./sensitivity.mjs";
 import { assessMutations, mutationKinds } from "./mutations.mjs";
-import { discoveryStages, fullStages, scoringStages, input } from "./pipeline-options.mjs";
+import { copyValidationOptions, discoveryStages, fullStages, scoringStages, input } from "./pipeline-options.mjs";
 import { analysisStages, graphPlan, graphStages } from "./stages.mjs";
 import { designFields, qualityChecks } from "./quality.mjs";
 import { exploreBehavior } from "./exploration.mjs";
@@ -27,6 +28,9 @@ export { missingDataFlow } from "./dataflow.mjs";
 export { exploreBehavior, analyzeBoundaries, minimizeScenarios, analyzeImpact, analyzeComplexity };
 export { analysisStages } from "./stages.mjs";
 export { InputError } from "./pipeline-options.mjs";
+export { normalizeFocus, type AnalysisFocus, type FocusReport } from "./analysis-focus.mjs";
+export { currentLimits, defaultLimits, maxLimits, normalizeLimits, parseComputeLimits, withComputeLimits,
+  type ComputeLimits, type ComputeUsage } from "./compute-limits.mjs";
 export { evaluateCondition, validateCondition, analyzeCondition, conditionPaths } from "./conditions.mjs";
 export { validateExpression, expressionType, evaluateExpression, unknown } from "./conditions.mjs";
 export { parseFeature } from "./gherkin.mjs";
@@ -34,12 +38,12 @@ export { simulate } from "./trace.mjs";
 export { importGraph } from "./contract-graph.mjs";
 export { vocabulary } from "./vocabulary.mjs";
 
-import { assertAvailable, clearPrepared, fingerprint, readPrepared, writePrepared } from "./prepared-cache.mjs";
+import { assertAvailable, clearPrepared, fingerprint, readPrepared, readPreparedModel, writePrepared } from "./prepared-cache.mjs";
 import { groupConditionDiagnostics } from "./diagnostic-groups.mjs";
 import type { PreparedData, TemporaryFile } from "./prepared-cache.mjs";
 import type { CompiledSpec, Diagnostic, Spec } from "./model.mjs";
 import type { AnalysisStage } from "./stages.mjs";
-import type { ValidationOptions } from "./pipeline-options.mjs";
+import type { ProjectOptions, ValidationOptions } from "./pipeline-options.mjs";
 import { recordSkips, type GraphName, type ValidationGraphs, type ValidationReport } from "./validation-report.mjs";
 import { summarizeValidation } from "./validation-summary.mjs";
 import { selectedSections } from "./validation-omissions.mjs";
@@ -102,8 +106,9 @@ function impactGraphs({structural, data, behavior, scenarios}: Partial<Validatio
 }
 
 /** Пропуски независимых этапов имеют собственные причины. */
-export async function runValidation(options: ValidationOptions = {}, hooks: ValidationHooks = {}): Promise<ValidationReport> {
+export async function runValidation(args: ValidationOptions = {}, hooks: ValidationHooks = {}): Promise<ValidationReport> {
   const {phase = () => {}, requestTemporary, beforeCommit} = hooks;
+  const options = copyValidationOptions(args);
   const limits = phaseLimits(options);
   // При каждой подготовке нужен свежий кеш модулей Node.js. Рабочий
   // поток запрашивает временный файл у родителя и не запускает второй поток.
@@ -125,8 +130,14 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
     result.summary = summarizeValidation(result);
     return result;
   }
+  return withComputeLimits(opts.limits ?? defaultLimits, () => validateProject(opts, result, hooks, phase));
+}
 
-  const {targets, prepare, prepared, skip, specOnly, requireFormalization} = opts;
+async function validateProject(opts: ProjectOptions, result: ValidationReport, hooks: ValidationHooks, phase: (name: string) => void) {
+  const {root, stage, entries, features, strong, targets, prepare, prepared, skip, specOnly,
+    requireFormalization, focus, limits} = opts;
+  const {requestTemporary, beforeCommit} = hooks;
+  if (limits) result.limits = limits;
   recordSkips(result, skip);
   const full = fullStages.some(id => id === stage);
   const wants = (key: AnalysisStage & keyof typeof skip) => (full || stage === key) && !skip[key];
@@ -175,15 +186,17 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
   let ir: Spec | undefined;
   let savePrepared: (() => Promise<void>) | undefined;
   if (stage !== "gherkin") {
-    let source: PreparedData | {ir: CompiledSpec; key?: string} | undefined;
+    let source: PreparedData | {ir: Spec} | undefined;
+    let fresh: CompiledSpec | undefined;
+    let key: string | undefined;
     if (prepared) {
       phase("cache");
-      source = await readPrepared(prepared, {root, entries, graphs:graphStages.filter(needsGraph)});
+      source = focus ? {ir:await readPreparedModel(prepared, {root, entries})} :
+        await readPrepared(prepared, {root, entries, graphs:graphStages.filter(needsGraph), limits});
       result.cache = {status:"reused", file:prepared};
     } else if (!entries.length) {
       diagnostics.push({severity:"error", code:"MISSING_SPEC", message:"Нет точек входа .tsp"});
     } else {
-      let key: string | undefined;
       if (prepare) {
         phase("cache");
         await assertAvailable(prepare);
@@ -191,7 +204,8 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
       }
       phase("compile");
       const compile = validationWorker in hooks ? compileInWorker : compileSpec;
-      source = {ir:await compile(opts), key};
+      fresh = await compile(opts);
+      source = {ir:fresh};
     }
     ir = source?.ir;
     compiled = source !== undefined;
@@ -199,33 +213,34 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
     if (!source || !ir || failed(diagnostics)) {
       blocker = "compile-error";
       blockingDiagnostics = diagnostics.filter(d => d.severity === "error");
+      if (focus) result.requestedFocus = focus;
     }
     else {
-      metrics.operations = ir.operations.length;
-      metrics.types = ir.types.length;
-      metrics.rules = ir.rules.length;
-      if (ir.structural) graphs.structural = ir.structural;
+      if (!focus) {
+        metrics.operations = ir.operations.length;
+        metrics.types = ir.types.length;
+        metrics.rules = ir.rules.length;
+        if (ir.structural) graphs.structural = ir.structural;
+      }
+      let freshAnalysis: Analysis | undefined;
       if (compileOnly) {
-        metrics.structural = "analysis" in source ? source.analysis.metrics.structural : graphMetrics(source.ir.structural);
+        if ("analysis" in source) metrics.structural = source.analysis.metrics.structural;
+        else if (source.ir.structural) metrics.structural = graphMetrics(source.ir.structural);
       } else {
-        let analysis: PreparedData["analysis"] | ReturnType<typeof analyzeSpec>;
+        let analysis: PreparedData["analysis"] | Analysis;
         if ("analysis" in source) analysis = source.analysis;
         else {
           phase("check");
-          const checked = analyzeSpec(source.ir);
-          analysis = checked;
-          // Записываем только свежую и полностью проверенную модель после всех проверок качества.
-          const {key, ir: compiled} = source;
-          if (prepare && key !== undefined) {
-            savePrepared = () => writePrepared(prepare, {root, entries, fingerprint:key,
-              ir:compiled, analysis:checked, requestTemporary, beforeCommit});
-          }
+          freshAnalysis = analyzeSpec(source.ir, focus);
+          analysis = freshAnalysis;
         }
+        if (freshAnalysis?.focus) result.focus = freshAnalysis.focus;
+        if (analysis.usage) result.usage = analysis.usage;
         staticDiagnostics = analysis.diagnostics;
         if (analysis.transitionOutcomes?.length) result.transitionOutcomes = analysis.transitionOutcomes;
         if (analysis.recoveryPlans?.length) result.recoveryPlans = analysis.recoveryPlans;
         append(analysis.diagnostics);
-        Object.assign(metrics, analysis.metrics);
+        if (!focus) Object.assign(metrics, analysis.metrics);
         if (analysis.data) graphs.data = analysis.data;
         if (analysis.behavior) graphs.behavior = analysis.behavior;
         // Логическое противоречие оставляет структуру связей пригодной
@@ -237,6 +252,12 @@ export async function runValidation(options: ValidationOptions = {}, hooks: Vali
           blocker = "check-error";
           blockingDiagnostics = unsafe;
         }
+      }
+      // Записываем свежий результат после проверки качества выбранного этапа.
+      if (prepare && key !== undefined && fresh) {
+        const fingerprint = key, ir = fresh;
+        savePrepared = () => writePrepared(prepare, {root, entries, fingerprint, ir,
+          analysis:freshAnalysis, limits, requestTemporary, beforeCommit});
       }
     }
   }

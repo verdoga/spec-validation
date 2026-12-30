@@ -14,9 +14,10 @@ node tools/validators/validate.mjs --list-stages --format json
 `.feature`. Каждый этап автоматически выполняет необходимые ему проверки.
 На этапах `all` и `strong` часть анализа можно [отключить](skips.md).
 
-С [`--prepared FILE`](cache.md) вместо повторных `compile` и `check`
-используются результаты из кеша. Сценарии читаются заново. Этап `gherkin`
-работает без кеша.
+С [`--prepared FILE`](cache.md) модель загружается из кеша. Если сохранён
+`check` с теми же лимитами и нужна вся модель, его результаты тоже берутся
+из кеша. Для [точечной проверки](focus.md) и новых лимитов выполняется
+новый `check`. Сценарии читаются заново. Этап `gherkin` работает без кеша.
 
 ## Только TypeSpec
 
@@ -72,6 +73,7 @@ node tools/validators/validate.mjs --list-stages --format json
 
 Для [экспорта графов](../graphs/README.md) добавьте `--graphs`.
 Флаг `--require-formalization` добавляет проверку правил и полноты
-формализации операций, в том числе при выборе `compile`.
+формализации операций, в том числе при выборе `compile` и `structural`.
+Его нельзя сочетать с [селекторами](focus.md) или с `--stage compile --prepare`.
 
 [Настройки вызова](README.md) · [Анализ проекта](../design/README.md)

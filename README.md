@@ -120,6 +120,10 @@ npm run --silent contracts -- --root tools/contracts/examples/counters \
 npm run --silent validate -- --root tools/contracts/examples/counters \
   --stage system --format json
 
+# Проверить исход операции из конкретного состояния после изменения правил
+npm run --silent contracts -- --root tools/contracts/examples/dispatch \
+  --operation Parcel.prepare --state Parcel.Phase.Queued --outcome Parcel.Label --format json
+
 # Пропустить мутации и зависимое от них сокращение набора сценариев
 npm run --silent contracts -- --root tools/contracts/examples/counters --skip mutations
 ```
@@ -130,15 +134,23 @@ npm run --silent contracts -- --root tools/contracts/examples/counters --skip mu
 и этапы в `contracts`. В обоих CLI `--list-stages` показывает этапы,
 а `--list-skips` — доступные отключения.
 
-Для повторной проверки сценариев сохраните [модель в кеше](docs/contracts/cli/cache.md)
-через `--prepare FILE`. Флаг `--prepared FILE` позволяет обойтись без повторной
-компиляции TypeSpec, а `--clear-cache FILE` удаляет файл кеша.
+У [точечной проверки](docs/contracts/cli/focus.md) `focus.partial` равно `true`.
+Выбранная область указана в `focus.scope` и `summary.scope.target`.
+После исправления правила запустите проверку всего проекта.
+[Вычислительные лимиты](docs/contracts/cli/limits.md) настраиваются через
+`--limit NAME=INTEGER`, отдельно от времени в `--timeout`.
+
+Для повторных запусков сохраните [модель в кеше](docs/contracts/cli/cache.md)
+через `--prepare FILE`. Если TypeSpec компилируется, а правила дают ошибки,
+сохраните модель командой `--stage compile --prepare FILE`. Флаг
+`--prepared FILE` обходит повторную компиляцию, `--clear-cache FILE` удаляет кеш.
 
 ### Документация
 
 - [Установка и сборка](docs/install.md) · [Общий валидатор](tools/validators/README.md) · [Валидатор контрактов](tools/contracts/README.md)
 - [Входные данные и схемы JSON](docs/inputs.md) · [Язык контрактов](docs/contracts/README.md) · [Словарь Gherkin RU / EN](docs/contracts/gherkin/vocabulary.md)
 - [Команды](docs/contracts/cli/README.md) · [Анализ проекта](docs/contracts/design/README.md) · [Отчёт и пороги](docs/contracts/cli/report.md) · [Тайм-ауты](docs/timeouts.md) · [API Node.js](docs/contracts/cli/api.md)
+- [Точечная проверка](docs/contracts/cli/focus.md) · [Исходы из состояния](docs/contracts/cli/focus-outcomes.md) · [Вычислительные лимиты](docs/contracts/cli/limits.md) · [Подготовка модели](docs/contracts/cli/cache.md)
 - [Матрица свидетельств по операциям](docs/contracts/cli/formalization.md#свидетельства-по-операциям) · [Заключение и сводка проверки](docs/contracts/cli/summary.md)
 
 ## Разработчику
