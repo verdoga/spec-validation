@@ -75,7 +75,7 @@ export function valueChecker(ir: Spec, index: TypeIndex, invariants: InvariantIn
   type Verdict = { value: unknown; error?: never } | { error: true; reason?: FeasibilityReason;
     violations?: { rule: Rule; expressionPath?: string; alternative?: string;
       verdict: typeof invariantVerdicts[InvariantViolationCode] }[];
-    violationsTruncated?: true; limits?: FeasibilityLimitCode[]; invalid?: true };
+    violationsTruncated?: true; limits?: FeasibilityLimitCode[]; observationThresholds?: Set<number>; invalid?: true };
   const objects = new WeakMap<object, Map<string, Verdict>>();
   const scalars = new Map<string, Verdict>();
   function confirm(value: unknown, type: string, path: string, constraints: Constraints,
@@ -98,10 +98,18 @@ export function valueChecker(ir: Spec, index: TypeIndex, invariants: InvariantIn
       const violations = alternatives ? alternatives.entries.map(({ code, ...entry }) => ({ ...entry, verdict: invariantVerdicts[code] }))
         : error.rule ? [{ rule: error.rule, expressionPath, verdict: invariantVerdicts[error.code] }] : undefined;
       const limits = new Set<FeasibilityLimitCode>();
-      if (evaluation) for (const code of evaluationLimits(evaluation)) limits.add(code);
-      for (const observed of alternatives?.evaluations ?? []) for (const code of evaluationLimits(observed)) limits.add(code);
+      let observationThresholds: Set<number> | undefined;
+      for (const observed of [evaluation, ...(alternatives?.evaluations ?? [])]) {
+        if (!observed) continue;
+        for (const code of evaluationLimits(observed)) {
+          limits.add(code);
+          if (code === 'condition-evaluation-observations' && observed.observationLimit !== undefined) {
+            (observationThresholds ??= new Set()).add(observed.observationLimit);
+          }
+        }
+      }
       return { error: true, reason, violations, violationsTruncated: alternatives?.truncated,
-        ...(limits.size && { limits: [...limits] }) };
+        ...(limits.size && { limits: [...limits] }), ...(observationThresholds && { observationThresholds }) };
     }
     return { value: match.value };
   }
@@ -246,7 +254,11 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     if (!match.error) return match;
     if (match.reason) reportReason(match.reason);
     if (match.invalid) diagnosis.invalid();
-    for (const code of match.limits ?? []) diagnosis.limit(code, phase);
+    for (const code of match.limits ?? []) {
+      if (code === 'condition-evaluation-observations' && match.observationThresholds) {
+        for (const threshold of match.observationThresholds) diagnosis.limit(code, phase, threshold);
+      } else diagnosis.limit(code, phase);
+    }
     for (const { expressionPath, ...violation } of match.violations ?? []) {
       observe({ phase, ...violation, expressionPath: expressionPath ?? '$' });
     }
@@ -265,7 +277,8 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     }
     const answer = check.test(ctx, trial);
     if (answer === unknown) {
-      for (const code of evaluationLimits(trial)) diagnosis.limit(code, phase);
+      for (const code of evaluationLimits(trial)) diagnosis.limit(code, phase,
+        code === 'condition-evaluation-observations' ? trial.observationLimit : undefined);
       reportReason('condition-unknown');
       return undefined;
     }

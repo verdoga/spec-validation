@@ -7,12 +7,16 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, promisify } from "node:util";
 import type { MultiDirectedGraph } from "graphology";
 import { contractGraph } from "./contract-graph.mjs";
+import { conditionWhen, markedConditionArguments } from "./condition-arguments.mjs";
+import { conditionArgumentRecords, readConditionArgument } from "./condition-cache.mjs";
+import { conditionArgumentLimits, conditionDag } from "./condition-dag.mjs";
 import type { CompilerHost } from "@typespec/compiler";
 import type { Analysis, GraphMetrics, ProtocolMetrics } from "./analysis.mjs";
 import { normalizeLimits, type ComputeLimits, type ComputeUsage } from "./compute-limits.mjs";
 import type { CompiledSpec, ConditionSource, Diagnostic, FormalizationException, Operation, Rule, Spec, SpecType,
   StructuralGraph } from "./model.mjs";
 import { InputError, sources } from "./pipeline-options.mjs";
+import { predicate } from "./rule-predicate.mjs";
 import type { GraphStage } from "./stages.mjs";
 
 type ImportOp = "stat" | "realpath" | "readFile";
@@ -82,7 +86,7 @@ export interface PreparedData {
 type PreparedSource = PreparedData | { ir: CompiledSpec };
 
 const magic = "@spec-validation/contracts/prepared";
-const version = 4;
+const version = 5;
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const compiler = fileURLToPath(import.meta.resolve("@typespec/compiler/package.json"));
@@ -248,10 +252,30 @@ function row<T extends object>(value: T, ...keys: Row) {
 
 const irLists = ["operations", "types", "rules", "formalizationExceptions", "diagnostics"] as const;
 const graphNames = ["structural", "data", "behavior"] as const satisfies readonly GraphStage[];
+const conditionRow = "condition-dag";
 
 function* listRecords(name: string, values: readonly object[]): Generator<Row> {
   yield [name, values.length];
   for (const value of values) yield row(value);
+}
+
+function* ruleRecords(rules: readonly Rule[], conditionRules: Map<string, Rule>): Generator<Row> {
+  yield ["rules", rules.length];
+  for (const rule of rules) {
+    const argumentsToSave = [...markedConditionArguments(rule)];
+    if (argumentsToSave.length === 0) {
+      yield row(rule);
+      continue;
+    }
+    conditionRules.set(rule.id, rule);
+    const args = rule.args.slice(), positions: (number | [number, "when"])[] = [];
+    for (const [index, , member] of argumentsToSave) {
+      positions.push(member === undefined ? index : [index, member]);
+      args[index] = member === undefined ? null : {...args[index], [member]:null};
+    }
+    yield row({...rule, args}, conditionRow, positions);
+    for (const [, value] of argumentsToSave) yield* conditionArgumentRecords(value);
+  }
 }
 
 function* dictionaryRecords(name: string, dict: Record<string, unknown>): Generator<Row> {
@@ -260,13 +284,17 @@ function* dictionaryRecords(name: string, dict: Record<string, unknown>): Genera
   for (const key of keys) yield [key, dict[key]];
 }
 
-function* irRecords(ir: CompiledSpec, inputs: ImportRecord[], limits: ComputeLimits | null): Generator<Row> {
+function* irRecords(ir: CompiledSpec, inputs: ImportRecord[], limits: ComputeLimits | null,
+    conditionRules: Map<string, Rule>): Generator<Row> {
   yield ["inputs", inputs.length];
   yield* inputs;
   yield ["structural", ir.structural.order, ir.structural.size, limits];
   yield* dictionaryRecords("operationAliases", ir.operationAliases);
   yield* listRecords("conditionSources", ir.conditionSources ?? []);
-  for (const name of irLists) yield* listRecords(name, ir[name]);
+  for (const name of irLists) {
+    if (name === "rules") yield* ruleRecords(ir.rules, conditionRules);
+    else yield* listRecords(name, ir[name]);
+  }
 }
 
 function* analysisRecords(analysis: Analysis): Generator<Row> {
@@ -278,16 +306,42 @@ function* analysisRecords(analysis: Analysis): Generator<Row> {
   yield* listRecords("recoveryPlans", analysis.recoveryPlans ?? []);
 }
 
-function* graphRecords(name: GraphStage, graph: MultiDirectedGraph): Generator<Row> {
+function graphCondition(attributes: Record<string, unknown>, rule: Rule | undefined, node: boolean):
+    [field: string, value: unknown] | undefined {
+  if (!rule) return;
+  if (node && attributes.kind === "Condition") {
+    const expression = predicate(rule);
+    if (conditionDag(expression)) return ["expr", expression];
+  }
+  if (node && attributes.kind === "Policy" && attributes.policy === rule.kind) return ["args", rule.args];
+  if (!node && attributes.kind === "call" && rule.kind === "call" &&
+      (conditionDag(rule.args[2]) || conditionDag(conditionWhen(rule)?.options.when))) {
+    return ["options", rule.args[2]];
+  }
+}
+
+function graphRow(attributes: Record<string, unknown>, rule: Rule | undefined, ...keys: Row) {
+  const condition = graphCondition(attributes, rule, keys.length === 1);
+  if (condition) {
+    const [field, value] = condition;
+    if (Object.hasOwn(attributes, field) && attributes[field] === value) {
+      // Поле остаётся на той же позиции, маркер расположен вне атрибутов.
+      return row({...attributes, [field]:null}, ...keys, conditionRow);
+    }
+  }
+  return row(attributes, ...keys);
+}
+
+function* graphRecords(name: GraphStage, graph: MultiDirectedGraph, conditionRules?: ReadonlyMap<string, Rule>): Generator<Row> {
   yield [name];
   // Номера концов не дублируют имена длиной до 65 536 символов.
   const nodes = new Map<string, number>();
   for (const {node, attributes} of graph.nodeEntries()) {
     nodes.set(node, nodes.size);
-    yield row(attributes, node);
+    yield graphRow(attributes, conditionRules?.get(node), node);
   }
   for (const {edge, source, target, attributes} of graph.edgeEntries()) {
-    yield row(attributes, edge, nodes.get(source), nodes.get(target));
+    yield graphRow(attributes, conditionRules?.get(attributes.rule), edge, nodes.get(source), nodes.get(target));
   }
 }
 
@@ -308,10 +362,11 @@ const digestSize = 65, offsetSize = 16;
 const sectionCount = 5;
 function* chunks(header: string, ir: CompiledSpec, inputs: ImportRecord[], limits: ComputeLimits | null, analysis?: Analysis) {
   const digest = createHash("sha256");
-  const sections: Iterable<string>[] = [encode(irRecords(ir, inputs, limits), header),
+  const conditionRules = new Map<string, Rule>();
+  const sections: Iterable<string>[] = [encode(irRecords(ir, inputs, limits, conditionRules), header),
     encode(graphRecords("structural", ir.structural))];
-  if (analysis) sections.push(encode(analysisRecords(analysis)), encode(graphRecords("data", analysis.data)),
-    encode(graphRecords("behavior", analysis.behavior)));
+  if (analysis) sections.push(encode(analysisRecords(analysis)), encode(graphRecords("data", analysis.data, conditionRules)),
+    encode(graphRecords("behavior", analysis.behavior, conditionRules)));
   else sections.push([], [], []);
   let position = 0, index = "";
   for (const section of sections) {
@@ -395,10 +450,15 @@ function computeUsage(value: unknown): value is ComputeUsage {
   });
 }
 
-async function collection(next: ReadRow, name: string, append: (row: Row) => void) {
+async function collectionLength(next: ReadRow, name: string) {
   const header = await next();
   requireValid(header.length === 2 && header[0] === name && count(header[1]));
-  for (let i = 0; i < header[1]; i++) append(await next());
+  return header[1];
+}
+
+async function collection(next: ReadRow, name: string, append: (row: Row) => void) {
+  const length = await collectionLength(next, name);
+  for (let i = 0; i < length; i++) append(await next());
 }
 
 async function dictionary<T>(next: ReadRow, name: string, valid: Check<T>) {
@@ -420,6 +480,60 @@ async function list<T>(next: ReadRow, name: string, valid: Check<T>) {
     list.push(value);
   });
   return list;
+}
+
+async function restoreRules(next: ReadRow, sourceCount: number, conditionRules: Map<string, Rule>): Promise<Rule[]> {
+  const rules: Rule[] = [];
+  const length = await collectionLength(next, "rules");
+  for (let i = 0; i < length; i++) {
+    const item = await next(), compact = item[0] === conditionRow;
+    const value = unpack(item, compact ? 2 : 0);
+    const {args, conditionSource} = value;
+    requireValid(string(value.id) && string(value.kind) && string(value.owner) && Array.isArray(args) &&
+      (conditionSource === undefined || object(conditionSource) && count(conditionSource.root) &&
+        conditionSource.root < sourceCount && (conditionSource.member === undefined || string(conditionSource.member))));
+    const rule = value as unknown as Rule;
+    if (compact) {
+      const positions = item[1];
+      requireValid(source(value.source) && Array.isArray(positions) && positions.length > 0 && positions.length <= args.length &&
+        !conditionRules.has(rule.id));
+      let previous = -1, nodes = 0, text = 0;
+      let remaining: number = conditionArgumentLimits.nodes;
+      for (const reference of positions) {
+        let position: unknown = reference;
+        let options: Record<string, unknown> | undefined;
+        if (Array.isArray(reference)) {
+          const when = conditionWhen(rule);
+          requireValid(reference.length === 2 && reference[1] === "when" && when && reference[0] === when.index);
+          position = when.index;
+          options = when.options;
+        }
+        requireValid(count(position) && position > previous && position < args.length &&
+          (options ? options.when === null : args[position] === null));
+        previous = position;
+        // Извлечение списывает рёбра и корень каждого аргумента. Обёртка when добавляет ещё один узел.
+        const wrapper = options ? 1 : 0;
+        remaining -= 1 + wrapper;
+        requireValid(remaining >= 0);
+        const {root:arg, edges} = await readConditionArgument(next, remaining);
+        remaining -= edges;
+        const metrics = conditionDag(arg)!;
+        nodes += metrics.expandedNodes + wrapper;
+        text += metrics.expandedText + (options ? "when".length : 0);
+        requireValid(metrics.depth + wrapper <= conditionArgumentLimits.depth &&
+          nodes <= conditionArgumentLimits.expandedNodes && text <= conditionArgumentLimits.expandedText);
+        if (options) options.when = arg;
+        else args[position] = arg;
+      }
+      conditionRules.set(rule.id, rule);
+    }
+    rules.push(rule);
+  }
+  if (conditionRules.size) for (const rule of rules) {
+    const referenced = conditionRules.get(rule.id);
+    requireValid(referenced === undefined || referenced === rule);
+  }
+  return rules;
 }
 
 type GraphSize = Pick<GraphMetrics, "nodes" | "edges">;
@@ -458,22 +572,20 @@ async function restoreIr(next: ReadRow) {
     sources.push(value as unknown as ConditionSource);
   });
   requireValid(highestReference < sources.length);
+  const conditionRules = new Map<string, Rule>();
   const ir: Spec = {
     operationAliases,
     ...(sources.length && {conditionSources: sources}),
     operations: await list(next, "operations", (v): v is Operation =>
       object(v) && string(v.id) && Array.isArray(v.parameters) && Array.isArray(v.returns)),
     types: await list(next, "types", (v): v is SpecType => object(v) && string(v.id) && string(v.kind)),
-    rules: await list(next, "rules", (v): v is Rule =>
-      object(v) && string(v.id) && string(v.kind) && string(v.owner) && Array.isArray(v.args) &&
-      (v.conditionSource === undefined || object(v.conditionSource) && count(v.conditionSource.root) &&
-        v.conditionSource.root < sources.length && (v.conditionSource.member === undefined || string(v.conditionSource.member)))),
+    rules: await restoreRules(next, sources.length, conditionRules),
     formalizationExceptions: await list(next, "formalizationExceptions", (v): v is FormalizationException =>
       object(v) && string(v.owner) && string(v.reason)),
     diagnostics: await list(next, "diagnostics", diagnostic),
   };
   requireValid(!ir.diagnostics.some(item => item.severity === "error"));
-  return {ir, size:{nodes, edges}, limits};
+  return {ir, size:{nodes, edges}, limits, conditionRules};
 }
 
 async function restoreAnalysis(next: ReadRow): Promise<PreparedData["analysis"]> {
@@ -504,20 +616,33 @@ async function restoreAnalysis(next: ReadRow): Promise<PreparedData["analysis"]>
   };
 }
 
-async function restoreGraph(next: ReadRow, name: GraphStage, size: GraphSize) {
+function restoreGraphAttributes(item: Row, index: number, conditionRules?: ReadonlyMap<string, Rule>) {
+  if (item[index] !== conditionRow) return unpack(item, index);
+  const attributes = unpack(item, index + 1);
+  const node = index === 1, ruleId = node ? item[0] : attributes.rule;
+  requireValid(string(ruleId));
+  const condition = graphCondition(attributes, conditionRules?.get(ruleId), node);
+  requireValid(condition);
+  const [field, value] = condition;
+  requireValid(Object.hasOwn(attributes, field) && attributes[field] === null);
+  attributes[field] = value;
+  return attributes;
+}
+
+async function restoreGraph(next: ReadRow, name: GraphStage, size: GraphSize, conditionRules?: ReadonlyMap<string, Rule>) {
   const header = await next();
   requireValid(header.length === 1 && header[0] === name);
   const graph = contractGraph(), nodes: string[] = [];
   for (let i = 0; i < size.nodes; i++) {
     const item = await next();
     requireValid(string(item[0]));
-    graph.addNode(item[0], unpack(item, 1));
+    graph.addNode(item[0], restoreGraphAttributes(item, 1, conditionRules));
     nodes.push(item[0]);
   }
   for (let i = 0; i < size.edges; i++) {
     const item = await next(), [id, source, target] = item;
     requireValid(string(id) && count(source) && source < nodes.length && count(target) && target < nodes.length);
-    graph.addDirectedEdgeWithKey(id, nodes[source], nodes[target], unpack(item, 3));
+    graph.addDirectedEdgeWithKey(id, nodes[source], nodes[target], restoreGraphAttributes(item, 3, conditionRules));
   }
   return graph;
 }
@@ -530,7 +655,7 @@ async function restoreModel(stream: CacheStream, [start, structuralAt, analysisA
 
 async function restorePrepared(stream: CacheStream, offsets: number[], request: StaticReadOptions): Promise<PreparedSource> {
   const [, structuralAt, analysisAt, dataAt, behaviorAt, end] = offsets;
-  const {ir, size, limits} = await restoreModel(stream, offsets);
+  const {ir, size, limits, conditionRules} = await restoreModel(stream, offsets);
   // Схему атрибутов определяет записавший граф компилятор той же версии.
   const structuralGraph = async () =>
     await section(stream(structuralAt, analysisAt), next => restoreGraph(next, "structural", size)) as StructuralGraph;
@@ -542,9 +667,9 @@ async function restorePrepared(stream: CacheStream, offsets: number[], request: 
   const {graphs} = request;
   if (graphs.includes("structural")) ir.structural = await structuralGraph();
   if (graphs.includes("data")) analysis.data =
-    await section(stream(dataAt, behaviorAt), next => restoreGraph(next, "data", analysis.metrics.data));
+    await section(stream(dataAt, behaviorAt), next => restoreGraph(next, "data", analysis.metrics.data, conditionRules));
   if (graphs.includes("behavior")) analysis.behavior =
-    await section(stream(behaviorAt, end), next => restoreGraph(next, "behavior", analysis.metrics.behavior));
+    await section(stream(behaviorAt, end), next => restoreGraph(next, "behavior", analysis.metrics.behavior, conditionRules));
   return {ir, analysis};
 }
 
@@ -580,7 +705,8 @@ async function inspect<T>(file: string, options: CacheReader<T> | ClearOptions) 
     const storedVersion = Number(metadata.slice(0, 4));
     requireValid(storedVersion > 0 && storedVersion <= version);
     const legacy = storedVersion < version;
-    const sections = legacy ? 4 : sectionCount, indexSize = offsetSize * sections + 1;
+    const oldIndex = storedVersion < 4;
+    const sections = oldIndex ? 4 : sectionCount, indexSize = offsetSize * sections + 1;
     requireValid(start < end - indexSize);
     const tail = Buffer.alloc(indexSize + digestSize);
     requireValid((await handle.read(tail, 0, tail.length, end - indexSize)).bytesRead === tail.length);
@@ -595,7 +721,7 @@ async function inspect<T>(file: string, options: CacheReader<T> | ClearOptions) 
     const offsets = [start, ...Array.from({length:sections}, (_, i) => Number(index.slice(offsetSize * i, offsetSize * (i + 1))))];
     const lengths = offsets.slice(1).map((offset, i) => offset - offsets[i]);
     requireValid(offsets.at(-1) === end - indexSize && (lengths.every(length => length > 0) ||
-      !legacy && lengths[0] > 0 && lengths[1] > 0 && lengths.slice(2).every(length => length === 0)));
+      !oldIndex && lengths[0] > 0 && lengths[1] > 0 && lengths.slice(2).every(length => length === 0)));
 
     let result: T | undefined;
     if ("entries" in options) {

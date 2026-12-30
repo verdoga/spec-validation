@@ -1,3 +1,4 @@
+import { conditionDag } from './condition-dag.mjs';
 import { compareNumbers, isNumeric, numberKey, numberSize } from './exact.mjs';
 import { fixtureType, isOpaque, type FixtureValue } from './fixture-values.mjs';
 import type { ConditionLimit } from './model.mjs';
@@ -76,6 +77,18 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
     if (typeof x !== 'object') return;
     if (sizes.has(x)) return sizes.get(x);
     sizes.set(x, undefined); // Обратная ссылка не является значением JSON.
+    try {
+      const result = measureSize(x, depth);
+      if (result) sizes.set(x, result);
+      return result;
+    } finally {
+      // Другое вхождение литерала может оказаться мельче. Повторный
+      // отказ также должен заново сообщить о пределе текущей ветви.
+      if (sizes.get(x) === undefined && conditionDag(x)) sizes.delete(x);
+    }
+  }
+
+  function measureSize(x: object, depth: number): Size | undefined {
     let keys: string[] | undefined, length: number;
     if (Array.isArray(x)) length = x.length;
     else { keys = Object.keys(x); length = keys.length; }
@@ -91,20 +104,20 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
       if (count > valueBudgetCaps.expandedSize) { observe?.('value-expanded-size'); return; }
       if (height > valueBudgetCaps.depth) { observe?.('value-depth'); return; }
     }
-    const result: Size = [count, height];
-    sizes.set(x, result);
-    return result;
+    return [count, height];
   }
 
   // При сравнении данных сортируем ключи. В синтаксисе выражений порядок
   // полей литерала может влиять на результат keys и entries.
   // Числа получают общий ключ для обычного и точного представления.
-  function key(x: unknown, options?: { preserveOrder: boolean; checkedExpression?: boolean }): string | typeof unknown {
+  type KeyOptions = { preserveOrder: boolean; checkedExpression?: boolean };
+  type KeyIndex = { shapes: Map<string, string>; marked: WeakMap<object, string> };
+  function key(x: unknown, options?: KeyOptions, index?: KeyIndex): string | typeof unknown {
     const tokens: string[] = [];
     // Проверенный AST уже прошёл свой предел глубины. Длину его строк
     // учитываем в общем бюджете, ограничивая место под сохранённые ключи.
     const keyText = options?.checkedExpression ? (s: string) => spend(Math.floor(s.length / 8)) : text;
-    function append(v: unknown, depth: number): boolean {
+    function append(v: unknown, depth: number, output: string[]): boolean {
       if (!spend()) return false;
       if (!options?.checkedExpression && depth > valueBudgetCaps.depth) { observe?.('value-depth'); return false; }
       if (unavailable(v)) return false;
@@ -113,23 +126,41 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
         // Потерянные разряды JS-целого нельзя восстановить даже для
         // сравнения с точным значением внутри массива или объекта.
         if (n === undefined || n.startsWith('unsafe:') || !keyText(n)) return false;
-        tokens.push('n', n);
+        output.push('n', n);
       } else if (isOpaque(v)) {
         const type = fixtureType(v)!; // Конструктор Opaque всегда регистрирует тип.
         if (!keyText(v.$opaque) || !keyText(type)) return false;
-        tokens.push('o', JSON.stringify([type, v.$opaque]));
+        output.push('o', JSON.stringify([type, v.$opaque]));
       } else if (typeof v === 'string') {
         if (!keyText(v)) return false;
-        tokens.push(JSON.stringify(v));
-      } else if (v === null || typeof v === 'boolean') tokens.push(String(v));
-      else if (Array.isArray(v)) {
-        tokens.push('[');
-        for (let i = 0; i < v.length; i++) {
-          if (!Object.hasOwn(v, i) || !append(v[i], depth + 1)) return false;
-          tokens.push(',');
+        output.push(JSON.stringify(v));
+      } else if (v === null || typeof v === 'boolean') output.push(String(v));
+      else if (Array.isArray(v) || record(v)) return appendContainer(v, depth, output);
+      else return false;
+      return true;
+    }
+    function appendContainer(v: unknown[] | Record<string, unknown>, depth: number, output: string[]): boolean {
+      const graph = index && conditionDag(v);
+      if (index && graph) {
+        const previous = index.marked.get(v);
+        if (previous !== undefined) {
+          if (!options?.checkedExpression && depth + graph.depth > valueBudgetCaps.depth) {
+            observe?.('value-depth');
+            return false;
+          }
+          output.push(previous);
+          return true;
         }
-        tokens.push(']');
-      } else if (record(v)) {
+      }
+      const parts = index ? [] : output;
+      if (Array.isArray(v)) {
+        parts.push('[');
+        for (let i = 0; i < v.length; i++) {
+          if (!Object.hasOwn(v, i) || !append(v[i], depth + 1, parts)) return false;
+          parts.push(',');
+        }
+        parts.push(']');
+      } else {
         const fields = Object.keys(v);
         if (fields.length > left) {
           skipped = true;
@@ -137,17 +168,32 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
           return false;
         }
         if (!fields.every(keyText)) return false;
-        tokens.push('{');
+        parts.push('{');
         for (const field of options?.preserveOrder ? fields : fields.sort()) {
-          tokens.push(JSON.stringify(field), ':');
-          if (!append(v[field], depth + 1)) return false;
-          tokens.push(',');
+          parts.push(JSON.stringify(field), ':');
+          if (!append(v[field], depth + 1, parts)) return false;
+          parts.push(',');
         }
-        tokens.push('}');
-      } else return false;
+        parts.push('}');
+      }
+      if (index) {
+        const shape = parts.join('');
+        let id = index.shapes.get(shape);
+        if (id === undefined) index.shapes.set(shape, id = '#' + index.shapes.size);
+        if (graph) index.marked.set(v, id);
+        output.push(id);
+      }
       return true;
     }
-    return append(x, 0) ? tokens.join('') : unknown;
+    return append(x, 0, tokens) ? tokens.join('') : unknown;
+  }
+  // Упорядоченные ключи выражений в одном сравнении. Компактные ссылки
+  // идентичны для равных узлов графа и дерева, но только помеченные узлы
+  // при повторе не требуют повторного чтения полей и расхода шагов.
+  function orderedExpressionKeys(checkedExpression = false) {
+    const index: KeyIndex = { shapes: new Map(), marked: new WeakMap() };
+    const options = { preserveOrder: true, checkedExpression };
+    return (x: unknown): string | typeof unknown => key(x, options, index);
   }
   function equal(a: unknown, b: unknown): Truth {
     if (unavailable(a) || unavailable(b)) return unknown;
@@ -159,6 +205,8 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
     return x === unknown || y === unknown ? unknown : x === y;
   }
   const fits = (x: unknown): x is FixtureValue => !!size(x);
-  return { unknown, missing, blocked, spend, key, equal, fits, exhausted: () => left < 0,
+  return { unknown, missing, blocked, spend,
+    key: (x: unknown, options?: KeyOptions): string | typeof unknown => key(x, options),
+    orderedExpressionKeys, equal, fits, exhausted: () => left < 0,
     limited: () => skipped || left < 0, used: () => skipped || left < 0 ? work : work - left } as const;
 }

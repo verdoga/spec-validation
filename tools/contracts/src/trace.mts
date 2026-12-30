@@ -1,5 +1,6 @@
 import { contractGraph, prepareGraph } from './contract-graph.mjs';
 import { evaluateCondition } from './conditions.mjs';
+import { conditionDag } from './condition-dag.mjs';
 import { branchId, byMetric, hasBranches, outcomeId, predicate, type Hits } from './coverage.mjs';
 import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import { invariantIndex, valueInvariants } from './value-invariants.mjs';
@@ -13,6 +14,8 @@ import { recoveryTrace } from './recovery-trace.mjs';
 import { protocolOf } from './termination.mjs';
 import { outcomePolicy } from './transition-outcomes.mjs';
 import { orderCache, type EvaluationContext, type OrderCache } from './expression-time.mjs';
+import { observeOccurrences } from './expression-run-dag.mjs';
+import type { ConditionEvaluation } from './expression-run.mjs';
 import { observeTiming, timingEdges, timingFailures, timingPolicy, verifyTiming } from './timing.mjs';
 import type { Numeric } from './exact.mjs';
 import type { FixtureValue } from './fixture-values.mjs';
@@ -39,12 +42,30 @@ const emptyHits = (): Hits => byMetric(() => []);
 // Один узел условия может исполниться много раз внутри цикла или функции.
 // Храним значения обеих сторон в пределах конкретного правила и вызова.
 class ComparedValues extends Map<object, [Set<Numeric>, Set<Numeric>]> implements Comparisons {
+  readonly occurrences = new Map<string, [Set<Numeric>, Set<Numeric>]>();
+
+  constructor() {
+    super();
+    observeOccurrences(this, (path, expr, left, right) => {
+      this.add(expr, left, right);
+      let values = this.occurrences.get(path);
+      if (!values) this.occurrences.set(path, values = [new Set(), new Set()]);
+      values[0].add(left);
+      values[1].add(right);
+    });
+  }
+
   add(expression: object, left: Numeric, right: Numeric) {
     let values = this.get(expression);
     if (!values) this.set(expression, values = [new Set(), new Set()]);
     values[0].add(left);
     values[1].add(right);
   }
+}
+
+export function comparedAt(comparisons: Trace['comparisons'], rule: string, expr: object, path?: string) {
+  const values = comparisons.get(rule);
+  return path === undefined ? values?.get(expr) : values instanceof ComparedValues ? values.occurrences.get(path) : undefined;
 }
 
 class SimulationFailure extends Error {
@@ -146,9 +167,12 @@ export function createSimulator(ir: Spec) {
   function run(item: Scenario, graph?: ScenarioGraph, observations?: Trace[], change?: Replay) {
     return execute(runtime, item, graph, observations, change);
   }
-  function calls(item: Scenario) {
+  function calls(item: Scenario, diagnostics?: Diagnostic[]) {
     const observations: Trace[] = [];
-    if (item.status === 'passed' || item.status === 'negative') run(item, undefined, observations);
+    if (item.status === 'passed' || item.status === 'negative') {
+      const result = run(item, undefined, observations);
+      if (diagnostics) diagnostics.push(...result.diagnostics.filter(d => d.reason === 'evaluation-observations'));
+    }
     return observations;
   }
   // Для разбора контрпримера нужны и шаги, выполненные до ошибки.
@@ -380,15 +404,23 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
     if (expr === undefined) return true;
     const ctx = call.context;
     let value: boolean | null;
+    const evaluation: ConditionEvaluation | undefined = conditionDag(expr) && {};
     const observed = observations && (call.comparisons?.get(rule.id) ?? new ComparedValues());
     try { value = evaluateCondition(expr, { ...ctx, state: ctx[phase],
-      trace: phase === 'new' ? afterTrace : trace, complete: true, [orderCache]: eventIndex }, observed); }
+      trace: phase === 'new' ? afterTrace : trace, complete: true, [orderCache]: eventIndex }, observed, evaluation); }
     catch (e) { stop('INVALID_CONDITION', e instanceof Error ? e.message : String(e), call.step, rule); }
     if (value === null && defer) {
       pending.push([rule, call]);
       return true;
     }
-    if (value === null) stop('CONDITION_UNKNOWN', 'Недостаточно данных для ' + rule.id, call.step, rule);
+    if (value === null) {
+      const limit = evaluation?.observationLimit;
+      if (limit !== undefined) {
+        stop('CONDITION_UNKNOWN', `Достигнут предел наблюдений сравнений (${limit}) для ${rule.id}`, call.step, rule,
+          { reason: 'evaluation-observations', limit });
+      }
+      stop('CONDITION_UNKNOWN', 'Недостаточно данных для ' + rule.id, call.step, rule);
+    }
     if (observed) {
       call.comparisons ??= new Map();
       call.comparisons.set(rule.id, observed);

@@ -2,6 +2,7 @@ import { DirectedGraph, type MultiDirectedGraph } from 'graphology';
 import { contractGraph, prepareGraph, traversalGraph } from './contract-graph.mjs';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { analyzeCheckedCondition, conditionGroupIssue, conditionPaths, validateCondition, validateExpression } from './conditions.mjs';
+import { useInspectionSchema } from './expression-check-dag.mjs';
 import { conditionOrigin } from './condition-origin.mjs';
 import { prepareCondition } from './expression-run.mjs';
 import { predicate } from './coverage.mjs';
@@ -476,7 +477,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     const events = new Set<string>(), pathOwners = new Map<string, Set<string>>();
     const pending: Parameters<ReportRule>[] = [];
     const defer: ReportRule = (...args) => { pending.push(args); };
-    const options: ExpressionOptions = {
+    const options: ExpressionOptions = useInspectionSchema({
       valueOnly: !!r.subject,
       variantPath: true,
       skipPath: missingOwners.get(r),
@@ -494,7 +495,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
         return true;
       },
       validType: name => ['number', 'array', 'object'].includes(name) || !!known(name),
-    };
+    }, () => pending.length);
     return withRule(r.id, () => {
       const validation = policy ? [] : validateCondition(expr, options);
       const issues = policy || validation.length || pending.length || missingOwners.has(r)

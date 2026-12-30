@@ -1,6 +1,8 @@
 import { evaluateCondition, validateExpression } from './conditions.mjs';
+import { conditionDag } from './condition-dag.mjs';
 import { predicate } from './coverage.mjs';
 import { inspect } from './expression-check.mjs';
+import type { AssertionInspection } from './expression-check-dag.mjs';
 import { possibleAnswers } from './formalization-conditions.mjs';
 import { operationFormalization, type OperationFormalization, type FormalizationRuleStatus } from './formalization-matrix.mjs';
 import { orderOps } from './expression-operators.mjs';
@@ -41,10 +43,14 @@ const relations = new Set(['transition', 'call', 'flow', 'derive', 'inputFlow', 
 const assertions = new Set(['requires', 'ensures', 'invariant']);
 
 function usesTrace(expr: unknown) {
-  const pending = [expr];
+  const pending = [expr], seen = new WeakSet<object>();
   while (pending.length) {
     const node = pending.pop();
     if (!node || typeof node !== 'object' || Object.hasOwn(node, 'literal')) continue;
+    if (conditionDag(node)) {
+      if (seen.has(node)) continue;
+      seen.add(node);
+    }
     for (const key of Object.keys(node)) {
       if (orderOps.has(key) || key === 'next') return true;
       pending.push((node as Record<string, unknown>)[key]);
@@ -59,7 +65,8 @@ export function behavioralRule(rule: Rule) {
   return relations.has(rule.kind) || assertions.has(rule.kind) || rule.kind === 'outcome';
 }
 
-function applicability(rule: Rule, countFalseAssertion: boolean, fixedTruths = new WeakMap<object, boolean | null>()) {
+function applicability(rule: Rule, countFalseAssertion: boolean, fixedTruths = new WeakMap<object, boolean | null>(),
+    assertion: AssertionInspection = {}) {
   if (!behavioralRule(rule)) return 'inapplicable';
   if (rule.kind === 'outcome') return rule.args[2] === 'forbidden' ? 'applicable' : 'inapplicable';
   if (timingPolicy(rule.kind)) {
@@ -68,11 +75,11 @@ function applicability(rule: Rule, countFalseAssertion: boolean, fixedTruths = n
   const relation = relations.has(rule.kind);
   const expr = predicate(rule);
   if (expr === undefined) return relation ? 'applicable' : 'inapplicable';
-  const { diagnostics: issues, paths } = inspect(expr, { valueOnly: !!rule.subject }, true, undefined, fixedTruths);
+  const { diagnostics: issues, paths } = inspect(expr, { valueOnly: !!rule.subject }, true, undefined, fixedTruths, assertion);
   if (issues.length) return issues.some(d => d.code === 'condition.limit') ? 'unchecked' : 'invalid';
   const value = evaluateCondition(expr);
   if (value !== null) return (relation ? value : countFalseAssertion && !value) ? 'applicable' : 'inapplicable';
-  const { canPass, canFail } = possibleAnswers(expr, fixedTruths);
+  const { canPass, canFail } = possibleAnswers(expr, fixedTruths, assertion);
   return canPass && (relation || canFail && (paths.length > 0 || usesTrace(expr))) ? 'applicable' : 'inapplicable';
 }
 
@@ -161,7 +168,8 @@ export function analyzeFormalization(ir: Spec, diagnostics: readonly Diagnostic[
     if (!operation && (!behavioral || !subject && behavior.has(owner))) continue;
     const problems = ruleErrors(rule), limits = problems.filter(d => d.code === 'condition.limit');
     const fixedTruths = new WeakMap<object, boolean | null>();
-    const status = limits.length ? 'unchecked' : applicability(rule, false, fixedTruths);
+    const assertion = operation && assertions.has(rule.kind) && rule.kind !== 'requires' ? {} : undefined;
+    const status = limits.length ? 'unchecked' : applicability(rule, false, fixedTruths, assertion);
     const conflict = impossible.get(owner);
     if (operation) {
       const checkedAtomic = rule.kind === 'atomic' && typeof rule.args[0] === 'string' && snapshots.get(owner) === rule.args[0] &&
@@ -172,7 +180,7 @@ export function analyzeFormalization(ir: Spec, diagnostics: readonly Diagnostic[
         : behavioral && !(rule.kind === 'outcome' && rule.args[2] === 'allowed') ? 'inapplicable' : 'declared';
       const causes = problems.flatMap(d => d.id ? [d.id] : []);
       const conflictCause = causes.length || ruleStatus !== 'rejected' ? undefined : conflict?.values().next().value;
-      operation.add(rule, ruleStatus, conflictCause ? [conflictCause] : causes, fixedTruths, parameterEntry?.parameter);
+      operation.add(rule, ruleStatus, conflictCause ? [conflictCause] : causes, fixedTruths, parameterEntry?.parameter, assertion);
     }
     if (!behavioral || !subject && behavior.has(owner)) continue;
     if (status === 'unchecked') {

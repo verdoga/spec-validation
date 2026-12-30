@@ -207,10 +207,15 @@ export const projectionKey = (selector: string, outcome?: string) =>
 // схемы отдельно передаём шаблон, где * отличает любой элемент от первого.
 export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: ((path: string) => void) | undefined,
     { skipPath, variantPath, discriminatorPaths }: Pick<ExpressionOptions, 'skipPath' | 'variantPath' | 'discriminatorPaths'>,
-    mode?: 'kinds', expressionPath?: () => string) {
+    mode?: 'kinds', expressionPath?: () => string, observeSkip?: () => void) {
   // Одинаковый путь в разных операциях может иметь разные типы.
   const caches = new Map<string | undefined, Map<string, ExpressionInfo>>();
   const inactiveCaches = new Map<string | undefined, Map<string, ExpressionInfo>>();
+  function skip(path: string, selector: string) {
+    if (!skipPath) return false;
+    observeSkip?.();
+    return skipPath(path, selector);
+  }
   function read(path: string, optional: boolean, selector: string, outcome?: string, guards?: PathGuard[], event?: string) {
     const value = resolvePath?.(path, optional ? 'kinds' : undefined, selector, outcome, guards, event, expressionPath?.());
     return resolved(optional && Array.isArray(value) && value.length === 1 ? value[0] : value);
@@ -276,7 +281,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     const inactivePath = !!mode || !!current.inactivePath;
     const binding = current.binding ?? source.binding ?? (source.selector?.includes('.*') ? source : undefined);
     // Кеш схемы общий, но непроверенные вхождения показываем по отдельности.
-    if (!inactivePath && event === undefined && skipPath?.(path, selector)) {
+    if (!inactivePath && event === undefined && skip(path, selector)) {
       collectPath?.(path);
       return { path, selector, outcome, type: 'dynamic', unchecked: true };
     }

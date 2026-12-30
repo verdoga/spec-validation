@@ -1,7 +1,10 @@
 import { predicate } from './coverage.mjs';
 import { evaluateCondition } from './conditions.mjs';
 import { inspect } from './expression-check.mjs';
-import { createSimulator } from './trace.mjs';
+import { comparedAt, createSimulator } from './trace.mjs';
+import { conditionDag } from './condition-dag.mjs';
+import { observeOccurrences } from './expression-run-dag.mjs';
+import type { ConditionEvaluation, EvaluationObserver } from './expression-run.mjs';
 import { arrayType, integerRange, typeIndex, type TypeIndex } from './trace-types.mjs';
 import { boundaryExpressions, countCondition, integral, type Analysis, type Comparison } from './boundary-expressions.mjs';
 import { boundaryFields } from './boundary-fields.mjs';
@@ -60,7 +63,14 @@ interface Entry {
   position: number;
   paths: string[];
   comparisons: Comparison[];
-  count?: ReturnType<typeof countCondition>;
+  count?: { path: string; projection: ReturnType<typeof countCondition> };
+}
+
+interface ReachabilityTarget {
+  comparison: Comparison;
+  point: BoundaryPoint;
+  value: Numeric | undefined;
+  limited?: true;
 }
 
 type Probe = (Comparison & { entry: Entry }) | (Omit<Threshold, 'schema'> & {
@@ -228,38 +238,95 @@ function conditions(rules: Rule[], analyze: (rule: Rule, condition: unknown) => 
     }
   }
 
-  function unreachable(entry: Entry, comparison: Comparison, value: Numeric | undefined) {
-    const { reference, expr } = comparison;
-    if (!reference) return;
+  function syntheticProbe(entry: Entry, reference: NonNullable<Comparison['reference']>, value: Numeric | undefined) {
     const { path, measure } = reference;
-    const { rule, position, paths } = entry;
-    const parts = path.split('.');
-    const leaf = parts.pop()!;
-    const context = parts.reduceRight<Record<string, unknown>>((child, key) => ({ [key]: child }), { [leaf]: value });
-    function evaluate(other: Entry, observed?: Set<object>) {
+    const { rule, position } = entry;
+    let synthetic: Record<string, unknown> | undefined;
+    function context() {
+      if (synthetic) return synthetic;
+      const parts = path.split('.');
+      const leaf = parts.pop()!;
+      return synthetic = parts.reduceRight<Record<string, unknown>>((child, key) => ({ [key]: child }), { [leaf]: value });
+    }
+    function evaluate(other: Entry, observed?: EvaluationObserver, trace?: ConditionEvaluation) {
       if (measure === 'items' && other.paths.length) {
-        if (other.count === undefined) other.count = countCondition(other.condition, path);
-        if (!other.count) return null;
-        return evaluateCondition(other.count.expr, context, observed);
+        if (other.count?.path !== path) other.count = { path, projection: countCondition(other.condition, path) };
+        const { projection } = other.count;
+        if (!projection) return null;
+        return evaluateCondition(projection.expr, context(), observed, trace);
       }
-      return evaluateCondition(other.condition, context, observed);
+      return evaluateCondition(other.condition, context(), observed, trace);
     }
     const first = rule.kind === 'requires' || rule.kind === 'invariant';
-    let rejected = Infinity;
+    let rejected = Infinity, limited = false;
     for (const group of [constants, required.get(path) ?? []]) for (const other of group) {
       if (other.position >= rejected || first && other.position >= position) break;
-      if (evaluate(other) === false) rejected = other.position;
+      const trace: ConditionEvaluation | undefined = conditionDag(other.condition) && {};
+      if (evaluate(other, undefined, trace) === false) rejected = other.position;
+      if (trace?.limits?.includes('evaluation-observations')) limited = true;
     }
-    if (rejected < position) return 'precondition';
-    if (entry.condition !== expr && paths.every(p => p === path)) {
+    return { rejected, limited, evaluate };
+  }
+
+  function unreachable(entry: Entry, comparison: Comparison, value: Numeric | undefined):
+      { reason?: 'precondition' | 'short-circuit'; limited?: boolean } | undefined {
+    const { reference, expr } = comparison;
+    if (!reference) return;
+    const { rejected, limited, evaluate } = syntheticProbe(entry, reference, value);
+    if (rejected < entry.position) return { reason: 'precondition' };
+    if (entry.condition !== expr && entry.paths.every(p => p === reference.path)) {
       const observed = new Set<object>();
       const outcome = evaluate(entry, observed);
-      const target = measure === 'items' ? entry.count?.copies.get(expr) : expr;
-      if (outcome !== null && target && !observed.has(target)) return 'short-circuit';
+      const target = reference.measure === 'items' ? entry.count?.projection?.copies.get(expr) : expr;
+      if (outcome !== null && target && !observed.has(target)) return { reason: 'short-circuit' };
     }
-    if (rejected < Infinity) return 'precondition';
+    return rejected < Infinity ? { reason: 'precondition' } : { limited };
   }
-  return { entries, unreachable };
+
+  function groupReachability(entry: Entry, targets: ReachabilityTarget[]) {
+    const groups = new Map<string, {
+      reference: NonNullable<Comparison['reference']>;
+      value: Numeric | undefined;
+      targets: ReachabilityTarget[];
+    }>();
+    for (const target of targets) {
+      const { comparison: { reference }, value } = target;
+      if (!reference) continue;
+      const valueKey = typeof value === 'object' ? numberKey(value) : Object.is(value, -0) ? '-0' : value;
+      const key = JSON.stringify([reference.path, reference.measure, valueKey]);
+      const group = groups.get(key);
+      if (group) group.targets.push(target);
+      else groups.set(key, { reference, value, targets: [target] });
+    }
+    for (const { reference, value, targets } of groups.values()) {
+      const before = syntheticProbe(entry, reference, value);
+      const unseen = new Set<string>();
+      let outcome: boolean | null = null;
+      const trace: ConditionEvaluation = {};
+      if (before.rejected >= entry.position && entry.paths.every(p => p === reference.path)) {
+        for (const { comparison } of targets) {
+          if (entry.condition !== comparison.expr) unseen.add(comparison.expressionPath);
+        }
+        if (unseen.size) {
+          // Запоминаем только позиции, нужные для этой пробы. Отмеченные
+          // сравнения удаляем, а сами точки остаются в порядке отчёта.
+          const observer = observeOccurrences({ add() {} }, p => unseen.delete(p));
+          outcome = before.evaluate(entry, observer, trace);
+        }
+      }
+      const limited = before.limited || trace.limits?.includes('evaluation-observations');
+      for (const target of targets) {
+        const reason = before.rejected >= entry.position && outcome !== null && unseen.has(target.comparison.expressionPath)
+          ? 'short-circuit' : before.rejected < Infinity ? 'precondition' : undefined;
+        if (reason) {
+          target.point.reason = reason;
+          target.point.available = false;
+        } else if (limited) target.limited = true;
+      }
+    }
+  }
+
+  return { entries, unreachable, groupReachability };
 }
 
 function observations(calls: Call[], measure: Measure | undefined, select: SelectValues) {
@@ -358,7 +425,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   const simulator = accepted.length ? createSimulator(replaySpec ?? ir) : undefined;
   const index = (replaySpec ? undefined : simulator?.index) ?? typeIndex(ir), { types } = index;
   for (const scenario of accepted) {
-    for (const call of simulator!.calls(scenario)) {
+    for (const call of simulator!.calls(scenario, diagnostics)) {
       const row = { scenario: scenario.id, call };
       const group = byOperation.get(call.operation);
       if (group) group.push(row);
@@ -451,9 +518,9 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   for (const op of ir.operations) {
     const local = rules.get(op.id) ?? [], calls = byOperation.get(op.id) ?? [];
     const analyze = local.length ? boundaryExpressions(op, rules, operations, index, field => shape(types, field)) : undefined;
-    const { entries, unreachable } = conditions(local, (rule, condition) => analyze && checked(rule, analyze(condition)));
+    const { entries, unreachable, groupReachability } = conditions(local, (rule, condition) => analyze && checked(rule, analyze(condition)));
     function add(path: string, shape: ComparisonShape | undefined, condition: { id: string; source?: SourceLocation },
-        comparison: Probe) {
+        comparison: Probe, targets?: ReachabilityTarget[]) {
       const { operator, threshold, measure } = comparison;
       const expression = 'expr' in comparison ? comparison : undefined;
       const pointer = expression?.pointer ?? '';
@@ -470,7 +537,8 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
       }
       const domain = 'domain' in comparison ? comparison.domain : undefined;
       const observed = 'observed' in comparison ? comparison.observed : observations(calls, 'value',
-        call => call.comparisons.get(rule)?.get(comparison.expr)?.[comparison.side] ?? []);
+        call => comparedAt(call.comparisons, rule, comparison.expr,
+          conditionDag(comparison.entry.condition) ? comparison.expressionPath : undefined)?.[comparison.side] ?? []);
       const discrete = integerNeighbors(shape, threshold);
       for (const [i, position] of (['below', 'at', 'above'] as const).entries()) {
         const value = neighbor(threshold, i - 1, discrete);
@@ -483,7 +551,12 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
         }
         const key = reason ? undefined : numberKey(value);
         const evidence = key === undefined ? [] : observed.get(key) ?? [];
-        if (expression && !reason && !evidence.length) reason = unreachable(expression.entry, expression, value);
+        const probe = expression && !reason && !evidence.length && expression;
+        if (probe && !targets) {
+          const outcome = unreachable(probe.entry, probe, value);
+          reason = outcome?.reason;
+          if (outcome?.limited) unsupported.push({ ...common, id, position, value, reason: 'evaluation-observations' });
+        }
         // Фактическое типизированное значение уже доказывает допустимость длины.
         if (domain && !reason && !evidence.length && typeof value === 'number') {
           const result = domain.probe(value);
@@ -497,6 +570,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
           available: !reason, ...(reason && { reason }), evidence };
         if (expression?.sources) boundaryInputs.set(point, expression.sources);
         points.push(point);
+        if (probe && targets) targets.push({ comparison: probe, point, value });
       }
     }
     fields.visit(op, (info, path, node, select) => {
@@ -522,8 +596,19 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
           measure: info.measure, operator: finite === 'type-limit' ? 'type' : 'pattern', reason });
       }
     });
-    for (const entry of entries) for (const comparison of entry.comparisons) {
-      add(comparison.path, comparisonShape(comparison, index, rules), entry.rule, { ...comparison, entry });
+    for (const entry of entries) {
+      const targets = conditionDag(entry.condition) && [] as ReachabilityTarget[];
+      for (const comparison of entry.comparisons) {
+        add(comparison.path, comparisonShape(comparison, index, rules), entry.rule, { ...comparison, entry }, targets);
+      }
+      if (targets) {
+        groupReachability(entry, targets);
+        for (const { point, limited } of targets) {
+          if (!limited) continue;
+          const { evidence, available, ...details } = point;
+          unsupported.push({ ...details, reason: 'evaluation-observations' });
+        }
+      }
     }
   }
   const applicable = points.filter(p => p.available);

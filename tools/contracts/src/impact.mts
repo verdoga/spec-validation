@@ -2,6 +2,7 @@ import { analyzeSpec, type Analysis } from "./analysis.mjs";
 import { predicate } from "./coverage.mjs";
 import { contractGraph } from "./contract-graph.mjs";
 import { inspect } from "./expression-check.mjs";
+import { useInspectionSchema } from "./expression-check-dag.mjs";
 import { createSimulator } from "./trace.mjs";
 import { impactWalker } from "./impact-walk.mjs";
 import { sitePath, stopOutcomes } from "./iterations.mjs";
@@ -78,7 +79,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers?: Map<string, Transfer
     // В графе данных inState(P.A) и path(state.P) имеют общий путь.
     // Только явное чтение пути зависит от всех состояний протокола.
     const refs = new Set<string>();
-    inspect(expr, {
+    inspect(expr, useInspectionSchema({
       validState(name) {
         refs.add(name);
         return true;
@@ -88,7 +89,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers?: Map<string, Transfer
         if (name && protocols.has(name)) refs.add(name);
         return undefined;
       },
-    });
+    }, () => 0)); // Все наблюдения здесь добавляются в множество ссылок.
     for (const ref of refs) link(ref, rule.id, "data", "operand", rule.id);
   }
   graphs.behavior.forEachNode((key, attr) => {

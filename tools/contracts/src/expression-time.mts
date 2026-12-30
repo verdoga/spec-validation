@@ -47,15 +47,15 @@ export interface EvaluationContext {
   iteration?: unknown;
 }
 
-type Run = (expr: unknown, context: EvaluationContext) => unknown;
+type Run = (expr: unknown, context: EvaluationContext, operand?: number) => unknown;
 
 export function sameSnapshot(left: unknown, right: unknown, meter: Budget): Truth {
   const same = meter.equal(left, right);
   return same === true ? sameFixtureTypes(left, right, meter.spend) ?? unknown : same;
 }
 
-export function history(op: string, name: string, ctx: EvaluationContext, meter: Budget): unknown {
-  if (op === 'old' || op === 'new') return read(ctx, op + '.' + name);
+export function history(op: string, name: string, ctx: EvaluationContext, meter: Budget, get = read): unknown {
+  if (op === 'old' || op === 'new') return get(ctx, op + '.' + name);
   const start = read(ctx, 'old.' + name), end = read(ctx, 'new.' + name);
   if (start === unknown || end === unknown) return unknown;
   const same = unavailable(start) || unavailable(end) ? start === end :
@@ -63,10 +63,10 @@ export function history(op: string, name: string, ctx: EvaluationContext, meter:
   return op === 'changed' ? negate(same) : same;
 }
 
-export function state(op: string, member: string, ctx: EvaluationContext): Truth {
+export function state(op: string, member: string, ctx: EvaluationContext, get = read): Truth {
   const i = member.lastIndexOf('.'), name = member.slice(0, i), target = member.slice(i + 1);
   const matches = (slot: 'state' | 'old' | 'new'): Truth => {
-    const value = read(ctx, slot + '.' + name);
+    const value = get(ctx, slot + '.' + name);
     return unavailable(value) ? unknown : value === target || value === member;
   };
   if (op === 'inState') return matches('state');
@@ -74,10 +74,21 @@ export function state(op: string, member: string, ctx: EvaluationContext): Truth
   return op === 'entered' ? and(negate(was), now) : and(was, negate(now));
 }
 
-export function temporal(op: string, a: unknown, ctx: EvaluationContext, run: Run, meter: Budget): Truth {
+export function temporal(op: string, a: unknown, ctx: EvaluationContext, run: Run, meter: Budget,
+    access?: (value: unknown, key?: string) => void): Truth {
+  access?.(ctx, 'trace');
+  access?.(ctx, 'index');
+  access?.(ctx, 'complete');
   const { trace, index = 0, complete = true } = ctx;
+  if (Array.isArray(trace)) access?.(trace, 'length');
   if (!Array.isArray(trace) || !Number.isInteger(index) || index < 0 || index >= trace.length) return unknown;
-  const at = (e: unknown, i: number): Truth => bool(run(e, { ...trace[i], trace, index: i, complete, assignable: ctx.assignable }));
+  const at = (e: unknown, i: number, operand?: number): Truth => {
+    access?.(trace, String(i));
+    const context = trace[i];
+    access?.(context);
+    access?.(ctx, 'assignable');
+    return bool(run(e, { ...context, trace, index: i, complete, assignable: ctx.assignable }, operand));
+  };
   if (op === 'next') return index + 1 < trace.length ? at(a, index + 1) : complete ? false : unknown;
   // Сильный until. Учитываем истинность левой части на префиксе.
   let prefix: Truth = true, accepted: Truth = false;
@@ -87,8 +98,8 @@ export function temporal(op: string, a: unknown, ctx: EvaluationContext, run: Ru
     else if (op === 'eventually') accepted = or(accepted, at(a, i));
     else {
       if (!Array.isArray(a)) return unknown;
-      accepted = or(accepted, and(prefix, at(a[1], i)));
-      if (accepted !== true) prefix = and(prefix, at(a[0], i));
+      accepted = or(accepted, and(prefix, at(a[1], i, 1)));
+      if (accepted !== true) prefix = and(prefix, at(a[0], i, 0));
     }
     if (accepted === true) return true;
     if (prefix === false) return accepted;

@@ -39,17 +39,23 @@ node tools/validators/validate.mjs --root tools/contracts/examples/counters \
 ## Как читать достигнутый предел
 
 `unknownSummary.counts` распределяет все неизвестные исходы по категориям.
-`unknownSummary.limits` считает исходы, затронутые каждой парой `code` и
-`phase`. Один исход может попасть в несколько таких счётчиков. В
-`threshold` указан действующий порог, если у предела единая числовая
-граница. `option` называет [настраиваемый лимит](../cli/limits.md).
-Без него действует фиксированная граница.
+`unknownSummary.limits` группирует пределы по `code` и `phase`.
+В каждой строке `outcomes` учитывает каждый затронутый исход один раз.
+В `threshold` указан действующий числовой порог, если он определён.
+`option` называет [настраиваемый лимит](../cli/limits.md).
+
+Для `condition-evaluation-observations` сводка группирует исходы также по
+фактическому `threshold`. При достижении разных порогов одна пара `code` и
+`phase` может занимать несколько строк. Строка получает
+`option: "condition-work"`, когда порог равен действующему `condition-work`.
+В `diagnosis.limits` отдельного исхода сохраняется пара `{code, phase}`.
+[Наблюдения за сравнениями](../conditions/context.md#наблюдения-за-сравнениями)
 
 | Источник | Коды и фазы |
 |---|---|
 | Доступная работа | `global-work` действует на весь этап, `operation-work` на одну операцию. Фаза показывает, где исчерпана работа, например `prepare`, `outcome-proof` или `state-proof` |
 | Объём модели | `operation-rules`, `operation-parameters` и `operation-protocols` действуют на `prepare`. `operation-outcomes` относится к `outcome`, а `protocol-states` к `state` |
-| Проверка и вычисление условий | `condition-nodes`, `condition-work` и `condition-depth` относятся к проверке формы. `condition-active-depth` и `condition-function-parameters` относятся к раскрытию и форме функций. `condition-evaluation-*` указывает фиксированные ограничения вычисления, например на размер диапазона, число кодовых точек или разрядность точного числа |
+| Проверка и вычисление условий | `condition-nodes`, `condition-work` и `condition-depth` относятся к проверке формы. `condition-active-depth` и `condition-function-parameters` относятся к раскрытию и форме функций. Большинство кодов `condition-evaluation-*` описывают фиксированные ограничения вычисления, например на размер диапазона, число кодовых точек или разрядность точного числа. `condition-evaluation-observations` относится к наблюдениям за сравнениями, порог учитывает развёрнутый размер условия и `condition-work` |
 | Проекция и перебор | `proof-depth` и `proof-type-index-work` относятся к доказательствам. `operation-search-work` делится между исходами операции, `outcome-search-work` относится к одному исходу. `candidate-combinations` ограничивает число испытуемых комбинаций |
 | Значения и образцы | `fixture-*` относится к базовой фикстуре, `sample-*` к подсказкам и первичным образцам, `expanded-sample-*` к расширенной выборке. Фаза указывает, строились ли аргументы, результат или снимок. `normalization-*`, `value-*` и `candidate-value-work` относятся к проверке значений. `pattern-test` и `pattern-search` обозначают фиксированные защиты проверки или поиска строк по шаблону |
 

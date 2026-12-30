@@ -5,6 +5,7 @@ import { historyOps, operation } from './expression-operators.mjs';
 import { arrayType, type TypeIndex } from './trace-types.mjs';
 import { sitePath } from './iterations.mjs';
 import { compareNumbers, exactOps, isNumeric, type Numeric } from './exact.mjs';
+import { conditionDag, restoreConditionDag } from './condition-dag.mjs';
 import type { Spend } from './value-operators.mjs';
 import type { Operation, Rule } from './model.mjs';
 import type { ExpressionInfo, Inspection, OperationVisit, PathGuard, PathMode, Visitor } from './expression-model.mjs';
@@ -42,6 +43,7 @@ interface Walk {
 export interface Comparison {
   expr: object;
   pointer: string;
+  expressionPath: string;
   path: string;
   side: 0 | 1;
   threshold?: Numeric;
@@ -53,7 +55,7 @@ export interface Comparison {
   alternatives: Shape[];
 }
 
-type Pending = Omit<Comparison, 'alternatives'> & { expressionPath: string; inputs: Set<DomainInfo | undefined> };
+type Pending = Omit<Comparison, 'alternatives'> & { inputs: Set<DomainInfo | undefined> };
 export interface Analysis extends Inspection { comparisons: Comparison[] }
 
 function isComparison(op: string): op is keyof typeof reverse {
@@ -86,9 +88,20 @@ function thresholdOf(expr: unknown, spend: Spend): Numeric | null | undefined {
 export function countCondition(condition: unknown, path: string) {
   let valid = true;
   const copies = new Map<object, object>(), aliases = new Set([path]);
+  const memo = conditionDag(condition) && new WeakMap<object, Map<string, unknown>>();
   const source = (x: unknown) => record(x) && typeof x.path === 'string' && aliases.has(x.path);
   function project(x: unknown): unknown {
     if (!valid) return;
+    if (!memo || !x || typeof x !== 'object') return copyNode(x);
+    let scopes = memo.get(x);
+    if (!scopes) memo.set(x, scopes = new Map());
+    const key = JSON.stringify([...aliases]);
+    if (scopes.has(key)) return scopes.get(key);
+    const result = copyNode(x);
+    scopes.set(key, result);
+    return result;
+  }
+  function copyNode(x: unknown): unknown {
     if (Array.isArray(x)) return x.map(project);
     if (!record(x) || 'literal' in x) return x;
     if (source(x.count)) return x.count;
@@ -109,10 +122,14 @@ export function countCondition(condition: unknown, path: string) {
       }
     }
     const copy = Object.fromEntries(Object.entries(x).map(([key, value]) => [key, project(value)]));
-    copies.set(x, copy);
+    if (!memo) copies.set(x, copy);
     return copy;
   }
   const expr = project(condition);
+  if (valid && memo) {
+    try { restoreConditionDag(expr); }
+    catch { return null; }
+  }
   return valid ? { expr, copies } : null;
 }
 
@@ -440,8 +457,8 @@ export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<str
     const visitor: Visitor = { atPath: path => { currentPath = path; }, bind, repeated, advance, accumulator, operation: visit };
     const result: Inspection = inspect(expr, { resolvePath, variantPath: true }, true, visitor);
     const comparisons: Comparison[] = [];
-    for (const { inputs, expressionPath, ...comparison } of found.values()) {
-      currentPath = expressionPath;
+    for (const { inputs, ...comparison } of found.values()) {
+      currentPath = comparison.expressionPath;
       const choices = [...inputs].flatMap(domains);
       const alternatives = [...new Set(choices.filter(x => x.measure === comparison.measure))];
       const sources = new Map<string, BoundaryInput>();

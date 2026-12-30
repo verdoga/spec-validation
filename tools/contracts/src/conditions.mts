@@ -1,5 +1,6 @@
 /** JSON-AST выражений Spec. Не выполняет код проверяемого проекта. */
 import { conditionMeasurement, currentLimits } from './compute-limits.mjs';
+import { conditionDag } from './condition-dag.mjs';
 import { validateCondition } from './expression-check.mjs';
 import { evaluateCheckedCondition } from './expression-run.mjs';
 import { budget, issue, own, primitive, record, unknown, type Budget, type Primitive } from './expression-values.mjs';
@@ -20,11 +21,20 @@ type Limits = { label: string; rules: Restriction[] };
 
 const unwrap = (x: unknown) => own(x, 'literal') && primitive(x.literal) ? x.literal : x;
 
-function flatten(part: unknown, target: unknown[], visit: () => boolean): boolean {
-  if (!visit()) return false;
-  if (own(part, 'and') && Array.isArray(part.and)) return part.and.every(child => flatten(child, target, visit));
-  if (unwrap(part) !== true) target.push(part);
-  return true;
+function conjuncts(operands: readonly unknown[], meter: Budget, bounded: boolean): unknown[] | undefined {
+  const clauses: unknown[] = [], seen = new WeakSet<object>();
+  function flatten(part: unknown): boolean {
+    const marked = part && typeof part === 'object' && conditionDag(part) ? part : undefined;
+    if ((bounded || marked) && !meter.spend()) return false;
+    if (marked) {
+      if (seen.has(marked)) return true;
+      seen.add(marked);
+    }
+    if (own(part, 'and') && Array.isArray(part.and)) return part.and.every(flatten);
+    if (unwrap(part) !== true) clauses.push(part);
+    return true;
+  }
+  if (operands.every(flatten)) return clauses;
 }
 
 const comparison = (name: string): name is Comparison => Object.hasOwn(reverse, name);
@@ -88,12 +98,11 @@ export function conditionGroupIssue(operands: readonly unknown[]): Inspection['d
 }
 
 function conjunctionConflict(operands: readonly unknown[], meter: Budget, bounded = false): string | undefined {
-  const clauses: unknown[] = [], required = new Set<string>(), limits = new Map<string, Limits>();
+  const clauses = conjuncts(operands, meter, bounded);
+  if (!clauses) return;
+  const required = new Set<string>(), limits = new Map<string, Limits>();
   const negative: (string | typeof unknown)[][] = [];
-  const visit = bounded ? meter.spend : () => true;
-  if (!operands.every(part => flatten(part, clauses, visit))) return;
-  const keyOptions = { preserveOrder: true, checkedExpression: bounded };
-  const signature = (part: unknown) => meter.key(part, keyOptions);
+  const signature = meter.orderedExpressionKeys(bounded);
   // Ключ всего сравнения нужен для сопоставления с отрицанием. Для
   // ограничений достаточно ключа левой части и самого правого значения.
   const fullKeys = !bounded || clauses.some(part => own(part, 'not'));
@@ -102,8 +111,8 @@ function conjunctionConflict(operands: readonly unknown[], meter: Budget, bounde
     // Для not(and(...)) нужны все части отрицаемой группы. Не раскрываем
     // альтернативы и не строим ключ заново для каждого уровня вложенных and.
     if (own(part, 'not')) {
-      const group: unknown[] = [];
-      if (!flatten(part.not, group, visit)) return;
+      const group = conjuncts([part.not], meter, bounded);
+      if (!group) return;
       const keys: (string | typeof unknown)[] = [];
       for (const item of group) {
         keys.push(signature(item));
@@ -135,7 +144,7 @@ function conjunctionConflict(operands: readonly unknown[], meter: Budget, bounde
       const length = (path?.length ?? 0) + (typeof b === 'string' ? b.length : 0);
       if (!meter.spend(1 + Math.floor(length / 64))) return;
     }
-    const subject = path ?? signature(a);
+    const subject = path === undefined ? signature(a) : 'path:' + path;
     if (subject === unknown) continue;
     let entry = limits.get(subject);
     if (!entry) {

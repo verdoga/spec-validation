@@ -1,7 +1,14 @@
 import { compareNumbers, isNumeric, numberSize, type Numeric } from './exact.mjs';
 import { fixtureType, isOpaque, type FixtureValue } from './fixture-values.mjs';
 import { inherits } from './ancestry.mjs';
+import { conditionDag } from './condition-dag.mjs';
+import { currentLimits } from './compute-limits.mjs';
 import { inspect } from './expression-check.mjs';
+import {
+  atOccurrence, attach, dataAccess, evaluationMemo, occurrenceObserver, plainArray, readDuringEvaluation,
+  recordComparison, replay, scalar, watchEvaluationAccess,
+  type EvaluationMemo, type Occurrence,
+} from './expression-run-dag.mjs';
 import {
   allowed, historyOps, operation, operands, orderOps, stateOps, temporalOps, type BoundBody,
 } from './expression-operators.mjs';
@@ -9,7 +16,8 @@ import {
   history, order, orderCache, state, temporal, type EvaluationContext, type TemporalMeter,
 } from './expression-time.mjs';
 import {
-  and, bool, budget, missing, negate, or, own, primitive, read, unavailable, unknown, valueType, type Truth, type ValueBudgetLimit,
+  and, bool, budget, missing, negate, or, own, primitive, read, unavailable, unknown, valueBudgetCaps, valueType,
+  type Truth, type ValueBudgetLimit,
 } from './expression-values.mjs';
 import type { ConditionLimit } from './model.mjs';
 import type { OperatorLimit } from './value-operators.mjs';
@@ -22,14 +30,16 @@ interface Meter extends TemporalMeter {
   observed?: EvaluationObserver;
   hitLimit?: (limit: EvaluationLimit) => void;
   limits?: EvaluationLimit[];
+  memo?: EvaluationMemo;
 }
 
-type EvaluationLimit = ValueBudgetLimit | OperatorLimit | 'evaluation-depth' | 'evaluation-calls';
+type EvaluationLimit = ValueBudgetLimit | OperatorLimit | 'evaluation-depth' | 'evaluation-calls' | 'evaluation-observations';
 export const conditionEvaluationCaps = { depth: 256, calls: 64 } as const;
 export interface ConditionEvaluation {
   path?: string;
   limits?: EvaluationLimit[];
   conditionLimit?: ConditionLimit;
+  observationLimit?: number;
 }
 
 interface Definition {
@@ -45,7 +55,7 @@ interface Source {
 type Variables = Map<string, { value: unknown; source?: Source }>;
 interface Environment {
   vars: Variables;
-  functions: Map<string, Environment & Pick<Definition, 'params' | 'body'>>;
+  functions: Map<string, Environment & Pick<Definition, 'params' | 'body'> & { path?: string }>;
 }
 interface Scope extends Environment {
   calls: number;
@@ -65,21 +75,26 @@ interface ValidatedOperands extends Record<string, unknown> {
 
 // Путь и таблица метаданных принадлежат записи, где прочитано значение.
 // У связанной переменной без источника его нет и после смены записи.
-function address(ctx: EvaluationContext, vars: Variables, expr: unknown): Source | undefined {
+function address(ctx: EvaluationContext, vars: Variables, expr: unknown, memo?: EvaluationMemo): Source | undefined {
   if (!own(expr, 'path') || typeof expr.path !== 'string') return;
   const [name] = expr.path.split('.');
   const binding = vars.get(name);
-  if (!binding) return ctx.metadata && { path: expr.path, metadata: ctx.metadata };
+  if (!binding) {
+    if (memo) watchEvaluationAccess(memo, ctx, 'metadata');
+    return ctx.metadata && { path: expr.path, metadata: ctx.metadata };
+  }
   const { source } = binding;
   if (source) return { path: source.path + expr.path.slice(name.length), metadata: source.metadata };
 }
 
-function lookup(ctx: EvaluationContext, path: string, vars: Variables) {
+function lookup(ctx: EvaluationContext, path: string, vars: Variables, memo?: EvaluationMemo) {
+  const get = (value: unknown, name: string, root = true) => memo
+    ? readDuringEvaluation(memo, value, name, root) : read(value, name, root);
   const [root] = path.split('.');
   const binding = vars.get(root);
-  if (!binding) return read(ctx, path);
+  if (!binding) return get(ctx, path);
   const { value } = binding;
-  return path === root ? value : read(value, path.slice(root.length + 1), false);
+  return path === root ? value : get(value, path.slice(root.length + 1), false);
 }
 
 function meta(ctx: EvaluationContext, vars: Variables, expr: unknown, value: unknown, key: string): unknown {
@@ -105,7 +120,8 @@ function instance(op: 'is' | 'isAssignable', type: unknown, right: unknown, valu
   return inherits(ctx.assignable, type, right) ?? unknown;
 }
 
-function compare(expr: object, op: string, left: unknown, right: unknown, meter: Meter): Truth {
+function compare(expr: object, op: string, left: unknown, right: unknown, meter: Meter, occurrence?: Occurrence): Truth {
+  if (!scalar(left) || !scalar(right)) meter.memo?.invalidate();
   const numbers = isNumeric(left) && isNumeric(right);
   if (!numbers && (op === 'eq' || op === 'ne')) {
     const same = meter.equal(left, right);
@@ -116,7 +132,11 @@ function compare(expr: object, op: string, left: unknown, right: unknown, meter:
     if (!meter.spend(Math.floor((numberSize(left) + numberSize(right)) / 16))) return unknown;
     cmp = compareNumbers(left, right);
     if (cmp === undefined) return unknown;
-    meter.observed?.add(expr, left, right);
+    if (occurrence) recordComparison(occurrence, expr, left, right);
+    else if (meter.observed) {
+      meter.memo?.invalidate();
+      meter.observed.add(expr, left, right);
+    }
   } else {
     if (typeof left !== 'string' || typeof right !== 'string') return unknown;
     if (!meter.fits(left) || !meter.fits(right) || !meter.spend(Math.floor((left.length + right.length) / 64))) return unknown;
@@ -133,14 +153,52 @@ function compare(expr: object, op: string, left: unknown, right: unknown, meter:
   }
 }
 
+// Вычисление трёхзначной логики не зависит от пути диагностики. Маркер
+// сохраняет действие узла над входящим путём, даже если путь не запрошен.
+const inheritedPath = '\0';
+
+function applyPath(trace: ConditionEvaluation | undefined, path: string | undefined) {
+  if (!trace || path === inheritedPath) return;
+  trace.path = path?.endsWith(inheritedPath) ? path.slice(0, -1) + (trace.path ?? '') : path;
+}
+
 function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number,
-    trace?: ConditionEvaluation): unknown {
+    trace?: ConditionEvaluation, occurrence?: Occurrence): unknown {
   if (!meter.spend()) return unknown;
   if (depth > conditionEvaluationCaps.depth) { meter.hitLimit?.('evaluation-depth'); return unknown; }
+  const { memo } = meter;
+  if (!memo) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence);
+  if (trace && !dataAccess(trace, 'path')) {
+    memo.invalidate();
+    return computeNode(expr, ctx, scope, meter, depth, trace, occurrence);
+  }
+  const depths = memo.node(expr, ctx, scope);
+  if (!depths) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence);
+  const reused = depths.get(depth);
+  if (reused) {
+    applyPath(trace, reused.tracePath);
+    if (occurrence && reused.journal) occurrence.journal = reused.journal;
+    return reused.value;
+  }
+  const { generation, limits } = memo;
+  const branch: ConditionEvaluation = { path: inheritedPath };
+  const value = computeNode(expr, ctx, scope, meter, depth, branch, occurrence);
+  applyPath(trace, branch.path);
+  if (generation === memo.generation && limits === memo.limits && !meter.limited() && scalar(value)) {
+    depths.set(depth, { value, tracePath: branch.path, journal: occurrence?.journal });
+  }
+  return value;
+}
+
+function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number,
+    trace?: ConditionEvaluation, occurrence?: Occurrence): unknown {
   const { vars, functions, calls } = scope;
-  const run = (x: unknown, context = ctx, binding = scope, branch?: ConditionEvaluation) => {
+  const { memo } = meter;
+  const run = (x: unknown, suffix: string, context = ctx, binding = scope, branch?: ConditionEvaluation, absolute = false) => {
     const limitCount = meter.limits?.length ?? 0;
-    const result = compute(x, context, binding, meter, depth + 1, branch);
+    const child = occurrence && atOccurrence(absolute ? suffix : occurrence.path + suffix);
+    const result = compute(x, context, binding, meter, depth + 1, branch, child);
+    if (occurrence && child) attach(occurrence, child, suffix, absolute);
     // Разрешившийся терм отменяет только свои наблюдения. Потраченная работа остаётся списанной.
     if (meter.limits && result !== unknown && result !== undefined) meter.limits.length = limitCount;
     return result;
@@ -149,9 +207,11 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
   if (primitive(expr)) return checked(expr);
   if (Array.isArray(expr)) {
     const values: unknown[] = [];
+    let i = 0;
     for (const x of expr) {
-      const value = run(x);
+      const value = run(x, `[${i++}]`);
       if (unavailable(value)) return unknown;
+      if (!scalar(value)) memo?.invalidate();
       values.push(value);
     }
     return checked(values);
@@ -159,39 +219,40 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
   const node = expr as ValidatedOperands;
   const [op] = Object.keys(node);
   if (op === 'literal') return checked(node[op]);
-  if (op === 'path') return lookup(ctx, node[op], vars);
+  if (op === 'path') return lookup(ctx, node[op], vars, memo);
   if (op === 'if') {
-    const a = node[op], condition = bool(run(a[0], ctx, scope, trace));
+    const a = node[op], condition = bool(run(a[0], '.if[0]', ctx, scope, trace));
     if (condition === unknown) {
       if (trace) trace.path = '.if[0]' + (trace.path ?? '');
       return unknown;
     }
     const branch = condition ? 1 : 2;
     if (trace) trace.path = undefined;
-    const value = run(a[branch], ctx, scope, trace);
+    const value = run(a[branch], `.if[${branch}]`, ctx, scope, trace);
     if (trace) trace.path = `.if[${branch}]` + (trace.path ?? '');
     return value;
   }
   if (op === 'let') {
-    const a = node[op], value = run(a[1]);
+    const a = node[op], value = run(a[1], '.let[1]');
     if (value === unknown) return unknown;
-    const nested = new Map(vars).set(a[0], { value, source: address(ctx, vars, a[1]) });
-    return run(a[2], ctx, { ...scope, vars: nested });
+    const nested = new Map(vars).set(a[0], { value, source: address(ctx, vars, a[1], memo) });
+    return run(a[2], '.let[2]', ctx, { ...scope, vars: nested });
   }
   if (op === 'define') {
     const a = node[op], { name, params, body } = a[0], nested = new Map(functions);
-    nested.set(name, { params, body, vars, functions: nested });
-    return run(a[1], ctx, { ...scope, functions: nested });
+    nested.set(name, { params, body, vars, functions: nested,
+      path: occurrence && occurrence.path + '.define[0].body' });
+    return run(a[1], '.define[1]', ctx, { ...scope, functions: nested });
   }
   if (op === 'call') {
     if (calls >= conditionEvaluationCaps.calls) { meter.hitLimit?.('evaluation-calls'); return unknown; }
     const a = node[op], fn = functions.get(a[0])!, nested = new Map(fn.vars);
     for (const [i, name] of fn.params.entries()) {
-      const value = run(a[i + 1]);
+      const value = run(a[i + 1], `.call[${i + 1}]`);
       if (value === unknown) return unknown;
-      nested.set(name, { value, source: address(ctx, vars, a[i + 1]) });
+      nested.set(name, { value, source: address(ctx, vars, a[i + 1], memo) });
     }
-    return run(fn.body, ctx, { vars: nested, functions: fn.functions, calls: calls + 1 });
+    return run(fn.body, fn.path ?? '', ctx, { vars: nested, functions: fn.functions, calls: calls + 1 }, undefined, true);
   }
   if (op === 'and' || op === 'or') {
     const all = op === 'and';
@@ -201,7 +262,7 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
     for (let i = 0; i < args.length; i++) {
       if (trace) trace.path = undefined;
       if (meter.exhausted()) return unknown;
-      const answer = run(args[i], ctx, scope, trace);
+      const answer = run(args[i], `.${op}[${i}]`, ctx, scope, trace);
       value = (all ? and : or)(value, answer);
       if (value === !all) {
         if (trace) trace.path = all ? `.and[${i}]` + (trace.path ?? '') : undefined;
@@ -217,13 +278,23 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
   }
   const a = node[op];
   if (typeof a === 'string') {
-    if (historyOps.has(op)) return history(op, a, ctx, meter);
-    if (stateOps.has(op)) return state(op, a, ctx);
+    const get = memo && ((value: unknown, name: string) => readDuringEvaluation(memo, value, name));
+    if (stateOps.has(op)) return state(op, a, ctx, get);
+    if (historyOps.has(op)) {
+      if (op === 'old' || op === 'new') return history(op, a, ctx, meter, get);
+      memo?.invalidate();
+      return history(op, a, ctx, meter);
+    }
   }
-  if (temporalOps.has(op)) return temporal(op, a, ctx, run, meter);
+  if (temporalOps.has(op)) {
+    const at = (x: unknown, context: EvaluationContext, index?: number) =>
+      run(x, index === undefined ? `.${op}` : `.${op}[${index}]`, context);
+    return temporal(op, a, ctx, at, meter, memo && ((value, key) => watchEvaluationAccess(memo, value, key)));
+  }
   const descriptor = operation(op)!;
-  const { args, names } = operands(op, a);
-  const left = run(args[0]);
+  const { args, names, unary } = operands(op, a);
+  const suffix = (i: number) => unary ? `.${op}` : `.${op}[${i}]`;
+  const left = run(args[0], suffix(0));
   if (op === 'not') return negate(left);
   if (op === 'exists' || op === 'absent') {
     if (left === unknown) return unknown;
@@ -232,7 +303,7 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
   if (op === 'isNull') return unavailable(left) ? unknown : left === null;
   if (op === 'implies') {
     if (left === false) return true;
-    const right = run(args[1], ctx, scope, left === true ? trace : undefined);
+    const right = run(args[1], suffix(1), ctx, scope, left === true ? trace : undefined);
     if (trace && left === true) trace.path = '.implies[1]' + (trace.path ?? '');
     return or(negate(left), right);
   }
@@ -242,40 +313,48 @@ function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Met
     for (let i = 0; i < args.length; i++) {
       const expected = descriptor.args[i];
       if (names && i === args.length - 1) {
-        const list = address(ctx, vars, args[0]);
+        const list = address(ctx, vars, args[0], memo);
         let index = 0;
         const body: BoundBody = (item, acc) => {
           if (unavailable(item)) return unknown;
           const source = list && { path: list.path + '.' + index++, metadata: list.metadata };
           const nested = new Map(vars).set(names[0], { value: item, source });
           if (names.length === 2) nested.set(names[1], { value: acc });
-          const value = run(args[i], ctx, { ...scope, vars: nested });
+          const value = run(args[i], suffix((a as unknown[]).length - 1), ctx, { ...scope, vars: nested });
+          if (!scalar(value)) memo?.invalidate();
           return unavailable(value) || !allowed(expected, valueType(value)) ? unknown : value;
         };
         values.push(body);
       } else {
-        if (i) values.push(run(args[i]));
+        if (i) values.push(run(args[i], suffix(i)));
+        if (memo && !scalar(values[i]) && !(op === 'count' && plainArray(values[i]))) memo.invalidate();
         if (unavailable(values[i]) || !allowed(expected, valueType(values[i]))) return unknown;
       }
     }
-    return checked(descriptor.run(values, meter));
+    const value = descriptor.run(values, meter);
+    if (!scalar(value)) memo?.invalidate();
+    return checked(value);
   }
 
-  const right = run(args[1]);
+  const right = run(args[1], suffix(1));
   if (op === 'xor') return bool(left) === unknown || bool(right) === unknown ? unknown : left !== right;
   if (op === 'is' || op === 'isAssignable') {
+    memo?.invalidate();
     return instance(op, meta(ctx, vars, args[0], left, 'type'), right, left, ctx);
   }
   if (op.startsWith('same')) {
+    memo?.invalidate();
     const key = op.slice(4).toLowerCase();
     const l = meta(ctx, vars, args[0], left, key), r = meta(ctx, vars, args[1], right, key);
     return unavailable(l) || unavailable(r) || l === null || r === null ? unknown : meter.equal(l, r);
   }
   if (unavailable(left) || unavailable(right)) return unknown;
   if (orderOps.has(op)) {
-    return order(op, [left, right, ...args.slice(2).map(x => run(x))], ctx, meter);
+    const values = args.slice(2).map((x, i) => run(x, suffix(i + 2)));
+    memo?.invalidate();
+    return order(op, [left, right, ...values], ctx, meter);
   }
-  return compare(node, op, left, right, meter);
+  return compare(node, op, left, right, meter, occurrence);
 }
 
 function evaluate(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
@@ -293,18 +372,33 @@ function evaluate(expr: unknown, context: EvaluationContext, observed: Evaluatio
 
 function evaluateChecked(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
     predicate: boolean, trace?: ConditionEvaluation): FixtureValue | typeof unknown {
-  const hitLimit = trace ? recordLimit : undefined;
-  const meter: Meter = { ...budget(undefined, hitLimit), observed, orderCache: context?.[orderCache], hitLimit };
+  const occurrenceSink = occurrenceObserver(observed);
+  const dag = predicate ? conditionDag(expr) : undefined;
+  const memo = dag && (!observed || occurrenceSink) && context && typeof context === 'object'
+    ? evaluationMemo() : undefined;
+  const occurrence = memo && atOccurrence('$');
+  const hitLimit = trace || memo ? recordLimit : undefined;
+  const meter: Meter = { ...budget(undefined, hitLimit), observed, orderCache: context?.[orderCache], hitLimit, memo };
   function recordLimit(limit: EvaluationLimit) {
+    memo?.limit();
+    if (!trace) return;
     const limits = meter.limits ??= [];
     if (!limits.includes(limit)) limits.push(limit);
   }
   if (trace) trace.path = undefined;
-  const result = compute(expr, context, { vars: new Map(), functions: new Map(), calls: 0 }, meter, 0, trace);
+  const result = compute(expr, context, { vars: new Map(), functions: new Map(), calls: 0 }, meter, 0, trace, occurrence);
+  // Для каждого статического вхождения хватает объёма исходного DAG.
+  // Дополнительные запуски тел функций и циклов остаются ограничены.
+  const observationLimit = occurrence ? Math.max(dag!.expandedNodes, valueBudgetCaps.work, currentLimits()['condition-work']) : 0;
+  const observationExhausted = !!occurrence && occurrence.journal.count > observationLimit;
+  if (observationExhausted) hitLimit?.('evaluation-observations');
+  else if (occurrence && occurrenceSink) replay(occurrence, occurrenceSink);
   const value = predicate ? bool(result) : result;
-  const fits = meter.fits(value), exhausted = meter.exhausted();
+  const fits = meter.fits(value), exhausted = meter.exhausted() || observationExhausted;
   if (trace) {
-    if (exhausted) hitLimit?.('work');
+    if (meter.exhausted()) hitLimit?.('work');
+    if (observationExhausted) trace.observationLimit = observationLimit;
+    else if (Object.hasOwn(trace, 'observationLimit')) delete trace.observationLimit;
     trace.limits = (!fits || exhausted) && meter.limits?.length ? meter.limits : undefined;
     // Неопределённая истинность сама по себе не означает исчерпания бюджета.
     trace.path = !exhausted && (fits || value === unknown) ? '$' + (trace.path ?? '') : '$';

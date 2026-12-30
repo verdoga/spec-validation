@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { conditionDag } from "./condition-dag.mjs";
 import { metrics as coverageMetrics } from "./coverage.mjs";
 import { comparisonSubgoals, type ComparisonSubgoals } from "./report-comparison-subgoals.mjs";
 import type { Diagnostic, Rule, Spec } from "./model.mjs";
@@ -31,6 +32,41 @@ export interface ComparisonIndex {
 
 /** Ограничиваем даже развернутый размер вложенных объектов с общими ссылками. */
 export function comparisonHash(value: unknown, maxNodes = 100_000, maxText = 16_777_216): string | undefined {
+  return hashValue(value, maxNodes, maxText);
+}
+
+// Отпечаток каждого контейнера зависит от содержимого, даже если та же форма
+// в другой модели разбита на несколько одинаковых контейнеров.
+function hashConditionDag(root: object): string {
+  const expressions = new WeakMap<object, string>(), literals = new WeakMap<object, string>();
+  function digest(node: object, literal: boolean): string {
+    const cache = literal ? literals : expressions;
+    const previous = cache.get(node);
+    if (previous !== undefined) return previous;
+    function child(value: unknown, raw: boolean): unknown {
+      if (value !== null && typeof value === "object") return [digest(value, raw)];
+      return Object.is(value, -0) ? [] : value;
+    }
+    let content: unknown;
+    if (Array.isArray(node)) {
+      const values: unknown[] = [];
+      for (let i = 0; i < node.length; i++) values.push(Object.hasOwn(node, i) ? child(node[i], literal) : [null]);
+      content = [0, values];
+    } else {
+      const keys = Object.keys(node);
+      if (!literal) keys.sort();
+      const raw = literal || keys.length === 1 && keys[0] === "literal";
+      content = [1, keys.map(key => [key, child((node as Record<string, unknown>)[key], raw)])];
+    }
+    const hash = createHash("sha256").update(JSON.stringify(content)).digest("base64url");
+    cache.set(node, hash);
+    return hash;
+  }
+  return digest(root, false);
+}
+
+function hashValue(value: unknown, maxNodes = 100_000, maxText = 16_777_216,
+    mode: "classic" | "check-dag" | "compact" = "classic"): string | undefined {
   const active = new Set<object>();
   const chunks: string[] = [];
   function write(chunk: string) {
@@ -45,6 +81,11 @@ export function comparisonHash(value: unknown, maxNodes = 100_000, maxText = 16_
     if (typeof item === "string") return item.length <= maxText && write(JSON.stringify(item));
     if (typeof item === "boolean" || typeof item === "number" && Number.isFinite(item)) return write(String(item));
     if (typeof item !== "object" || active.has(item)) return false;
+    const dag = mode === "classic" ? undefined : conditionDag(item);
+    if (dag) {
+      if (mode === "compact") return write("!dag:" + hashConditionDag(item));
+      if (dag.expandedNodes > maxNodes + 1 || dag.expandedText > maxText) return false;
+    }
     const array = Array.isArray(item);
     const prototype: unknown = Object.getPrototypeOf(item);
     if (!array && prototype !== Object.prototype && prototype !== null || array && item.length > maxNodes) return false;
@@ -87,6 +128,10 @@ function indexRule(rule: Rule): IndexedRule {
     ? option as Record<string, unknown> : undefined;
   const condition = member === undefined ? option : container?.[member];
   const hasCondition = condition !== undefined;
+  const compact = args.some(value => conditionDag(value) !== undefined) ||
+    member === "when" && container && Object.hasOwn(container, member) && conditionDag(condition) !== undefined;
+  const hash = compact ? (value: unknown) => hashValue(value, undefined, undefined, "check-dag") ??
+    hashValue(value, undefined, undefined, "compact") : comparisonHash;
   let anchor: string | undefined;
   if (stableName(owner) && source.file) {
     // Остальные аргументы отличают, например, одно и то же условие
@@ -97,9 +142,10 @@ function indexRule(rule: Rule): IndexedRule {
       if (!container) return value;
       return Object.fromEntries(Object.entries(container).filter(([key]) => key !== member));
     });
-    anchor = comparisonHash([owner, kind, source.file, subject, position, scaffold]);
+    const identity = [owner, kind, source.file, subject, position, scaffold];
+    anchor = hash(identity);
   }
-  return [id, anchor ?? null, anchor === undefined ? null : comparisonHash(args) ?? null, hasCondition];
+  return [id, anchor ?? null, anchor === undefined ? null : hash(args) ?? null, hasCondition];
 }
 
 function settingsByCheck(settings: ComparisonContext["settings"], strong: boolean): Record<string, string> | undefined {

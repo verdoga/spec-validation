@@ -77,6 +77,7 @@ op check(quantity: int32): void;
 - [Операнды и контекст](context.md)
 - [Операторы и метаданные](operators.md)
 - [Переменные, ветвление и функции](bindings.md)
+- [Большие условия с повторяющимися частями](large.md)
 - [Точные числа](numbers.md)
 - [Строки и координаты Unicode](strings.md)
 - [Коллекции и словари](collections.md)

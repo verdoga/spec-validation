@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as tsp from "@typespec/compiler";
 import { SyntaxKind, visitChildren, type AliasStatementNode, type Node } from "@typespec/compiler/ast";
+import { restoreConditionDag } from "./condition-dag.mjs";
 import { contractGraph } from "./contract-graph.mjs";
 import { extractRules } from "./extractor-rules.mjs";
 import { constraintReader, location, TypeLimit, typeName, typeNames, unix } from "./extractor-typespec.mjs";
@@ -413,12 +414,13 @@ async function compileFresh(options: CompileOptions, tracker?: ImportTracker): P
   const {startWorker} = await import("./start-worker.mjs");
   const {restoreTypes} = await import("./report-transfer.mjs");
   const worker = startWorker(new URL("./compile-worker.mjs", import.meta.url), options);
-  const {model, types, inputs} = await new Promise<import("./compile-worker.mjs").Compilation>((resolve, reject) => {
+  const {model, types, inputs, conditionRoots} = await new Promise<import("./compile-worker.mjs").Compilation>((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
     worker.once("exit", code => reject(new Error("Поток компиляции завершился без модели, код " + code)));
   }).finally(() => worker.terminate());
   restoreTypes(types);
+  for (const root of conditionRoots ?? []) restoreConditionDag(root);
   const structural = contractGraph<StructuralNode, {kind:string}>().import(model.structural);
   const ir = {...model, structural};
   if (inputs) tracker?.remember(ir, inputs);

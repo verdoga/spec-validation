@@ -1,6 +1,12 @@
 import * as tsp from "@typespec/compiler";
 import { SyntaxKind, type IdentifierNode, type MemberExpressionNode, type Node } from "@typespec/compiler/ast";
+import { compactConditionArgument, conditionArgumentLimits, conditionDag, conditionInterner, restoreConditionDag,
+  type ConditionArgument as Argument } from "./condition-dag.mjs";
+import { defaultLimits } from "./compute-limits.mjs";
 import { ruleKey, type CapturedRule } from "./decorators.mjs";
+import { functionParameterLimit } from "./expression-check.mjs";
+import { bindingNames, operands, orderOps, temporalOps } from "./expression-operators.mjs";
+import { record as expressionRecord, validName } from "./expression-values.mjs";
 import { conditionSources } from "./extractor-conditions.mjs";
 import { relatedDeclaration, TypeLimit, typeName, type SourceOf } from "./extractor-typespec.mjs";
 import { optionPositions, predicatePosition } from "./rule-predicate.mjs";
@@ -19,7 +25,6 @@ interface Context {
   edge(from: string, kind: string, to: string): void;
 }
 
-type Argument = null | string | boolean | number | Argument[] | { [key: string]: Argument };
 const object = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 const isType = (value: unknown): value is tsp.Type => object(value) && value.entityKind === "Type";
 
@@ -37,18 +42,73 @@ function literal(value: number | tsp.Numeric | null) {
 }
 
 const optionIndex = (kind: CapturedRule["kind"]) => kind === "protocol" ? 2 : optionPositions.get(kind);
+const conditionNodeLimit = defaultLimits["condition-nodes"];
 
-function normalize({kind, args}: CapturedRule, reference: Context["reference"]): Argument[] {
-  // Число узлов считаем с повторами. Модель, вложенная в два поля на
-  // каждом уровне, даёт экспоненциальный JSON даже при малой глубине.
+function reachesConditionLimit(expression: unknown, valueOnly: boolean): boolean {
+  let remaining = conditionNodeLimit;
+  const invalid = { type: "dynamic" } as const;
+  // Считаем позиции выражений без анализа типов. Служебный массив
+  // операндов и имена связей позиции не занимают. Тело при вызове не раскрываем.
+  function visit(node: unknown, literal = false): boolean {
+    if (--remaining === 0) return true;
+    if (Array.isArray(node)) return visitAll(node, literal);
+    if (!expressionRecord(node)) return false;
+    const keys = Object.keys(node);
+    if (literal) return keys.some(key => visit(node[key], true));
+    if (keys.length !== 1) return false;
+    const [operator] = keys, value = node[operator];
+    if (operator === "literal") return visit(value, true);
+    if (operator === "let") {
+      return Array.isArray(value) && value.length === 3 && validName(value[0]) && (visit(value[1]) || visit(value[2]));
+    }
+    if (operator === "define") {
+      if (!Array.isArray(value) || value.length !== 2 || !expressionRecord(value[0])) return false;
+      const definition = value[0], { name, params, body } = definition;
+      return Object.keys(definition).length === 3 && ["name", "params", "body"].every(key => Object.hasOwn(definition, key)) &&
+        validName(name) && Array.isArray(params) && params.length <= functionParameterLimit && !!bindingNames(params) &&
+        (visit(body) || visit(value[1]));
+    }
+    if (operator === "call") {
+      return Array.isArray(value) && Object.hasOwn(value, 0) && typeof value[0] === "string" && visitAll(value, false, 1);
+    }
+    if (valueOnly && (orderOps.has(operator) || temporalOps.has(operator))) return false;
+    const parsed = operands(operator, value, () => invalid);
+    return "args" in parsed && visitAll(parsed.args, false);
+  }
+  function visitAll(nodes: readonly unknown[], literal: boolean, start = 0): boolean {
+    for (let i = start; i < nodes.length; i++) if (visit(nodes[i], literal)) return true;
+    return false;
+  }
+  return visit(expression);
+}
+
+function normalize({kind, args}: CapturedRule, reference: Context["reference"]) {
+  // До прежней границы создаём отдельный объект для каждого вхождения.
+  // При превышении сжимаем текущий аргумент, включая уже готовые ветви.
   const path = new Set<object>();
-  let remaining = 100_000, textLeft = 16_777_216;
+  const limits = conditionArgumentLimits;
+  let remaining: number = limits.nodes, textLeft: number = limits.expandedText;
+  let workLeft: number = limits.expandedNodes, expandedLeft: number = limits.expandedNodes;
+  let candidates: Set<number> | undefined;
+  interface State {
+    dag?: { interner: ReturnType<typeof conditionInterner>; types: WeakMap<object, Argument> };
+  }
   function text(value: string) {
     if ((textLeft -= value.length) < 0) throw new Error("Превышен размер текста аргумента правила");
     return value;
   }
-  function convert(value: unknown, option = false, depth = 0): Argument {
-    if (--remaining < 0 || depth > 256) throw new Error("Превышен размер или глубина аргумента правила");
+  function budget(state: State, size: number, count: boolean, width = false) {
+    if (width && size > limits.edges || size > workLeft) throw new Error(width
+      ? "Превышен размер аргумента правила" : "Превышен размер или глубина аргумента правила");
+    if (size > remaining) state.dag ??= { interner: conditionInterner(), types: new WeakMap() };
+    if (count) {
+      remaining -= size;
+      workLeft -= size;
+    }
+  }
+  function convert(value: unknown, state: State, option: boolean, depth = 0): Argument {
+    if (depth > limits.depth) throw new Error("Превышен размер или глубина аргумента правила");
+    budget(state, 1, true);
     if (typeof value === "string") return text(value);
     if (value === null || typeof value === "boolean") return value;
     if (object(value) && value.valueKind === "EnumValue" && hasKind(value.value, "EnumMember")) {
@@ -71,11 +131,14 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]):
       throw new Error("В условии допустимы только JSON-значения");
     } else if (Array.isArray(value)) items = value;
     if (path.has(value)) throw new Error("Циклический объект в параметрах правила");
+    const type = option && isType(value) ? value : undefined;
+    const shared = type && state.dag?.types.get(type);
+    if (shared !== undefined) return shared;
     path.add(value);
-    const child = (v: unknown) => convert(v, option, depth + 1);
+    const child = (v: unknown) => convert(v, state, option, depth + 1);
     let result: Argument;
     if (items) {
-      if (items.length > remaining) throw new Error("Превышен размер аргумента правила");
+      budget(state, items.length, false, true);
       result = items.map(child);
     } else if (model) {
       const fields: [string, Argument][] = [];
@@ -85,7 +148,7 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]):
         // выражений одноимённые свойства остаются обычными значениями.
         const name = text(p.name);
         if (kind === "call" && depth === 0 && name === "stopOn" && p.type.kind === "Tuple") {
-          if ((remaining -= p.type.values.length) < 0) throw new Error("Превышен размер аргумента правила");
+          budget(state, p.type.values.length, true, true);
           fields.push([name, p.type.values.map(type => text(reference(type)))]);
         } else if (kind === "call" && depth === 0 && name === "on" && p.type.kind === "Boolean") {
           fields.push([name, p.type.value]);
@@ -96,18 +159,40 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]):
       result = Object.fromEntries(fields);
     } else {
       const keys = Object.keys(value);
-      if (keys.length > remaining) throw new Error("Превышен размер аргумента правила");
+      budget(state, keys.length, false, true);
       result = Object.fromEntries(keys.map(k => [text(k), child((value as Record<string, unknown>)[k])]));
     }
     path.delete(value);
+    if (state.dag) {
+      result = state.dag.interner.intern(result);
+      // Семантические узлы TypeSpec можно переиспользовать при повторном
+      // чтении. Обычные аргументы читаем в том же порядке, что и раньше.
+      if (type) state.dag.types.set(type, result);
+    }
     return result;
   }
 
-  return args.map((arg, i) => {
-    if (i === optionIndex(kind)) return convert(arg, true);
-    if (isType(arg)) return reference(arg);
-    return convert(arg);
+  const normalized = args.map((arg, i) => {
+    const option = i === optionIndex(kind);
+    if (!option && isType(arg)) return reference(arg);
+    const state: State = {}, nodesBefore = remaining, textBefore = textLeft;
+    const value = convert(arg, state, option);
+    if (state.dag) {
+      const metrics = conditionDag(value);
+      remaining = nodesBefore - state.dag.interner.edges - 1;
+      if (remaining < 0 || !metrics) throw new Error("Превышен размер аргумента правила");
+      expandedLeft -= metrics.expandedNodes;
+      textLeft = textBefore - metrics.expandedText;
+    } else {
+      const expanded = nodesBefore - remaining;
+      expandedLeft -= expanded;
+      if (expanded >= conditionNodeLimit) (candidates ??= new Set()).add(i);
+    }
+    if (expandedLeft < 0) throw new Error("Превышен размер или глубина аргумента правила");
+    if (textLeft < 0) throw new Error("Превышен размер текста аргумента правила");
+    return value;
   });
+  return { args: normalized, textLeft, candidates };
 }
 
 export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
@@ -284,7 +369,7 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
         continue;
       }
       try {
-        const args = normalize(record, reference);
+        const { args, textLeft, candidates } = normalize(record, reference);
         // Модель снимка (например, специализация) может не встречаться в сигнатуре.
         if (record.kind === "snapshot") {
           const [data, scope] = record.args;
@@ -299,7 +384,16 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
           if (i === 2 && record.kind === "call" && object(option) && option.parameter !== undefined && hasKind(arg, "Model")) {
             const p = [...tsp.walkPropertiesInherited(arg)].find(p => p.name === "parameter");
             if (p?.type.kind !== "ModelProperty") throw new Error("Параметр цикла должен ссылаться на параметр операции");
-            option.parameter = resolveParameter(p.type, p.node && "value" in p.node ? p.node.value : undefined);
+            const parameter = resolveParameter(p.type, p.node && "value" in p.node ? p.node.value : undefined);
+            const metrics = conditionDag(option);
+            if (metrics) {
+              const resolved = { ...option, parameter } as Argument;
+              restoreConditionDag(resolved);
+              if (conditionDag(resolved)!.expandedText - metrics.expandedText > textLeft) {
+                throw new Error("Превышен размер текста аргумента правила");
+              }
+              args[i] = resolved;
+            } else option.parameter = parameter;
           }
         }
         const id = owner + "@" + record.kind + ":" + loc.file + ":" + loc.line + ":" + loc.column;
@@ -308,6 +402,13 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
           const [i, member] = position ?? [];
           const argument = i === undefined ? undefined : args[i];
           const condition = member === undefined ? argument : object(argument) ? argument[member] : undefined;
+          if (i !== undefined && candidates?.has(i) && object(condition) && reachesConditionLimit(condition, !!subject)) {
+            const compact = compactConditionArgument(condition as Argument, member);
+            if (compact !== undefined) {
+              if (member === undefined) args[i] = compact;
+              else if (object(argument) && Object.hasOwn(argument, member)) argument[member] = compact;
+            }
+          }
           const root = condition === undefined || i === undefined ? undefined
             : origins.collect(record.node.arguments?.[i], member !== undefined);
           rules.set(id, {id, owner, kind: record.kind, args, source: loc,

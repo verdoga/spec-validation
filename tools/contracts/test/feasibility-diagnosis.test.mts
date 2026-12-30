@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { analysisPhaseLines, summarizeAnalysisPhases } from '../src/analysis-phase-summary.mjs';
 import { defaultLimits, withComputeLimits } from '../src/compute-limits.mjs';
+import { conditionDag, restoreConditionDag } from '../src/condition-dag.mjs';
 import { analyzeFeasibility } from '../src/feasibility.mjs';
 import type { FeasibilityLimit, FeasibilityReport } from '../src/feasibility.mjs';
 import type { Operation, Parameter, Rule, Spec } from '../src/model.mjs';
@@ -82,6 +83,33 @@ test('Диагностика различает настроенный расх�
   assert.deepEqual(nodes.unknownSummary?.limits, [
     { code: 'condition-nodes', phase: 'prepare', threshold: 2, option: 'condition-nodes', outcomes: 1 },
   ]);
+});
+
+test('Предел наблюдений группируется по фактическим порогам без изменения диагноза исхода', () => {
+  function repeated(levels: number, items: number) {
+    let body: unknown = { gt: [{ path: 'item' }, 0] };
+    for (let i = 0; i < levels; i++) body = { and: [body, body] };
+    const condition = { forAll: [Array(items).fill(1), body] };
+    restoreConditionDag(condition);
+    return condition;
+  }
+  const small = repeated(10, 100), large = repeated(14, 8);
+  const code = 'condition-evaluation-observations';
+  const configured = 101_000, expanded = conditionDag(large)!.expandedNodes;
+  const names = ['small', 'large', 'smallAgain'];
+  const ir = spec(names.map(name => operation(name)), names.map((name, i) =>
+    rule(name, 'requires', [i === 1 ? large : small])));
+  const report = withComputeLimits({ ...defaultLimits, 'condition-work': configured, 'outcome-work': 300_000 },
+    () => analyzeFeasibility(ir));
+  for (const row of report.results) {
+    assert.equal(row.status, 'unknown', row.operation);
+    assert.deepEqual(row.diagnosis?.limits, [{ code, phase: 'before' }], row.operation);
+  }
+  assert.deepEqual(report.unknownSummary?.limits, [
+    { code, phase: 'before', threshold: configured, option: 'condition-work', outcomes: 2 },
+    { code, phase: 'before', threshold: expanded, outcomes: 1 },
+  ]);
+  assert.equal(report.unknownSummary?.counts['resource-limit'], 3);
 });
 
 test('Фиксированная отсечка состояния не ослабляет успешный исход той же операции', () => {

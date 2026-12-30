@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
+import { conditionDag } from './condition-dag.mjs';
 import { conditionOrigin } from './condition-origin.mjs';
 import { record } from './expression-values.mjs';
 import { outcomeTypeTests } from './outcome-conditions.mjs';
 import { predicate } from './rule-predicate.mjs';
 import { stateFlow } from './state-flow.mjs';
+import type { AssertionInspection, AssertionTruth } from './expression-check-dag.mjs';
 import type { ConditionOrigin, ConditionSource, Operation, Parameter, Rule, SourceLocation, SpecType } from './model.mjs';
 
 export type FormalizationRuleStatus = 'checkable' | 'declared' | 'inapplicable' | 'rejected' | 'unchecked';
@@ -101,7 +103,7 @@ export function operationFormalization(operation: Operation, types: ReadonlyMap<
   const unrestricted = scope([...resultTypes, ...errorTypes]);
 
   function add(rule: Rule, status: FormalizationRuleStatus, dependsOn: readonly string[],
-      fixedTruths: WeakMap<object, boolean | null>, parameter?: Parameter) {
+      fixedTruths: WeakMap<object, boolean | null>, parameter?: Parameter, assertion?: AssertionInspection) {
     const expression = predicate(rule);
     const base = { rule: rule.id, source: rule.source, kind: rule.kind, status, ...(dependsOn.length && { dependsOn }) };
     let placed = false;
@@ -129,7 +131,7 @@ export function operationFormalization(operation: Operation, types: ReadonlyMap<
         break;
       case 'ensures':
       case 'invariant':
-        assertions(expression, witness, fixedTruths);
+        assertions(expression, witness, fixedTruths, assertion);
         break;
       case 'call': {
         const options = record(c) ? c : {};
@@ -165,12 +167,45 @@ export function operationFormalization(operation: Operation, types: ReadonlyMap<
   }
 
   function assertions(root: unknown, witness: (section: FormalizationFacet | undefined, detail: RuleDetail) => void,
-      fixedTruths: WeakMap<object, boolean | null>) {
+      fixedTruths: WeakMap<object, boolean | null>, assertion?: AssertionInspection) {
     type Scope = ReturnType<typeof scope>;
-    interface Context { expr: unknown; path: string; conditional: boolean; outcomes: Scope }
-    const pending: Context[] = [{ expr: root, path: '$', conditional: false, outcomes: unrestricted }];
-    let slots = 2047;
-    const known = (test: unknown) => (record(test) ? fixedTruths.get(test) : undefined) ?? literal(test);
+    interface Context { expr: unknown; path: string; conditional: boolean; outcomes: Scope; truth?: AssertionTruth }
+    const pending: (Context | Iterator<Context>)[] = [
+      { expr: root, path: '$', conditional: false, outcomes: unrestricted, truth: assertion?.root },
+    ];
+    // Проверенный синтаксис уже ограничен бюджетом inspect, а развёрнутый
+    // размер доверенного DAG — бюджетом нормализации. У произвольного
+    // непроверенного входа сохраняется прежний предел обхода.
+    const boundedSyntax = !!(assertion?.checked || conditionDag(root));
+    let slots = boundedSyntax ? Infinity : 2047;
+    const witnessable = new WeakMap<object, boolean>();
+    function canWitness(expr: unknown): boolean {
+      if (!record(expr)) return false;
+      if (!conditionDag(expr)) return true;
+      const cached = witnessable.get(expr);
+      if (cached !== undefined) return cached;
+      const names = Object.keys(expr);
+      const [op] = names, value = expr[op];
+      let possible = false;
+      if (names.length === 1) {
+        if (op === 'and' && Array.isArray(value)) possible = value.some(canWitness);
+        else if (op === 'let' && Array.isArray(value)) possible = canWitness(value[2]);
+        else if ((op === 'define' || op === 'implies') && Array.isArray(value)) possible = canWitness(value[1]);
+        else if (op === 'if' && Array.isArray(value)) possible = canWitness(value[1]) || canWitness(value[2]);
+        else if (op === 'changed' || op === 'unchanged' || op === 'entered' || op === 'exited' || typeTest(expr)) possible = true;
+        else if (op === 'path' || comparison.has(op)) {
+          const args = op === 'path' ? [expr] : Array.isArray(value) ? value.slice(0, 2) : [value];
+          possible = args.some(arg => {
+            const target = pathOf(arg);
+            return under(target, 'result') || !!target?.startsWith('new.');
+          });
+        }
+      }
+      witnessable.set(expr, possible);
+      return possible;
+    }
+    const known = (test: unknown, truth?: AssertionTruth) =>
+      (truth ? truth.test : record(test) ? fixedTruths.get(test) : undefined) ?? literal(test);
     function narrow(outcomes: Scope, guard: unknown, positive: boolean) {
       // Открытые варианты остаются возможными. На длинной сигнатуре
       // сохраняем общую область, ограничивая работу на один фрагмент.
@@ -183,17 +218,26 @@ export function operationFormalization(operation: Operation, types: ReadonlyMap<
       return candidates.length === outcomes.candidates.length ? outcomes : scope(candidates);
     }
     while (pending.length) {
-      const { expr, path, conditional, outcomes } = pending.pop()!;
+      const item = pending.pop()!;
+      if ('next' in item) {
+        const next = item.next();
+        if (!next.done) pending.push(item, next.value);
+        continue;
+      }
+      const { expr, path, conditional, outcomes, truth } = item;
       if (!record(expr)) continue;
       const names = Object.keys(expr);
       if (names.length !== 1) continue;
       const [op] = names, value = expr[op];
       const detail = { expressionPath: path, conditional, operator: op,
         ...(outcomes.candidates.length === 1 && { outcome: outcomes.candidates[0] }) };
+      const child = (expr: unknown, index: number, scoped: boolean, variants: Scope): Context =>
+        ({ expr, path: path + '.' + op + '[' + index + ']', conditional: scoped, outcomes: variants,
+          truth: truth?.children?.get(index) });
       const push = (expr: unknown, index: number, scoped = conditional, variants = outcomes) => {
-        if (slots > 0) {
+        if (slots > 0 && (!boundedSyntax || canWitness(expr))) {
           slots--;
-          pending.push({ expr, path: path + '.' + op + '[' + index + ']', conditional: scoped, outcomes: variants });
+          pending.push(child(expr, index, scoped, variants));
         }
       };
       if (op === 'and' && Array.isArray(value)) {
@@ -201,7 +245,14 @@ export function operationFormalization(operation: Operation, types: ReadonlyMap<
         let intersection = outcomes;
         for (let i = 0; i < length; i++) intersection = narrow(intersection, value[i], true);
         // Каждый операнд and является следствием всего утверждения.
-        for (let i = length - 1; i >= 0; i--) push(value[i], i, conditional, intersection);
+        if (boundedSyntax) {
+          function* conjuncts(args: readonly unknown[]) {
+            for (let i = 0; i < args.length; i++) if (canWitness(args[i])) yield child(args[i], i, conditional, intersection);
+          }
+          pending.push(conjuncts(value));
+        } else {
+          for (let i = length - 1; i >= 0; i--) push(value[i], i, conditional, intersection);
+        }
         continue;
       }
       if (Array.isArray(value) && (op === 'let' || op === 'define')) {
@@ -210,13 +261,13 @@ export function operationFormalization(operation: Operation, types: ReadonlyMap<
         continue;
       }
       if (op === 'if' && Array.isArray(value)) {
-        const test = known(value[0]);
+        const test = known(value[0], conditionDag(expr) ? truth : undefined);
         if (test !== true) push(value[2], 2, conditional || test !== false, narrow(outcomes, value[0], false));
         if (test !== false) push(value[1], 1, conditional || test !== true, narrow(outcomes, value[0], true));
         continue;
       }
       if (op === 'implies' && Array.isArray(value)) {
-        const test = known(value[0]);
+        const test = known(value[0], conditionDag(expr) ? truth : undefined);
         if (test !== false) push(value[1], 1, conditional || test !== true, narrow(outcomes, value[0], true));
         continue;
       }

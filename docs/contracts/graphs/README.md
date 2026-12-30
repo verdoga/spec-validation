@@ -26,6 +26,10 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/dispatch --stag
 Для [метрик](metrics.md) и [диагностики](diagnostics.md) спецификации
 достаточно `--stage check`.
 
+Экспорт `--graphs` записывает условия в развёрнутом виде. Каждое вхождение
+остаётся на своей позиции, в том числе при чтении подготовленной модели.
+[Пример большого условия](../conditions/large.md#пример-проверки)
+
 ## Как получить переходы в Node.js
 
 В [API](../cli/api.md) передайте экспортированный граф в `importGraph`.

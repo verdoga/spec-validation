@@ -106,7 +106,12 @@ function alternativeViolations(variants: string[], branches: Result[]): Alternat
   function remember(evaluation: ConditionEvaluation | undefined) {
     const limit = evaluation?.conditionLimit;
     if (limit) evaluations.set(`${limit.kind}:${limit.threshold}`, { conditionLimit: limit });
-    for (const code of evaluation?.limits ?? []) evaluations.set(code, { limits: [code] });
+    for (const code of evaluation?.limits ?? []) {
+      const observationLimit = evaluation?.observationLimit;
+      if (code === 'evaluation-observations' && observationLimit !== undefined) {
+        evaluations.set(`${code}:${observationLimit}`, { limits: [code], observationLimit });
+      } else evaluations.set(code, { limits: [code] });
+    }
   }
   for (const [i, branch] of branches.entries()) {
     if (!branch.code) continue;

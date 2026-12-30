@@ -99,4 +99,6 @@ echo "$profile_dir"
 графах полезно сверить итог с независимым обходом на малых данных,
 как в [graph-performance.test.mts](../../tools/contracts/test/graph-performance.test.mts).
 
+[Набор тестов для больших условий](condition-dag.md#ограничения-и-проверка-изменений)
+
 [К руководству разработчика](README.md) · [Изоляция и кеш](runtime.md)

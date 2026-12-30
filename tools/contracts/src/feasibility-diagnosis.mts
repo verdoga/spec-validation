@@ -44,6 +44,7 @@ const limitSettings = {
   'condition-evaluation-work': valueBudgetCaps.work,
   'condition-evaluation-depth': conditionEvaluationCaps.depth,
   'condition-evaluation-calls': conditionEvaluationCaps.calls,
+  'condition-evaluation-observations': null,
   'condition-evaluation-string-units': stringOperatorCaps.units,
   'condition-evaluation-string-items': stringOperatorCaps.items,
   'condition-evaluation-range-items': maxCollectionCells,
@@ -85,7 +86,7 @@ export type FeasibilityLimitPhase = 'prepare' | 'outcome' | 'postcondition-proof
   'state' | 'sample-hints' | 'sample-arguments' | 'sample-result' | 'sample-snapshot-before' | 'sample-snapshot-after' |
   'search' | 'transfer' | 'argument' | 'result' | 'snapshot-before' | 'snapshot-after' | 'before' | 'guard' | 'after' | 'obligation';
 export type FeasibilityLimit = { code: FeasibilityLimitCode; phase: FeasibilityLimitPhase };
-export type ReportLimit = (code: FeasibilityLimitCode, phase: FeasibilityLimitPhase) => void;
+export type ReportLimit = (code: FeasibilityLimitCode, phase: FeasibilityLimitPhase, observationThreshold?: number) => void;
 export type FeasibilityDiagnosisCategory = 'resource-limit' | 'incomplete-context' | 'invalid-contract' |
   'potential-conflict' | 'no-example';
 export interface FeasibilityDiagnosis {
@@ -100,6 +101,8 @@ export interface FeasibilityUnknownSummary {
 }
 
 const key = ({ phase, code }: FeasibilityLimit) => phase + ':' + code;
+const observationCode = 'condition-evaluation-observations';
+const observationThresholds = new WeakMap<FeasibilityLimit, Set<number>>();
 
 export function conditionCheckLimit({ kind, threshold }: ConditionLimit): FeasibilityLimitCode | undefined {
   if (kind === 'nodes') return 'condition-nodes';
@@ -114,7 +117,9 @@ export function* evaluationLimits(evaluation: ConditionEvaluation): Iterable<Fea
     if (code) yield code;
   }
   for (const limit of evaluation.limits ?? []) {
-    if (limit === 'evaluation-depth' || limit === 'evaluation-calls') yield `condition-${limit}`;
+    if (limit === 'evaluation-depth' || limit === 'evaluation-calls' || limit === 'evaluation-observations') {
+      yield `condition-${limit}`;
+    }
     else if (limit === 'value-depth' || limit === 'value-string-length' || limit === 'value-expanded-size') yield limit;
     else yield `condition-evaluation-${limit}`;
   }
@@ -123,9 +128,16 @@ export function* evaluationLimits(evaluation: ConditionEvaluation): Iterable<Fea
 export function feasibilityDiagnosis() {
   const limits = new Map<string, FeasibilityLimit>();
   let rejected = 0, incomplete = false, invalid = false;
-  const limit: ReportLimit = (code, phase) => {
+  const limit: ReportLimit = (code, phase, observationThreshold) => {
     const id = phase + ':' + code;
-    if (!limits.has(id)) limits.set(id, { code, phase });
+    let entry = limits.get(id);
+    if (!entry) limits.set(id, entry = { code, phase });
+    // Сведения о пороге нужны сводке. Запись отдельного исхода остаётся парой код–фаза.
+    if (code === observationCode && observationThreshold !== undefined) {
+      let thresholds = observationThresholds.get(entry);
+      if (!thresholds) observationThresholds.set(entry, thresholds = new Set());
+      thresholds.add(observationThreshold);
+    }
   };
   function finish(reason: FeasibilityReason): FeasibilityDiagnosis {
     const category: FeasibilityDiagnosisCategory = limits.size ? 'resource-limit'
@@ -148,15 +160,26 @@ export function feasibilityDiagnosisOutput(compute: ComputeLimits) {
   function count(diagnosis: FeasibilityDiagnosis) {
     counts[diagnosis.category]++;
     for (const limit of diagnosis.limits ?? []) {
-      const id = key(limit), existing = totals.get(id);
-      if (existing) { existing.outcomes++; continue; }
+      const observed = observationThresholds.get(limit);
+      if (observed) {
+        for (const threshold of observed) {
+          const option = compute['condition-work'] === threshold ? 'condition-work' : undefined;
+          add(limit, threshold, option, key(limit) + ':' + threshold);
+        }
+        continue;
+      }
       const setting: LimitSetting = limitSettings[limit.code];
       const threshold = typeof setting === 'number' ? setting : typeof setting === 'string' ? compute[setting]
         : setting ? Math.min(compute[setting[0]], setting[1]) : undefined;
       const option = typeof setting === 'string' ? setting : setting && typeof setting !== 'number' && compute[setting[0]] < setting[1]
         ? setting[0] : undefined;
-      totals.set(id, { ...limit, outcomes: 1, ...(threshold !== undefined && { threshold }), ...(option && { option }) });
+      add(limit, threshold, option);
     }
+  }
+  function add(limit: FeasibilityLimit, threshold?: number, option?: keyof ComputeLimits, id = key(limit)) {
+    const existing = totals.get(id);
+    if (existing) existing.outcomes++;
+    else totals.set(id, { ...limit, outcomes: 1, ...(threshold !== undefined && { threshold }), ...(option && { option }) });
   }
   function finish(remaining: number) {
     const summary = { counts, limits: [...totals.values()] };

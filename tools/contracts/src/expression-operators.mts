@@ -158,8 +158,12 @@ function comparable([left, right]: string[], inputs?: ExpressionInfo[]) {
 const literal = (arg: unknown) => own(arg, 'literal') ? arg.literal ?? arg : arg;
 
 export function checkSignature(op: string, args: unknown[], types: string[], { validEvent, validType }: ExpressionOptions,
-    fail: ExpressionFailure, inputs?: ExpressionInfo[]) {
+    fail: ExpressionFailure, inputs?: ExpressionInfo[], observe?: () => void) {
   const { args: expected, type, variadic } = operation(op)!;
+  const valid = (check: (name: string) => boolean, name: string) => {
+    observe?.();
+    return check(name);
+  };
   types.forEach((value, i) => {
     const spec = expected[variadic ? 0 : i];
     if (!allowed(spec, value)) fail('Неверный тип операнда ' + (i + 1) + ' у ' + op +
@@ -170,12 +174,12 @@ export function checkSignature(op: string, args: unknown[], types: string[], { v
   }
   if (['is', 'isAssignable'].includes(op) && validType) {
     const name = literal(args[1]);
-    if (typeof name === 'string' && !validType(name)) fail('Неизвестный тип ' + name);
+    if (typeof name === 'string' && !valid(validType, name)) fail('Неизвестный тип ' + name);
   }
   if (orderOps.has(op)) {
     if (validEvent) for (const event of args.slice(0, 2)) {
       const name = literal(event);
-      if (typeof name === 'string' && !validEvent(name)) fail('Неизвестное событие ' + name, 'condition.event');
+      if (typeof name === 'string' && !valid(validEvent, name)) fail('Неизвестное событие ' + name, 'condition.event');
     }
     const time = op.startsWith('within');
     const duration = literal(args[2]);
