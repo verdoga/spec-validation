@@ -218,6 +218,98 @@ test("При лимите поиска общая сводка отделяет 
   assert.match(text, /completeness — partial, limit, .*не проверено 20, .*gapCount=1/);
 });
 
+test("Частичный отчёт обоих CLI сохраняет охват, причины и отдельное покрытие", async t => {
+  const root = directory(t);
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+@Spec.requires(#{path:"arg.missing"}) op blocked(flag:boolean):void;
+op run():void;`);
+  writeFileSync(join(root, "run.feature"), `Feature: Evidence
+  Scenario: Blocked
+    When I call blocked(flag=true) as result
+    Then result is void
+  Scenario: Executed
+    When I call run() as result
+    Then result is void
+`);
+  const options = {stage:"all", targets:["blocked", "run"], thresholds:{operations:100}};
+  const {full, compact} = await compareFormats(t, root, options);
+  assert.equal(full.ok, false);
+  const report = full.report as unknown as ValidationReport;
+  const compactReport = compact.report as ContractReport;
+  const summary = report.summary!;
+  assert.deepEqual(compactReport.summary, summary);
+  assert.deepEqual(compactReport.partialAnalysis, summary.partialAnalysis);
+  assert.deepEqual(report.partialAnalysis?.operations, ["run"]);
+  assert.deepEqual(summary.scenarioCoverage, {status:"not-evaluated", reason:"check-error"});
+  assert.deepEqual(summary.partialAnalysis?.coverage?.metrics.operations, {total:1, covered:1, percent:100});
+  assert.deepEqual(summary.verification.checks.scenarios, {status:"partial", reason:"partial-analysis", scope:"connected"});
+  assert.deepEqual(summary.verification.checks.impact, {status:"partial", reason:"partial-analysis", scope:"connected"});
+  const cause = report.diagnostics.findIndex(item => item.code === "condition.path");
+  assert.ok(cause >= 0);
+  assert.deepEqual(summary.partialAnalysis?.blockedScenarios?.examples[0].diagnosticIndices, [cause]);
+  assert.deepEqual(summary.partialAnalysis?.blockedImpactTargets?.examples[0].diagnosticIndices, [cause]);
+  assert.deepEqual(summary.partialAnalysis?.blockedImpactTargets?.examples[0].id, "blocked");
+  assert.ok(summary.verification.unknown.some(item => item.check === "scenarios" && item.reason === "blocked-dependencies"));
+  assert.ok(summary.omissions?.some(item => item.kind === "global-gate" && item.sections.includes("coverage")));
+  assert.ok(!report.diagnostics.some(item => item.code === "COVERAGE_LOW"));
+  for (const [name, value] of [["feasibility", compactReport.feasibility], ["changes", compactReport.changes]] as const) {
+    assert.ok(value && !Object.hasOwn(value, "results"), name);
+  }
+  assert.ok(compactReport.priorities && "causeCount" in compactReport.priorities);
+  assert.ok(compactReport.priorities.causes.some(item => item.diagnosticIndices.includes(cause) && item.unlockedChecks > 0));
+  const contractCli = join(import.meta.dirname, "../../contracts/src/cli.mjs");
+  const standalone = await runNode([contractCli, "--root", root, "--stage", "all", "--target", "blocked", "--target", "run",
+    "--threshold", "operations=100"], {phase:"cli"});
+  assert.equal(standalone.code, 1, standalone.stderr);
+  for (const text of [compact.message, standalone.stdout]) {
+    assert.match(text, /Связанная область после ошибок — операций 1\/2/);
+    assert.match(text, /Локальная область после ошибок — операций 1\/2/);
+    assert.match(text, /Покрытие сценариями — not-evaluated, check-error, весь проект/);
+    assert.match(text, /Покрытие сценариями в связанной области — operations 1\/1/);
+    assert.match(text, /Заблокировано целей impact 1.*blocked.*condition\.path/);
+    assert.match(text, /План исправлений \(priorities, evaluated\).*причин [1-9]/);
+    assert.match(text, /Выполнимость исходов \(feasibility,.*локальная область\).*исходов 1/);
+  }
+});
+
+test("Изменения полей сохраняют неизвестность и свидетельства в компактной сводке", async t => {
+  const root = directory(t);
+  writeFileSync(join(root, "main.tsp"), `import "@spec-validation/contracts";
+using Spec;
+model Frame { kept: boolean; other: boolean; }
+@snapshot(Frame) @ensures(#{unchanged:"data.kept"}) op save():void;`);
+  const {full, compact} = await compareFormats(t, root, {stage:"changes"});
+  assert.ok(full.ok, full.message);
+  const report = full.report as unknown as ValidationReport;
+  const brief = (compact.report as ContractReport).changes;
+  assert.ok(brief && "examples" in brief && brief.examples?.length === 2);
+  assert.ok(report.changes && "results" in report.changes);
+  assert.deepEqual(brief.totals, report.changes.totals);
+  assert.ok(!Object.hasOwn(brief, "results"));
+  assert.match(full.message, /Поля снимков \(changes, evaluated, snapshot-conditions\).*сохранность доказана 1.*неизвестно 1/);
+  assert.match(full.message, /new\.data\.kept — preserved \(equality\), правило /);
+  assert.match(full.message, /new\.data\.other — unknown \(no-preservation-proof\)/);
+  const finding = report.summary?.verification.unknown.find(item => item.check === "changes");
+  assert.equal(finding?.count, 1);
+  assert.deepEqual(finding?.diagnosticIndices?.map(index => report.diagnostics[index].code), ["changes.unknown"]);
+});
+
+test("Обычная проверка сохраняет ошибку и диагностическую ссылку при нарушении порога", async t => {
+  const root = directory(t);
+  writeFileSync(join(root, "main.tsp"), "op run():void; op missing():void;");
+  writeFileSync(join(root, "run.feature"), `Feature: Evidence
+  Scenario: Executed
+    When I call run() as result
+    Then result is void
+`);
+  const report = await runValidation({root, stage:"all", thresholds:{operations:100}});
+  assert.equal(report.ok, false);
+  const finding = report.summary?.verification.violations.find(item => item.check === "quality");
+  assert.equal(finding?.count, 1);
+  assert.deepEqual(finding?.diagnosticIndices?.map(index => report.diagnostics[index].code), ["COVERAGE_LOW"]);
+  assert.match(report.diagnostics[finding!.diagnosticIndices![0]].message, /operations 1\/2 меньше 100%/);
+});
+
 test("В strong сводка опускает точки границ, полный отчёт сохраняет их и изменения набора", async t => {
   const { full, compact } = await compareFormats(t, join(examples, "approval"), {
     stage: "strong", strong: true, skip: ["require-formalization"], overrides: ["stage"],
@@ -265,7 +357,7 @@ test("Формализация ограничивает примеры пять�
   const { compact } = await compareFormats(t, root, { requireFormalization: true, specOnly: true });
   assert.equal(compact.ok, false);
   assert.match(compact.message, /пропущено 7, исключено 7/);
-  assert.equal(compact.message.match(/formalization\.missing/g)?.length, 7);
+  assert.equal(compact.message.match(/^error formalization\.missing\b/gm)?.length, 7);
   assert.equal(compact.message.match(/Исключение /g)?.length, 5);
   assert.equal(compact.message.match(/Нет правила /g)?.length, 5);
   assert.match(compact.message, /Все записи — --format json/);
@@ -322,7 +414,7 @@ op advance(): void | Refused;`;
   const fullReport = full.report as ContractReport;
   const compactReport = compact.report as ContractReport;
   const verification = fullReport.summary?.verification;
-  assert.deepEqual(verification?.checks.termination, {status:"not-evaluated", reason:"check-error"});
+  assert.deepEqual(verification?.checks.termination, {status:"partial", reason:"partial-analysis", scope:"connected"});
   assert.ok(verification?.confirmed.some(item => item.label === "Исключённые исходы переходов" && item.count === 1));
   assert.ok(verification?.confirmed.every(item => item.check !== "termination"));
   assert.ok(verification?.violations.every(item => item.reason !== "common-input"));

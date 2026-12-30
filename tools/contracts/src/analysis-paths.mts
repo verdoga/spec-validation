@@ -86,8 +86,11 @@ export function pathAnalysis({ types, properties, accepts }: TypeIndex, { ops, p
       if (mode === 'probe') return;
       // Другие результаты операции могут отсеяться раньше. Для сравнения
       // причин нужны типы, дошедшие до самого глубокого ошибочного сегмента.
-      const context = failure?.types.size ? createHash('sha256')
-        .update(JSON.stringify([failure.depth, [...failure.types].sort()])).digest('hex') : undefined;
+      const names = failure?.types.size ? [...failure.types].sort() : undefined;
+      // Сохраняем прежнее разбиение причин внутри прогона. Тип с координатами
+      // в имени не служит свидетельством тождества между двумя прогонами.
+      const context = names && (names.some(name => /anonymous:[^\s<>]+:\d+:\d+/.test(name)) ? 'anonymous:' : '') +
+        createHash('sha256').update(JSON.stringify([failure!.depth, names])).digest('hex');
       reportIssue(rule, 'condition.path', 'Неизвестный путь ' + path, 'error', {
         expressionPath, conditionPath: { path, selector, ...(context !== undefined && { context }) },
       });

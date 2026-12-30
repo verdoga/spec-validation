@@ -17,12 +17,15 @@ const stages = [
   ["system", "Начальное состояние системы и журнал изменений по сценариям", "optional"],
   ["completeness", "Информационная оценка полноты структуры, данных и поведения", "optional"],
   ["boundaries", "Построение граничных точек и поиск наблюдений", "optional"],
+  ["feasibility", "Выполнимость исходов операций и примеры допустимых значений", "none"],
+  ["changes", "Изменения и доказанная сохранность полей снимков по ветвям операций", "none"],
   ["minimize", "Сокращение сценариев с проверкой сохранения обязательств", "required"],
   ["impact", "Пути влияния изменений через три графа до сценариев", "optional"],
   ["complexity", "Структура зависимостей между операциями", "none"],
   ["termination", "Пути к завершению и циклы протоколов", "none"],
   ["reachability", "Поиск допустимых путей к состояниям", "optional"],
   ["counterexamples", "Поиск воспроизводимых нарушений на путях", "optional"],
+  ["priorities", "План исправлений по зависимостям и причинам пропуска проверок", "optional"],
   ["all", "Полная цепочка с необязательным Gherkin", "optional"],
   ["strong", "Строгая проверка с полным покрытием и обязательной формализацией операций", "optional"],
 ] as const;
@@ -36,7 +39,18 @@ export const analysisStages = Object.freeze(stages.map(([id, description, featur
 export const graphStages = ["structural", "data", "behavior"] as const satisfies readonly AnalysisStage[];
 export const strictTraceStages = ["dataflow", "resources", "system"] as const satisfies readonly AnalysisStage[];
 export const traceAnalysisStages = [...strictTraceStages, "completeness"] as const satisfies readonly AnalysisStage[];
+export const localAnalysisStages = ["feasibility", "changes"] as const satisfies readonly AnalysisStage[];
 export type GraphStage = typeof graphStages[number];
+
+export const timeoutPhases = ["input", "cache", "compile", "check", "graphs", "formalization",
+  "scenarios", "sensitivity", "mutations", ...traceAnalysisStages, "boundaries", ...localAnalysisStages,
+  "termination", "exploration", "impact", "complexity", "minimize", "quality", "priorities"] as const;
+export const timeoutAliases = {
+  scenarios: ["gherkin", "coverage"],
+  exploration: ["reachability", "counterexamples"],
+  graphs: graphStages,
+} as const satisfies Partial<Record<typeof timeoutPhases[number], readonly AnalysisStage[]>>;
+export const timeoutPhaseNames = [...timeoutPhases, ...Object.values(timeoutAliases).flat()] as const;
 
 export function isGraphStage(stage: string | undefined): stage is GraphStage {
   return graphStages.some(id => id === stage);

@@ -1,4 +1,6 @@
 import { skipLines } from "../skips.mjs";
+import { analysisPhaseLines, type AnalysisPhaseData } from "@spec-validation/contracts/src/analysis-phase-summary.mjs";
+import { analysisAreaLabels } from "@spec-validation/contracts/src/analysis-scope-summary.mjs";
 import { computationLines, validationSummaryLines, validationVerdictLines,
   type ValidationSummary, type VerdictDiagnostic } from "@spec-validation/contracts/src/validation-summary.mjs";
 import type { ComputeLimits, ComputeUsage } from "@spec-validation/contracts/src/compute-limits.mjs";
@@ -74,10 +76,11 @@ type Section = Partial<Record<typeof counters[number], number>> & {
   lines?: string[];
 };
 
-export interface ContractReport extends Partial<Record<typeof sections[number], Section>> {
+export interface ContractReport extends AnalysisPhaseData, Partial<Record<typeof sections[number], Section>> {
   [key: string]: unknown;
   ok: boolean;
   summary?: ValidationSummary;
+  partialAnalysis?: ValidationSummary["partialAnalysis"];
   computation?: string[];
   limits?: ComputeLimits;
   usage?: ComputeUsage;
@@ -183,6 +186,8 @@ function* analysisLines(report: ContractReport) {
     if (section.status === "not-evaluated" && report.summary?.verification.checks[name] && !section.mode) continue;
     const labels = [section.status];
     if (section.reason) labels.push(section.reason);
+    const scope = report.summary?.verification.checks[name]?.scope;
+    if (scope) labels.push(analysisAreaLabels[scope]);
     const impact = name === "impact" && section.mode !== undefined;
     if (impact) labels.push(`формат ${section.mode}`, `обработано ${section.processed}/${section.total}`);
     if (name === "dataflow") for (const key of links) {
@@ -249,6 +254,7 @@ function* reportLines(report: ContractReport) {
   if (metrics?.operations !== undefined) yield `операций ${metrics.operations}, правил ${metrics.rules}`;
   yield* report.computation ?? computationLines(report);
   if (report.summary) yield* validationSummaryLines(report.summary, report.diagnostics);
+  yield* analysisPhaseLines(report);
   if (report.formalization && !report.skipReasons?.formalization) {
     yield* formalizationLines(report.formalization, !report.summary, report.diagnostics ?? []);
     if (report.stage === "formalization" && report.formalization.status === "evaluated") {

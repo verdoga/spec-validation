@@ -9,8 +9,12 @@ import {
 } from "./plan.mjs";
 import { temporaryDirectory, TimedOut } from "./process.mjs";
 import { failure, runIsolated } from "./runner.mjs";
+import { contractSource } from "./runtime.mjs";
 import { skipLines } from "./skips.mjs";
 import { load } from "./suite.mjs";
+
+const { comparisonCommand, printComparison }: typeof import("@spec-validation/contracts/src/compare-cli.mjs") =
+  await import(contractSource("compare-cli"));
 
 export interface Result {
   id: string;
@@ -93,6 +97,11 @@ async function execute(root: string, { checks, skipReasons }: RunPlan, text: boo
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   try {
+    const comparison = comparisonCommand(argv);
+    if (comparison) {
+      await printComparison(comparison);
+      return 0;
+    }
     const args = parse(argv);
     if (args.help || args.list || args.listSkips) {
       console.log(args.help ? help() : args.listSkips ? listSkips(args.format) : list(args.format));

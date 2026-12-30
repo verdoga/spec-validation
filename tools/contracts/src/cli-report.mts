@@ -2,6 +2,8 @@ import { Console } from "node:console";
 import type { Writable } from "node:stream";
 import { writeJsonReport } from "./json-report.mjs";
 import { metrics as coverageMetrics } from "./coverage.mjs";
+import { analysisPhaseLines, summarizeAnalysisPhases } from "./analysis-phase-summary.mjs";
+import { analysisAreaLabels } from "./analysis-scope-summary.mjs";
 import { diagnosticLines } from "./diagnostic-groups.mjs";
 import type { GraphMetrics } from "./analysis.mjs";
 import type { Numeric } from "./exact.mjs";
@@ -79,6 +81,7 @@ function textReport(console: Console, report: ValidationReport) {
   }
   for (const line of computationLines(report)) console.log(line);
   if (report.summary) for (const line of validationSummaryLines(report.summary, diagnostics)) console.log(line);
+  for (const line of analysisPhaseLines(report)) console.log(line);
   if (report.formalization && !report.skipReasons?.formalization) {
     formalizationReport(console, report.formalization, !report.summary, diagnostics);
     if (stage === "formalization" && report.formalization.status === "evaluated") {
@@ -271,7 +274,8 @@ function designSummary(console: Console, report: ValidationReport) {
   function line(name: SkipName, data: {status: string; reason?: string}, info?: string) {
     if (report.skipReasons?.[name]) return;
     if (!info && report.summary?.verification.checks[name] && data.status === "not-evaluated") return;
-    const status = [data.status, data.reason].filter(Boolean).join(", ");
+    const scope = report.summary?.verification.checks[name]?.scope;
+    const status = [data.status, data.reason, scope && analysisAreaLabels[scope]].filter(Boolean).join(", ");
     console.log(name + " (" + status + ")" + (info ? " — " + info : ""));
   }
   if (dataflow && "inputs" in dataflow) {
@@ -359,6 +363,8 @@ function bridgeSummary(report: ValidationReport) {
   }
   return {
     ok, stage, strong, metrics:graphCounts, coverage:coverageCounts, summary:report.summary,
+    partialAnalysis:report.summary?.partialAnalysis,
+    ...summarizeAnalysisPhases(report),
     ...(computation.length && {computation}),
     skipped:report.skipped, skipReasons:report.skipReasons,
     conditionGroups: report.conditionGroups,

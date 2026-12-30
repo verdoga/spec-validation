@@ -18,6 +18,8 @@ node tools/validators/validate.mjs --list-stages --format json
 `check` с теми же лимитами и нужна вся модель, его результаты тоже берутся
 из кеша. Для [точечной проверки](focus.md) и новых лимитов выполняется
 новый `check`. Сценарии читаются заново. Этап `gherkin` работает без кеша.
+После статических ошибок доступные этапы продолжаются в
+[независимой области](partial-analysis.md).
 
 ## Только TypeSpec
 
@@ -30,6 +32,8 @@ node tools/validators/validate.mjs --list-stages --format json
 | `data` | `check` и экспорт потоков данных |
 | `behavior` | `check` и экспорт поведения |
 | `graphs` | `check` и экспорт всех трёх графов |
+| `feasibility` | `check`, [выполнимость исходов](../design/feasibility.md), основания запрета и допустимые примеры |
+| `changes` | `check`, [изменения и сохранность полей](../design/changes.md) снимка по ветвям |
 | `termination` | `check` и поиск путей к завершению |
 | `complexity` | `check` и анализ связности операций |
 
@@ -59,6 +63,7 @@ node tools/validators/validate.mjs --list-stages --format json
 | `boundaries` | Граничные точки и фактические наблюдения |
 | `reachability` | `boundaries` и поиск путей к состояниям |
 | `counterexamples` | `boundaries` и поиск нарушений на путях |
+| `priorities` | [План исправлений](priorities.md) по причинам пропусков и зависимостям проверок |
 | `all` | Обычный анализ без автоматических строгих порогов |
 | `strong` | [Полная проверка по умолчанию](strong.md) с расширенным поиском и обязательной формализацией операций |
 
@@ -67,6 +72,9 @@ node tools/validators/validate.mjs --list-stages --format json
 выполните `--stage termination`.
 
 Этапы `dataflow`, `resources`, `system` и `completeness` входят в `all` и `strong`.
+Оба полных режима также включают `feasibility`, `changes` и `priorities`.
+Отдельные `feasibility` и `changes` уже ограничены TypeSpec. Для `priorities`
+параметр `--spec-only` исключает сценарии из анализа зависимостей.
 Для отдельного `--stage system` события ресурсов вычисляются внутри этапа.
 За подробностями и диагностикой ресурсов запустите `--stage resources`.
 В обоих CLI доступны [сводка](summary.md) и [полный отчёт JSON](report.md).

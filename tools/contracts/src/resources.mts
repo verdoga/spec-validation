@@ -126,7 +126,7 @@ function trace(report: ResourceReport, index: ResourceIndex, scenario: string, a
   }
 }
 
-interface ResourceOptions { scenarios?: readonly Scenario[]; graph?: ScenarioGraph }
+interface ResourceOptions { scenarios?: readonly Scenario[]; graph?: ScenarioGraph; replaySpec?: Spec }
 
 export function analyzeResources(ir: Spec, options: ResourceOptions = {}): ResourceReport {
   return analyze(ir, options, true);
@@ -138,7 +138,7 @@ export function resourceEvents(ir: Spec, options: ResourceOptions = {}): Pick<Re
   return { events, eventsPartial };
 }
 
-function analyze(ir: Spec, { scenarios = [] }: ResourceOptions, contracts: boolean): ResourceReport {
+function analyze(ir: Spec, { scenarios = [], replaySpec }: ResourceOptions, contracts: boolean): ResourceReport {
   const report: ResourceReport = { status: 'evaluated', acquired: 0, released: 0, leaks: 0, unknown: 0,
     contracts: { paths: 0, acquired: 0, released: 0, delegated: 0, leaks: 0 }, events: [], diagnostics: [], findings: [] };
   const index = resourceIndex(ir);
@@ -156,7 +156,7 @@ function analyze(ir: Spec, { scenarios = [] }: ResourceOptions, contracts: boole
     // Рёбра графа не содержат охран и подтверждённого префикса отказа.
     const actions: Action[] = [];
     const result = item.status === 'invalid' || item.status === 'unknown' ? item :
-      (simulator ??= createSimulator(ir)).observeResources(item, (rule, call) => {
+      (simulator ??= createSimulator(replaySpec ?? ir)).observeResources(item, (rule, call) => {
         if (--remaining >= 0) actions.push({ rule, call });
       }).scenario;
     if (remaining < 0) {

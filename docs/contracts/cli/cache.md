@@ -25,6 +25,8 @@ node "$cli" --root "$root" --entry main.tsp --prepared "$file" --operation Meter
   --state Meter.Phase.Active --outcome Meter.Refused --limit outcome-work=60000 --format json
 node "$cli" --root "$root" --entry main.tsp --prepared "$file" --stage mutations \
   --feature meters.feature --mutation-budget 100
+node "$cli" --root "$root" --entry main.tsp --prepared "$file" --stage changes \
+  --timeout changes=30 --format json
 node "$cli" --root "$root" --entry main.tsp --prepared "$file" --format json
 node "$cli" --root "$root" --clear-cache "$file" --format json
 rmdir "$work"
@@ -47,6 +49,9 @@ rmdir "$work"
    в пределах выбранного [этапа](stages.md).
    Без выбора этапа действуют [полные проверки](strong.md) или настройки
    набора. На этапах `all` и `strong` доступны [отключения](skips.md).
+   Для `feasibility`, `changes` и `priorities` используйте `--prepared` с
+   нужным `--stage`. Эти результаты рассчитываются для текущего запуска.
+   В примере `changes` доступны `cache.status: "reused"` и `changes.totals`.
 4. `--clear-cache` удаляет один указанный файл и возвращает
    `cache.status: "cleared"`. При необходимости повторите подготовку
    на том же пути. Автоматической перезаписи и очистки нет.
@@ -55,7 +60,10 @@ rmdir "$work"
 
 Если TypeSpec компилируется, но `check` находит ошибки правил, сохраните
 модель через `--stage compile --prepare FILE`. Тогда можно повторять полный
-`check`, проверять отдельные правила и менять лимиты без компиляции.
+`check`, проверять отдельные правила и менять лимиты без компиляции. После
+ошибок `check` доступные этапы автоматически продолжаются в
+[независимой области](partial-analysis.md). Чтобы получить список причин,
+запустите `--prepared FILE --stage priorities`.
 Для `--stage compile --prepare` доступны `--graphs` для структуры и
 `--timeout` для применимых фаз. `--limit` и `--require-formalization`
 на этой команде дают ошибку параметров.
@@ -109,3 +117,5 @@ rmdir "$work"
 
 Экспорт `--graphs` предназначен для [Graphology](../graphs/README.md).
 Входом `--prepared` служит только файл, созданный командой `--prepare`.
+Для [сравнения](compare.md) сохраните JSON обоих запусков. `--compare`
+читает отчёты без `--prepared` и доступен после `--clear-cache`.

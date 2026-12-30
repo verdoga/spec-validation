@@ -9,6 +9,7 @@ import { parentFlow } from "./parent-flow.mjs";
 import { acceptsOutcome } from "./call-outcomes.mjs";
 import { timingPolicy } from "./timing.mjs";
 import type { Diagnostic, Spec, StructuralGraph } from "./model.mjs";
+import type { PartialCause } from "./partial-causes.mjs";
 import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
 import type { CompactRow, Dependency, ImpactDetail, ImpactFlow, ImpactReport, ImpactRule, Invocation, Transfer } from "./impact-model.mjs";
 
@@ -32,7 +33,7 @@ function append<T>(map: Map<string, T[]>, key: string, item: T) {
 // Направление здесь — от изменяемого контракта к его пользователю.
 // Имена пространства имён, соседство в файле и общая база скаляра
 // сами по себе не переносят изменения от одного потребителя к другому.
-function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[]>) {
+function dependencies(ir: Spec, graphs: Graphs, transfers?: Map<string, Transfer[]>) {
   const edges: Dependency[] = [], names = new Set<string>(), defaults = new Set<string>();
   const flows = new Map<string, ImpactFlow>();
   const link = (source: string | undefined, target: string | undefined, graph: Dependency['graph'], kind: string,
@@ -40,7 +41,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
     if (!source || !target || source === target) return;
     names.add(source);
     names.add(target);
-    edges.push({source, target, graph, kind, ...(rule && {rule}), ...(reverse && {reverse})});
+    if (transfers) edges.push({source, target, graph, kind, ...(rule && {rule}), ...(reverse && {reverse})});
   };
   const structure = graphs.structural;
   structure.forEachNode((key, attr) => {
@@ -128,7 +129,7 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
     if (kind === "flow" || kind === "derive" || parentFlow(kind)) {
       // Рёбра inputFlow и returnFlow задают свои концы цепочки в атрибутах.
       const details = attr as Omit<ImpactFlow, 'fromSite' | 'toSite' | 'producer' | 'consumer' | 'observations'>;
-      flows.set(rule, {fromSite:from, toSite:to, producer:graphs.data.getNodeAttribute(from, "operation"),
+      if (transfers) flows.set(rule, {fromSite:from, toSite:to, producer:graphs.data.getNodeAttribute(from, "operation"),
         consumer:graphs.data.getNodeAttribute(to, "operation"), ...details, observations:transfers.get(rule) ?? []});
       link(from, rule, "data", kind, rule);
       link(rule, attr.target, "data", "supplies", rule);
@@ -145,6 +146,51 @@ function dependencies(ir: Spec, graphs: Graphs, transfers: Map<string, Transfer[
     }
   });
   return {edges, names, defaults, flows};
+}
+
+function impactTargetKey(ir: Spec, target: string) {
+  return Object.hasOwn(ir.operationAliases ?? {}, target) ? ir.operationAliases[target] : target;
+}
+
+/** Имена того же графа, который читает analyzeImpact, без построения маршрутов. */
+function knownImpactTargets(ir: Spec, graphs: Graphs) {
+  const {names} = dependencies(ir, graphs);
+  return (target: string) => names.has(impactTargetKey(ir, target));
+}
+
+function unknownImpactTarget(target: string): Diagnostic {
+  return {severity:"error", code:"impact.unknown", message:"Неизвестная цель анализа — "+target};
+}
+
+export function scopeImpactTargets(targets: readonly string[], options: {
+  original: {ir: Spec; graphs: Graphs};
+  projected?: {ir: Spec; graphs: Graphs};
+  causes: PartialCause[];
+  causeOf: (id: string) => number | undefined;
+}) {
+  const {original, projected, causes, causeOf} = options;
+  const blocked: {id: string; cause: number}[] = [], diagnostics: Diagnostic[] = [];
+  let knownOriginal: ReturnType<typeof knownImpactTargets> | undefined;
+  let knownProjected: ReturnType<typeof knownImpactTargets> | undefined;
+  let unknownCause: number | undefined;
+  const available = targets.filter(id => {
+    const cause = causeOf(id);
+    if (cause === undefined && projected) {
+      knownProjected ??= knownImpactTargets(projected.ir, projected.graphs);
+      if (knownProjected(id)) return true;
+    }
+    knownOriginal ??= knownImpactTargets(original.ir, original.graphs);
+    if (!knownOriginal(id)) {
+      if (!projected) diagnostics.push(unknownImpactTarget(id));
+      return true;
+    }
+    // Известная цель могла потерять всех потребителей в проекции.
+    blocked.push({id, cause:cause ?? (unknownCause ??= causes.push({
+      diagnosticIndices:[], dependencies:[], unknown:true,
+    }) - 1)});
+    return false;
+  });
+  return {available, blocked, diagnostics};
 }
 
 function observations(scenarios: Observed[], trace?: ScenarioGraph) {
@@ -191,10 +237,9 @@ export function analyzeImpact(ir: Spec, {graphs, targets, scenarios = []}: Impac
   const diagnostics: Diagnostic[] = [], selection = targets ?? [...defaults];
   const rows: (Partial<CompactRow> & { target: string })[] = [];
   for (const target of selection) {
-    const key = Object.hasOwn(ir.operationAliases ?? {}, target) ? ir.operationAliases[target] : target;
-    if (!names.has(key)) {
-      diagnostics.push({severity:"error", code:"impact.unknown", message:"Неизвестная цель анализа — "+target});
-    } else rows.push({target, ...(key !== target && {key})});
+    const key = impactTargetKey(ir, target);
+    if (!names.has(key)) diagnostics.push(unknownImpactTarget(target));
+    else rows.push({target, ...(key !== target && {key})});
   }
   const rules: ImpactRule[] = ir.rules.map(rule => ({
     id:rule.id, owner:rule.owner, kind:rule.kind, source:rule.source,

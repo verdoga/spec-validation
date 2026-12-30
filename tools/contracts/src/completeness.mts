@@ -86,7 +86,8 @@ export function analyzeCompleteness(ir: Spec, options: CompletenessOptions = {})
   const dataflow = skip.has('dataflow') ? undefined :
     (model === ir ? options.dataflow : undefined) ?? analyzeDataFlow(model, traces);
   const resources = skip.has('resources') ? undefined :
-    (model === ir ? options.resources : undefined) ?? analyzeResources(model, traces);
+    (model === ir ? options.resources : undefined) ??
+      analyzeResources(model, {...traces, ...(model === ir && {replaySpec:options.replaySpec})});
   const absent = !traces.scenarios?.length && !traces.graph?.order && !dataflow?.transfers.total &&
     dataflow?.transfers.status !== 'partial';
   const structural = structuralCompleteness(ir, gaps);

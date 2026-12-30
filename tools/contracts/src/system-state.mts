@@ -42,6 +42,7 @@ interface Options {
   graph?: ScenarioGraph;
   events?: readonly ResourceEvent[];
   eventsPartial?: boolean;
+  replaySpec?: Spec;
 }
 
 const protocolKey = (protocol: string, instance?: number) => JSON.stringify([protocol, instance]);
@@ -111,9 +112,9 @@ function byCall(events: readonly ResourceEvent[]) {
 }
 
 export function analyzeSystem(ir: Spec, options: Options = {}): SystemReport {
-  const { scenarios = [], graph } = options;
+  const { scenarios = [], graph, replaySpec } = options;
   const { initial, transitions } = catalog(ir);
-  const { events, eventsPartial } = Object.hasOwn(options, 'events') ? options : resourceEvents(ir, { scenarios, graph });
+  const { events, eventsPartial } = Object.hasOwn(options, 'events') ? options : resourceEvents(ir, { scenarios, graph, replaySpec });
   const report: SystemReport = {
     status: 'evaluated', diagnostics: [], initial, scenarios: [], changes: 0,
     resourceEvents: !events ? 'skipped' : eventsPartial ? 'partial' : 'included',
@@ -126,7 +127,7 @@ export function analyzeSystem(ir: Spec, options: Options = {}): SystemReport {
   let simulator: ReturnType<typeof createSimulator> | undefined;
   function simulate(item: Scenario) {
     const trace: ScenarioGraph = contractGraph();
-    const result = (simulator ??= createSimulator(ir)).run(item, trace);
+    const result = (simulator ??= createSimulator(replaySpec ?? ir)).run(item, trace);
     for (const diagnostic of result.diagnostics) report.diagnostics.push(diagnostic);
     return result;
   }

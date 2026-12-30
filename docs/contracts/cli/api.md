@@ -34,6 +34,8 @@ console.log(data.order, data.size);
 | `stage: "all"`, `strong: false` или `skip: ["strong"]` | Обычный анализ с собственными порогами, фильтрами и бюджетами |
 | `specOnly: true` | Без выбора этапа запускает `all` без Gherkin. Для `strong` используйте `skip: ["gherkin"]` |
 | `stage: "check"` | Проверка TypeSpec и правил. Для обязательной формализации добавьте `requireFormalization: true` |
+| `stage: "feasibility"` или `stage: "changes"` | [Выполнимость исходов](../design/feasibility.md) или [сохранность снимков](../design/changes.md) по TypeSpec |
+| `stage: "priorities"` | [План исправлений](priorities.md). Для оценки без Gherkin добавьте `specOnly: true` |
 | `operation`, `state`, `outcome`, `rule` | [Точечная проверка](focus.md) выбранной области на `check` |
 
 На этапах `all` и `strong` поле `skip` принимает непустой массив имён
@@ -45,6 +47,9 @@ console.log(data.order, data.size);
 `timeouts` с [именами фаз](timeouts.md) и лимитами в секундах. Возвращается
 [отчёт](report.md) как объект, в том числе при `TIMEOUT`. Некорректные
 настройки, например сочетание `stage: "all"` и `strong: true`, дают исключение `InputError`.
+После успешной компиляции и блокирующих ошибок правил выбранные проверки
+автоматически продолжаются в [доступной области](partial-analysis.md).
+Смотрите `partialAnalysis` и `summary.verification.checks`, даже если `ok` равен `false`.
 
 ## Селекторы и лимиты
 
@@ -97,6 +102,7 @@ console.log(checked.focus?.scope, checked.focus?.dependencyErrors);
 | `await runValidation({root, prepared: file})` | Выполнить `strong` с обязательной формализацией на сохранённой модели |
 | `await runValidation({root, prepared: file, operation: "Meter.finish", limits: {"outcome-work": 60000}})` | Проверить операцию в модели счётчиков с новым лимитом, ожидается `reused` и `focus.partial: true` |
 | `await runValidation({root, prepared: file, stage: "complexity"})` | Использовать модель и граф поведения, ожидается `reused` |
+| `await runValidation({root, prepared: file, stage: "changes", timeouts: {changes: 30}})` | Проверить сохранность снимков на сохранённой модели, ожидается `reused` |
 | `await runValidation({root, clearCache: file})` | Удалить файл этого проекта, ожидается `cleared`. Допустимо добавить только `timeouts` |
 
 Если при подготовке передали `entries`, повторите выбор при анализе.
@@ -171,6 +177,11 @@ console.log(analysis.focus?.scope, analysis.metrics.structural, analysis.behavio
 | `expandImpact(impact, target)` | Подробная строка для цели, включая восстановление из [компактного JSON](../design/impact-compact.md) |
 | `analyzeComplexity(ir, {graphs})` | Сложность графа вызовов и протоколов |
 | `analyzeBoundaries(ir, scenarios, {strong})` | Границы и их покрытие |
+| `analyzeFeasibility(ir)` | Выполнимость исходов, тип `FeasibilityReport` |
+| `analyzeChanges(ir, {compact: true})` | Сохранность полей снимков, тип `ChangesReport`. Второй аргумент необязателен |
+| `expandChanges(changes, operation)` | Генератор строк `ChangesResult` для обоих форматов. Фильтр по полному имени операции необязателен |
+| `analyzePriorities(ir, report)` | Причины и оценка прироста, тип `PrioritiesReport`. Передавайте модель и отчёт одного запуска |
+| `compareReports(before, after)` | Сравнение двух объектов отчёта, тип `ReportComparison`. Допустима обёртка общего валидатора |
 | `exploreBehavior(ir, {boundaries, scenarios, depth, budget, strong})` | Поля `termination`, `reachability`, `counterexamples`, `diagnostics` |
 | `minimizeScenarios(ir, scenarios, {boundaries, mutations, sensitivity, strong})` | Сокращённый набор, сохранённые обязательства и результат проверки |
 
@@ -185,3 +196,37 @@ console.log(analysis.focus?.scope, analysis.metrics.structural, analysis.behavio
 по трассам. При [допустимых ошибках статической проверки](report.md#полнота-проверок)
 передайте `checkError: true` и `diagnostics` из `analyzeSpec` той же модели.
 Для автоматического выбора режима используйте `runValidation`.
+
+## Выполнимость, снимки и сравнение
+
+Выполните этот пример из корня инструментария как `.mts`. В первом выводе
+ищите `new.data.unit` со статусом `preserved`. Сравнение одинаковых отчётов
+даёт `0` исправленных причин.
+
+```ts
+import { compareReports, expandChanges, runValidation } from "@spec-validation/contracts";
+
+const root = "tools/contracts/examples/counters";
+const before = await runValidation({ root, stage: "changes", timeouts: { changes: 30 } });
+if (before.changes && "results" in before.changes) {
+  for (const row of expandChanges(before.changes, "Meter.start")) {
+    console.log(row.newPath, row.status, row.reason);
+  }
+}
+const after = await runValidation({ root, stage: "changes", timeouts: { changes: 30 } });
+console.log(compareReports(before, after).resolvedGroups);
+```
+
+Для анализа выполнимости через `runValidation` задайте `stage: "feasibility"`
+и прочитайте `report.feasibility`. Для плана исправлений задайте
+`stage: "priorities"` и прочитайте `report.priorities`. При прямом вызове
+анализаторов используйте модель из `compileSpec`, сверив диагностику
+компиляции и `analyzeSpec`. Бюджеты прямых вызовов можно задавать через
+`withComputeLimits(normalizeLimits(limits), callback)`.
+
+`compareReports` принимает объекты из `runValidation` или результат
+`JSON.parse` для сохранённых [отчётов](compare.md). Ошибка структуры отчёта
+даёт `TypeError`. Для сравнения больших файлов используйте `--compare`.
+CLI проверяет JSON потоком и принимает до 4 ГиБ на файл и до 256 МиБ
+после исключения массивов `boundaries.points` и `boundaries.missing`.
+[Все пределы чтения файлов](compare.md#пределы-чтения-файлов)

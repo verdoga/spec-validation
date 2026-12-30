@@ -2,7 +2,7 @@ import { closeSync } from "node:fs";
 import { startWorker } from "./start-worker.mjs";
 import { analysisSettings, cacheOptions, copyValidationOptions, InputError, type ValidationOptions } from "./pipeline-options.mjs";
 import { createTemporary, discardTemporary, type TemporaryFile } from "./prepared-cache.mjs";
-import { graphPlan, graphStages, traceAnalysisStages } from "./stages.mjs";
+import { graphPlan, timeoutAliases, timeoutPhaseNames } from "./stages.mjs";
 import { restoreTypes } from "./report-transfer.mjs";
 import { skipNames, validationMode } from "./skip-plan.mjs";
 import { recordSkips, type RenderedReport, type ReportFormat, type ValidationReport } from "./validation-report.mjs";
@@ -20,15 +20,9 @@ interface Deadline {
 
 // setTimeout в Node принимает задержку не более 2^31 - 1 миллисекунд.
 const maxSeconds = 2147483;
-const aliases: Record<string, readonly string[]> = {
-  graphs: graphStages,
-  scenarios: ["gherkin", "coverage"],
-  exploration: ["reachability", "counterexamples"],
-};
-export const timeoutPhases = ["input", "cache", "compile", "check", "graphs", "formalization",
-  "scenarios", "sensitivity", "mutations", ...traceAnalysisStages, "boundaries", "termination", "exploration",
-  "impact", "complexity", "minimize", "quality"];
-const names = new Set([...timeoutPhases, ...Object.values(aliases).flat()]);
+const aliases: Record<string, readonly string[]> = timeoutAliases;
+const names = new Set<string>(timeoutPhaseNames);
+export { timeoutPhases } from "./stages.mjs";
 
 export function parseTimeouts(values?: readonly string[]): Limits | undefined {
   if (!values) return;
@@ -101,6 +95,7 @@ function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds
     ...(focus && {requestedFocus:focus}), ...(limits && {limits}),
   };
   for (const key of designFields) if (selected.has(key)) report[key] = skipped(key, key === "minimize");
+  if (selected.has("priorities")) report.priorities = skipped("priorities");
   recordSkips(report, skip);
   report.summary = summarizeValidation(report, {blocker:"timeout", completed, requireFormalization, specOnly:options.specOnly});
   return report;

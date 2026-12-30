@@ -287,7 +287,7 @@ async function readFeature(root: string, file: string) {
 }
 
 export async function runScenarios(ir: Spec | null | undefined, { root, features = [], thresholds = {},
-    measureCoverage = true }: ScenarioOptions) {
+    measureCoverage = true }: ScenarioOptions, accepts?: (scenario: ParsedScenario) => boolean) {
   const diagnostics: Diagnostic[] = [], scenarios: Scenario[] = [];
   const graph: ScenarioGraph = contractGraph();
   let simulator: ReturnType<typeof createSimulator> | undefined;
@@ -303,7 +303,7 @@ export async function runScenarios(ir: Spec | null | undefined, { root, features
     for (const item of parsed.scenarios) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
-      if (ir && item.status === 'parsed') {
+      if (item.status === 'parsed' && (!accepts || accepts(item)) && ir) {
         simulator ??= createSimulator(ir);
         const result = simulator.run(item, graph);
         for (const diagnostic of result.diagnostics) diagnostics.push(diagnostic);

@@ -1,8 +1,11 @@
-import { metrics as coverageMetrics, type Metric, type MetricCoverage } from "./coverage.mjs";
+import { byMetric, metrics as coverageMetrics, type Metric } from "./coverage.mjs";
 import type { AnalysisFocus, FocusReport } from "./analysis-focus.mjs";
+import { analysisAreaLabels, analysisScopeLines, summarizeAnalysisScope, type AnalysisArea, type AnalysisScopeSummary,
+  type CoverageCounts } from "./analysis-scope-summary.mjs";
 import type { CompletenessMetric } from "./completeness.mjs";
 import type { FormalizationSection } from "./formalization.mjs";
 import type { Diagnostic, TransitionBranch, TransitionMissing } from "./model.mjs";
+import { causeDiagnostics } from "./partial-causes.mjs";
 import type { ValidationReport } from "./validation-report.mjs";
 import { collectOmissions, omissionDetails, selectedSections, type OmissionDiagnostic, type OmissionObservation,
   type ValidationOmission } from "./validation-omissions.mjs";
@@ -11,7 +14,7 @@ import type { TransitionOutcome } from "./transition-outcomes.mjs";
 
 type NotEvaluated = { status: "not-evaluated"; reason: string };
 type Evaluated = { status: "evaluated" | "partial"; reason?: string };
-export type VerificationCheck = (NotEvaluated | Evaluated) & { errors?: number };
+export type VerificationCheck = (NotEvaluated | Evaluated) & { errors?: number; scope?: AnalysisArea };
 export interface VerificationFinding {
   check: string;
   label: string;
@@ -38,7 +41,6 @@ interface RuleCounts {
   unchecked: number;
 }
 type DescriptionCounts = Evaluated & Pick<CompletenessMetric, "total" | "checked" | "missing" | "unchecked" | "percent">;
-type CoverageCounts = Pick<MetricCoverage, "total" | "covered" | "percent">;
 type ValidationScope = { status: "requested"; target: AnalysisFocus } | {
   status: "partial";
   target: FocusReport["scope"];
@@ -50,9 +52,10 @@ type ValidationScope = { status: "requested"; target: AnalysisFocus } | {
 };
 export interface ValidationSummary {
   scope?: ValidationScope;
+  partialAnalysis?: AnalysisScopeSummary;
   rulePresence: NotEvaluated | { status: "evaluated" } & Record<"operations" | "models" | "properties", RuleCounts>;
   descriptionCompleteness: NotEvaluated | Evaluated & Record<"structural" | "data" | "transfers" | "behavior",
-    NotEvaluated | DescriptionCounts> & { gapCount: number; examplesTruncated?: true };
+    NotEvaluated | DescriptionCounts> & { gapCount: number; examplesTruncated?: true; scope?: AnalysisArea };
   verification: VerificationSummary;
   scenarioCoverage: NotEvaluated | Evaluated & { metrics: Record<Metric, CoverageCounts> };
   omissions?: ValidationOmission[];
@@ -111,7 +114,7 @@ function staticReasons(diagnostics: readonly Diagnostic[]) {
 }
 
 function summarizeVerification(report: ValidationReport, context: SummaryContext, fallback: (key: string) => string,
-    checkReasons: ReturnType<typeof staticReasons>): VerificationSummary {
+    checkReasons: ReturnType<typeof staticReasons>, areas: ReadonlyMap<string, AnalysisArea>): VerificationSummary {
   const {staticDiagnostics, gherkinRan, scenarioError} = context;
   const {skipReasons, dataflow, resources, termination, reachability, counterexamples, boundaries} = report;
   const result: VerificationSummary = {checks:{}, confirmed:[], violations:[], unknown:[], limits:[]};
@@ -121,13 +124,15 @@ function summarizeVerification(report: ValidationReport, context: SummaryContext
   }
   const byDiagnostic = new Map(report.diagnostics.map((diagnostic, index) => [diagnostic, index]));
   const found = (predicate: (diagnostic: Diagnostic) => boolean) => (staticDiagnostics ?? []).filter(predicate);
-  function addDiagnostics(group: VerificationFinding[], label: string, diagnostics: Diagnostic[], reason?: string,
-      count = diagnostics.length) {
-    const indices = diagnostics.flatMap(diagnostic => {
+  function indicesOf(diagnostics: readonly Diagnostic[]) {
+    return diagnostics.flatMap(diagnostic => {
       const index = byDiagnostic.get(diagnostic);
       return index === undefined ? [] : [index];
     });
-    add(group, "check", label, count, reason, indices);
+  }
+  function addDiagnostics(group: VerificationFinding[], label: string, diagnostics: Diagnostic[], reason?: string,
+      count = diagnostics.length) {
+    add(group, "check", label, count, reason, indicesOf(diagnostics));
   }
   const missingTransitions = found(d => d.code === "transition.missing");
   function addMissing(group: VerificationFinding[], label: string, category: keyof TransitionMissing) {
@@ -209,9 +214,9 @@ function summarizeVerification(report: ValidationReport, context: SummaryContext
   add(violations, "scenarios", "Несовпадения с ожиданиями сценариев", invalid);
   add(unknown, "scenarios", "Сценарии с неопределённым результатом", uncertain);
 
-  const {system, impact, complexity, minimize, sensitivity, mutations} = report;
+  const {system, impact, complexity, minimize, sensitivity, mutations, feasibility, changes, priorities} = report;
   const sections = {dataflow, resources, system, boundaries, termination, reachability, counterexamples,
-    impact, complexity, minimize, sensitivity, mutations};
+    impact, complexity, minimize, sensitivity, mutations, feasibility, changes, priorities};
   for (const [name, value] of Object.entries(sections)) {
     let reason = value && "reason" in value ? value.reason : undefined;
     if (value && "truncated" in value && value.truncated && !reason) reason = "budget";
@@ -223,10 +228,53 @@ function summarizeVerification(report: ValidationReport, context: SummaryContext
     if (value?.status === "evaluated") checks[name] = {status:"evaluated"};
     else if (value?.status === "partial") checks[name] = evaluated(reason ?? "unknown");
     else checks[name] = notEvaluated(reason ?? fallback(name));
-    if (["limit", "budget"].includes(reason ?? "") && name !== "reachability" && name !== "counterexamples") {
+    if (["limit", "budget"].includes(reason ?? "") && !["reachability", "counterexamples", "feasibility"].includes(name)) {
       add(limits, name, "Анализ достиг предела", 1, reason);
     }
   }
+  for (const [key, scope] of areas) {
+    const check = checks[key];
+    if (!check) continue;
+    checks[key] = {...check, ...(check.status === "evaluated" && evaluated("partial-analysis")), scope};
+  }
+  if (feasibility && "results" in feasibility) {
+    const errors = feasibility.diagnostics.filter(item => item.severity === "error");
+    const conflicts = errors.reduce((count, {value}) => count + (typeof value === "number" ? value : 1), 0);
+    if (errors.length) checks.feasibility.errors = errors.length;
+    add(confirmed, "feasibility", "Исходы с допустимым примером", feasibility.possible);
+    add(confirmed, "feasibility", "Доказанно исключённые исходы", feasibility.impossible, undefined, indicesOf(feasibility.diagnostics));
+    add(violations, "feasibility", "Противоречия объявленных отказов с постусловиями", conflicts, undefined, indicesOf(errors));
+    add(unknown, "feasibility", "Исходы с неустановленной выполнимостью", feasibility.unknown);
+    if (feasibility.reason === "limit") add(limits, "feasibility", "Анализ достиг предела", 1, feasibility.reason);
+    if (feasibility.examplesTruncated) add(limits, "feasibility", "Предел вывода примеров выполнимости", 1, "output-limit");
+  }
+  if (changes && "totals" in changes) {
+    const {preserved, unknown:unchecked, limitedOperations} = changes.totals;
+    const withCode = (...codes: string[]) => indicesOf(changes.diagnostics.filter(item => codes.includes(item.code)));
+    add(confirmed, "changes", "Доказанная сохранность полей по ветвям", preserved);
+    add(unknown, "changes", "Поля по ветвям с неустановленной сохранностью", unchecked, undefined,
+      withCode("changes.unknown", "changes.unknown-fields"));
+    add(limits, "changes", "Операции, для которых анализ изменений достиг предела", limitedOperations, "analysis-limit",
+      withCode("changes.limit"));
+    const outputLimits = withCode("changes.diagnostics-limit");
+    add(limits, "changes", "Предел вывода диагностик анализа изменений", outputLimits.length, "output-limit", outputLimits);
+  }
+  if (priorities?.status === "partial" && priorities.reason === "unknown-dependencies") {
+    add(unknown, "priorities", "Неполная оценка зависимостей для плана исправлений", 1, priorities.reason);
+  }
+  if (report.partialAnalysis?.blockedScenarios?.length) {
+    const {causes, blockedScenarios} = report.partialAnalysis;
+    add(unknown, "scenarios", "Сценарии, заблокированные ошибками зависимостей", blockedScenarios.length,
+      "blocked-dependencies", causeDiagnostics(causes, blockedScenarios.flatMap(row => row.causes)));
+  }
+  if (report.partialAnalysis?.blockedImpactTargets?.length) {
+    const {causes, blockedImpactTargets} = report.partialAnalysis;
+    add(unknown, "impact", "Цели анализа влияния, заблокированные ошибками зависимостей", blockedImpactTargets.length,
+      "blocked-dependencies", causeDiagnostics(causes, blockedImpactTargets.map(row => row.cause)));
+  }
+  const thresholdErrors = report.diagnostics.filter(item => item.severity === "error" &&
+    /^(?:(?:COVERAGE|SENSITIVITY|MUTATIONS|BOUNDARIES)_(?:LOW|EMPTY|MISSING)|THRESHOLD_INVALID)$/.test(item.code));
+  add(violations, "quality", "Нарушения порогов качества", thresholdErrors.length, undefined, indicesOf(thresholdErrors));
   if (resources && "contracts" in resources) {
     add(violations, "resources", "Утечки ресурсов на путях контракта", resources.contracts.leaks);
     add(violations, "resources", "Утечки ресурсов в сценариях", resources.leaks);
@@ -254,7 +302,7 @@ function summarizeVerification(report: ValidationReport, context: SummaryContext
 
 /** Собирает сводку из результатов фаз без повторной проверки и новых выводов о модели. */
 export function summarizeValidation(report: ValidationReport, context: SummaryContext = {}): ValidationSummary {
-  const {formalization, completeness, coverage, skipReasons} = report;
+  const {formalization, completeness, coverage, partialAnalysis, skipReasons} = report;
   const {blocker, scenarioReason, scenarioError} = context;
   const selected = selectedSections(report.stage, context.requireFormalization ?? formalization?.required);
   function fallback(key: string): string {
@@ -270,30 +318,51 @@ export function summarizeValidation(report: ValidationReport, context: SummaryCo
       ? scenarioReason : "stage";
   }
   const checkReasons = staticReasons(context.staticDiagnostics ?? []);
-  const verification = summarizeVerification(report, context, fallback, checkReasons);
+  const areas = new Map<string, AnalysisArea>();
+  for (const key of partialAnalysis?.sections ?? []) areas.set(key, "connected");
+  for (const key of partialAnalysis?.localSections ?? []) areas.set(key, "local");
+  const completenessScope = areas.get("completeness");
+  const verification = summarizeVerification(report, context, fallback, checkReasons, areas);
   const scope = summarizeScope(report);
   const summary: ValidationSummary = {
     ...(scope && {scope}),
+    ...(partialAnalysis && {partialAnalysis:summarizeAnalysisScope(partialAnalysis)}),
     rulePresence: formalization?.status === "evaluated" ? {status:"evaluated", operations:ruleCounts(formalization.operations),
       models:ruleCounts(formalization.models), properties:ruleCounts(formalization.properties)}
       : notEvaluated(formalization?.reason ?? fallback("formalization")),
     descriptionCompleteness: completeness && "structural" in completeness && completeness.status !== "not-evaluated"
-      ? {status:completeness.status, reason:completeness.reason, structural:descriptionCounts(completeness.structural),
+      ? {status:completenessScope ? "partial" : completeness.status,
+        reason:completeness.reason ?? (completenessScope && "partial-analysis"), structural:descriptionCounts(completeness.structural),
         data:descriptionCounts(completeness.data), transfers:descriptionCounts(completeness.data.categories.transfers),
         behavior:descriptionCounts(completeness.behavior), gapCount:completeness.gapCount,
-        examplesTruncated:completeness.examplesTruncated}
+        examplesTruncated:completeness.examplesTruncated, ...(completenessScope && {scope:completenessScope})}
       : notEvaluated(completeness?.reason ?? fallback("completeness")),
     verification,
-    scenarioCoverage: coverage.status === "evaluated" && verification.checks.scenarios.status !== "not-evaluated"
-      ? {...evaluated(scenarioError ? "scenario-error" : undefined), metrics:Object.fromEntries(coverageMetrics.map(key => {
+    scenarioCoverage: !partialAnalysis && coverage.status === "evaluated" && verification.checks.scenarios.status !== "not-evaluated"
+      ? {...evaluated(scenarioError ? "scenario-error" : undefined), metrics:byMetric(key => {
         const {total, covered, percent} = coverage[key];
-        return [key, {total, covered, percent}];
-      })) as Record<Metric, CoverageCounts>}
-      : notEvaluated(skipReasons?.coverage ?? ("reason" in coverage ? coverage.reason : undefined) ?? fallback("coverage")),
+        return {total, covered, percent};
+      })}
+      : notEvaluated(skipReasons?.coverage ?? ("reason" in coverage ? coverage.reason : undefined) ??
+        (partialAnalysis?.coverage ? "check-error" : fallback("coverage"))),
   };
   const observations: OmissionObservation[] = [];
-  function observe(section: string, status: VerificationCheck, diagnostics?: readonly Diagnostic[]) {
-    if (status.reason) observations.push({section, reason:status.reason, partial:status.status === "partial", diagnostics});
+  function observe(section: string, status: VerificationCheck, diagnostics?: readonly Diagnostic[], scope = status.scope) {
+    if (status.reason && status.reason !== "partial-analysis") {
+      observations.push({section, reason:status.reason, partial:status.status === "partial", diagnostics, scope});
+    }
+  }
+  if (partialAnalysis) {
+    for (const [scope, plan, sections] of [["connected", partialAnalysis, partialAnalysis.sections],
+      ["local", partialAnalysis.local, partialAnalysis.localSections]] as const) {
+      if (!plan || !sections?.length) continue;
+      const diagnosticIndices = causeDiagnostics(plan.causes, plan.causes.keys());
+      for (const section of sections) observations.push({section, scope, reason:"partial-analysis", partial:true, diagnosticIndices});
+    }
+    for (const finding of verification.unknown) if (finding.reason === "blocked-dependencies") {
+      observations.push({section:finding.check, scope:"connected", reason:finding.reason, partial:areas.has(finding.check),
+        diagnosticIndices:finding.diagnosticIndices});
+    }
   }
   for (const [key, check] of Object.entries(verification.checks)) {
     if (key === "recoveryPlans") {
@@ -314,6 +383,7 @@ export function summarizeValidation(report: ValidationReport, context: SummaryCo
       if (key === "resources") return check.reason === "limit" ? item.code === "resource.limit" : item.code === "resource.unknown";
       if (key === "system") return item.code === "system.trace";
       if (key === "impact") return item.code === "impact.unknown";
+      if (key === "changes" && check.reason === "unsupported-snapshot") return item.code === "changes.snapshot";
       return item.conditionLimit || /(?:limit|graph)$/i.test(item.code);
     }));
   }
@@ -325,14 +395,15 @@ export function summarizeValidation(report: ValidationReport, context: SummaryCo
   if ("transfers" in summary.descriptionCompleteness) {
     for (const key of ["structural", "data", "transfers", "behavior"] as const) {
       observe(key === "transfers" ? "completeness.data.categories.transfers" : "completeness." + key,
-        summary.descriptionCompleteness[key]);
+        summary.descriptionCompleteness[key], undefined, completenessScope);
     }
   }
   if (report.dataflow && "transfers" in report.dataflow && report.dataflow.transfers.status !== "evaluated") {
     const {status, reason} = report.dataflow.transfers;
     const traceReason = reason === "no-observations" && scenarioReason !== "stage" ? scenarioReason : undefined;
     const diagnostics = status === "partial" ? report.dataflow.diagnostics.filter(item => item.code === "DATAFLOW_GRAPH") : undefined;
-    observe("dataflow.transfers", status === "partial" ? evaluated(reason) : notEvaluated(traceReason ?? reason ?? "no-observations"), diagnostics);
+    observe("dataflow.transfers", status === "partial" ? evaluated(reason) : notEvaluated(traceReason ?? reason ?? "no-observations"),
+      diagnostics, areas.get("dataflow"));
   }
   if (report.system && "resourceEvents" in report.system && skipReasons?.resources) {
     observe("system.resourceEvents", notEvaluated(skipReasons.resources));
@@ -417,15 +488,20 @@ export function* computationLines({limits, usage}: Pick<ValidationReport, "limit
 }
 
 /** Краткое заключение перед показателями и подробностями проверок. */
-export function* validationVerdictLines({scope, verification}: ValidationSummary, diagnostics: readonly VerdictDiagnostic[] = []) {
+export function* validationVerdictLines({scope, partialAnalysis, verification}: ValidationSummary,
+    diagnostics: readonly VerdictDiagnostic[] = []) {
   const exampleLimit = 5;
   if (scope) yield* scopeLines(scope);
-  yield "Заключение о рисках" + (scope?.status === "partial" ? " в выбранной области" : "");
+  yield "Заключение о рисках" + (scope?.status === "partial" ? " в выбранной области"
+    : partialAnalysis ? " при частичном анализе" : "");
   for (const [label, findings] of [["Подтверждённые свойства", verification.confirmed],
     ["Подтверждённые дефекты", verification.violations], ["Открытые вопросы", verification.unknown],
     ["Пределы анализа", verification.limits]] as const) {
-    const texts = findings.map(({label, check, count, reason}) => label + ` (${count}` +
-      (label === "Анализ достиг предела" || label === "Ограничение поиска" ? `, ${check}, ${reason}` : "") + ")");
+    const texts = findings.map(({label, check, count, reason}) => {
+      const area = verification.checks[check]?.scope;
+      return label + ` (${count}` + (label === "Анализ достиг предела" || label === "Ограничение поиска" ? `, ${check}, ${reason}` : "") +
+        (area && reason !== "blocked-dependencies" ? ", " + analysisAreaLabels[area] : "") + ")";
+    });
     yield `  ${label} — ${texts.join(", ") || "в этой проверке не выявлены"}`;
     const pairs = findings.flatMap(({diagnosticIndices = [], reason}) => {
       if (reason !== "common-input" && reason !== "enumeration-unavailable") return [];
@@ -442,8 +518,10 @@ export function* validationVerdictLines({scope, verification}: ValidationSummary
 }
 
 /** Один и тот же текст четырёх показателей для обоих CLI. */
-export function* validationSummaryLines({rulePresence, descriptionCompleteness, verification, scenarioCoverage, omissions}: ValidationSummary,
+export function* validationSummaryLines({rulePresence, descriptionCompleteness, verification, scenarioCoverage, omissions,
+    partialAnalysis}: ValidationSummary,
     diagnostics: readonly OmissionDiagnostic[] = []) {
+  if (partialAnalysis) yield* analysisScopeLines(partialAnalysis, diagnostics);
   yield "Наличие правил — " + statusText(rulePresence);
   if (rulePresence.status === "evaluated") for (const [key, name] of [
     ["operations", "операции"], ["models", "модели"], ["properties", "свойства"],
@@ -463,20 +541,22 @@ export function* validationSummaryLines({rulePresence, descriptionCompleteness, 
       const rate = value.percent === null ? statusText(value) : percentText(value.percent);
       return `${key}=${value.checked}/${value.total} (${rate})` + (value.unchecked ? `, не проверено ${value.unchecked}` : "");
     });
-    yield [description, ...values, "gapCount=" + descriptionCompleteness.gapCount].join(", ") +
+    const labels = descriptionCompleteness.scope ? [analysisAreaLabels[descriptionCompleteness.scope]] : [];
+    yield [description, ...labels, ...values, "gapCount=" + descriptionCompleteness.gapCount].join(", ") +
       (descriptionCompleteness.examplesTruncated ? ", примеры сокращены" : "");
   }
 
   const {checks} = verification;
   yield "Фактические проверки";
-  const grouped = Map.groupBy(Object.entries(checks), ([, check]) => check.status === "not-evaluated" ? check.reason : undefined);
+  const grouped = Map.groupBy(Object.entries(checks), ([, check]) => check.status === "not-evaluated" && !check.scope ? check.reason : undefined);
   for (const [name, check] of grouped.get(undefined) ?? []) {
-    yield `  ${name} — ${statusText(check)}` + (check.errors ? `, ошибок ${check.errors}` : "");
+    yield `  ${name} — ${statusText(check)}` + (check.scope ? `, ${analysisAreaLabels[check.scope]}` : "") +
+      (check.errors ? `, ошибок ${check.errors}` : "");
   }
   for (const [reason, entries] of grouped) if (reason !== undefined && !reason.startsWith("skip:")) {
     yield "  " + entries.map(([name]) => name).join(", ") + " — not-evaluated, " + reason;
   }
-  yield "Покрытие сценариями — " + statusText(scenarioCoverage);
+  yield "Покрытие сценариями — " + statusText(scenarioCoverage) + (partialAnalysis ? ", весь проект" : "");
   if (scenarioCoverage.status !== "not-evaluated") for (const key of coverageMetrics) {
     const {total, covered, percent} = scenarioCoverage.metrics[key];
     yield `  ${key} — ${covered}/${total} (${percentText(percent)})`;

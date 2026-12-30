@@ -2,6 +2,7 @@
 import { parseArgs } from "node:util";
 import { InputError, runValidation, mutationKinds, parseComputeLimits, vocabulary } from "./index.mjs";
 import { renderReport } from "./cli-report.mjs";
+import { comparisonCommand, printComparison, type ComparisonCommand } from "./compare-cli.mjs";
 import { parseTimeouts, phaseLimits, runTimed, timeoutPhases } from "./timeouts.mjs";
 
 import type { ValidationOptions, ReportFormat } from "./index.mjs";
@@ -24,6 +25,7 @@ spec-contracts --root DIR [--prepared FILE] [--entry PATTERN]
 spec-contracts --root DIR --prepare FILE [--entry PATTERN] [--stage check|compile] [--require-formalization]
                [--limit NAME=INTEGER] [--timeout NAME=SECONDS] [--graphs] [--format text|json]
 spec-contracts --root DIR --clear-cache FILE [--timeout NAME=SECONDS] [--format text|json]
+spec-contracts --compare BEFORE AFTER [--format text|json]  сравнение сохранённых JSON-отчётов
 spec-contracts --vocabulary [--format text|json]  словарь шагов Gherkin
 
 spec-contracts --list-stages [--format text|json]  список режимов с примерами
@@ -43,6 +45,8 @@ spec-contracts --list-skips [--format text|json]  что можно отключ
 запускается при точечном запросе, других вычислительных лимитах или кеше этапа compile.
 Повторите исходный выбор --entry. Сценарии читаются заново. Этап gherkin не использует кеш.
 --clear-cache удаляет только указанный кеш проекта. Пути кеша задаются от текущего каталога.
+--compare читает два отчёта от текущего каталога. Для сравнения достаточно файлов отчётов.
+Успешное сравнение завершается кодом 0 независимо от ошибок в отчётах.
 --operation, --state, --outcome и --rule выбирают область точечной проверки на этапе check.
 Для --state укажите --operation. Для --outcome добавьте --state. --rule можно сочетать с --operation.
 --limit задаёт вычислительный предел логической проверки. Повторяйте для разных имён.
@@ -72,6 +76,7 @@ type Command =
   | {kind: "catalog"; format: ReportFormat}
   | {kind: "skips"; format: ReportFormat}
   | {kind: "dictionary"; format: ReportFormat}
+  | ({kind: "compare"} & ComparisonCommand)
   | {kind: "validate"; format: ReportFormat; options: ValidationOptions};
 
 function argumentsOfCommand(argv: readonly string[]) {
@@ -98,6 +103,8 @@ function argumentsOfCommand(argv: readonly string[]) {
 }
 
 function parse(args: readonly string[]): Command {
+  const comparison = comparisonCommand(args);
+  if (comparison) return {kind:"compare", ...comparison};
   const {values} = argumentsOfCommand(args);
   if (values.help) return {kind: "help"};
   const {entry: entries, feature: features, graphs} = values;
@@ -166,6 +173,7 @@ try {
   if (command.kind === "help") console.log(help);
   else if (command.kind === "catalog") console.log(command.format === "json" ? JSON.stringify(analysisStages) : listing);
   else if (command.kind === "skips") console.log(command.format === "json" ? JSON.stringify(skipCatalog) : skipListing);
+  else if (command.kind === "compare") await printComparison(command);
   else if (command.kind === "dictionary") {
     if (command.format === "json") console.log(JSON.stringify(vocabulary));
     else for (const step of vocabulary) {

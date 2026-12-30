@@ -37,6 +37,8 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch \
   используйте `--skip strong`.
 - [`--skip NAME`](skips.md) исключает проверки из полного запуска.
   Перечень имён и зависимостей даёт `--list-skips`.
+- [`--compare BEFORE AFTER`](compare.md) сравнивает сохранённые отчёты
+  контрактов. Сравнение выполняется отдельно, без `--root` и `--suite`.
 
 Чтобы разобрать правила одной операции, выполните команду на примере счётчиков.
 

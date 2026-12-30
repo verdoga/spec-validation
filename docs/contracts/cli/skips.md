@@ -41,8 +41,10 @@ node tools/validators/validate.mjs --root tools/contracts/examples/counters \
 | `system` | Журнал состояний системы не строится. Проверка ресурсов сохраняется |
 | `completeness` | Отключается только [оценка полноты проверок](../design/completeness.md) |
 | `boundaries` | Отключаются граничные точки и зависящие от них `reachability`, `counterexamples`, `minimize` |
+| `feasibility`, `changes` | Отключается выбранный этап [выполнимости исходов](../design/feasibility.md) или [анализа снимков](../design/changes.md) |
 | `termination`, `reachability`, `counterexamples` | Можно по отдельности отключить оценку завершения, достижимости или поиск контрпримеров |
 | `impact`, `complexity`, `minimize` | Отключается только указанный вид анализа |
+| `priorities` | Отключается [план исправлений](priorities.md) |
 
 `--skip gherkin` и `--skip scenarios` сохраняют статическую часть
 [`dataflow`, `resources` и `system`](report.md#данные-и-состояние-системы), а также
@@ -70,6 +72,17 @@ node tools/validators/validate.mjs --root tools/contracts/examples/counters \
 `skipped` включает и зависимые отключения. В `skipReasons` указана причина
 для каждого имени. В разделах с собственной оценкой она повторяется в `reason`.
 Успех относится только к оставшимся проверкам.
+Отключённые этапы не дают прироста в `priorities`.
+
+Например, полный обычный анализ может исключить все три оценки.
+
+```sh
+node tools/contracts/src/cli.mjs --root tools/contracts/examples/counters \
+  --stage all --skip feasibility --skip changes --skip priorities --format json
+```
+
+У каждого из этих разделов ожидается `status: "not-evaluated"`, а `reason`
+указывает соответствующее `skip:feasibility`, `skip:changes` или `skip:priorities`.
 
 ## Несовместимые параметры
 

@@ -189,6 +189,21 @@ interface Query {
   guard?: Rule;
 }
 
+const pathWork = (path: string) => Math.floor(path.length / 64) + 1;
+
+/** Начальные единичные списания проекции и добавления клаузы. */
+export function initialOutcomeConditionWork(rule: Rule): number {
+  const expr = predicate(rule);
+  if (primitive(expr)) return 2;
+  if (!record(expr)) return 1;
+  const [operator] = Object.keys(expr), operand = expr[operator];
+  if (operator === 'literal') return 2;
+  if (operator === 'path' && typeof operand === 'string' && pathWork(operand) === 1) {
+    return operand === 'result' ? 2 : 3;
+  }
+  return 1;
+}
+
 export function checkOutcomeConditions({ protocol, from, to, outcome, before, after, guard }: Query,
     isBoolean: PathIsBoolean, testResult: ReturnType<typeof boundedOutcomeTypeTests>, spend: Spend): Answer {
   const atomIds = new Map<string, number>();
@@ -234,7 +249,7 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
   function project(rule: Rule, post: boolean): Formula {
     const vars = new Map<string, Term>();
     function path(name: string): Term {
-      if (!tick(Math.floor(name.length / 64) + 1)) return unavailable;
+      if (!tick(pathWork(name))) return unavailable;
       const bound = vars.get(name);
       if (bound) return bound;
       const split = name.indexOf('.'), head = name.slice(0, split), tail = name.slice(split + 1);
@@ -242,7 +257,7 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
       if (alias) {
         if (alias.kind !== 'path') return unavailable;
         name = alias.name + name.slice(split);
-        if (!tick(Math.floor(name.length / 64) + 1)) return unavailable;
+        if (!tick(pathWork(name))) return unavailable;
       }
       if (head === 'state') name = (post ? 'new.' : 'old.') + tail;
       if (name === 'old.' + protocol) return constant(short(from));

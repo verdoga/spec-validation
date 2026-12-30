@@ -1,13 +1,12 @@
 import { inspect } from "node:util";
+import { contractSource } from "./runtime.mjs";
+
+const { timeoutPhaseNames }: typeof import("@spec-validation/contracts/src/stages.mjs") =
+  await import(contractSource("stages"));
 
 // Лимит setTimeout — 2^31 - 1 миллисекунд.
 export const MAX_SECONDS = 2_147_483;
-export const CONTRACT_PHASES = [
-  "input", "cache", "compile", "check", "graphs", "formalization", "scenarios", "sensitivity",
-  "mutations", "dataflow", "resources", "system", "completeness", "boundaries", "termination", "exploration",
-  "impact", "complexity", "minimize", "quality",
-  "gherkin", "coverage", "reachability", "counterexamples", "structural", "data", "behavior",
-] as const;
+export const CONTRACT_PHASES = timeoutPhaseNames;
 export const NAMES = ["schema", "typespec", "structurizr", "links", "contracts", ...CONTRACT_PHASES] as const;
 export type TimeoutName = typeof NAMES[number];
 export type ContractPhase = typeof CONTRACT_PHASES[number];

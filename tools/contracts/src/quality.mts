@@ -1,10 +1,10 @@
 import { metrics } from "./coverage.mjs";
-import { strictTraceStages, traceAnalysisStages } from "./stages.mjs";
+import { localAnalysisStages, strictTraceStages, traceAnalysisStages } from "./stages.mjs";
 import type { ProjectOptions } from "./pipeline-options.mjs";
 import type { ValidationReport } from "./validation-report.mjs";
 
 export const designFields = [...traceAnalysisStages, "impact", "complexity", "boundaries", "termination",
-  "reachability", "counterexamples", "minimize"] as const;
+  "reachability", "counterexamples", "minimize", ...localAnalysisStages] as const;
 
 type Score = "sensitivity" | "mutations" | "boundaries";
 

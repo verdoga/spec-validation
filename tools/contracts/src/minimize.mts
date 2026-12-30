@@ -23,6 +23,7 @@ export interface MinimizeOptions {
   mutations?: MutationReport;
   sensitivity?: SensitivityReport;
   strong?: boolean;
+  replaySpec?: Spec;
 }
 interface Summary {
   total: number;
@@ -38,11 +39,16 @@ export type MinimizeReport = Summary & (
 );
 
 // Строка матрицы — реально исполненный сценарий. Названия сценариев могут совпадать.
-function obligations(scenarios: readonly EvaluatedScenario[], boundaries: BoundaryReport): Rows {
+function obligations(scenarios: readonly EvaluatedScenario[], boundaries: BoundaryReport,
+    rules?: ReadonlySet<string>): Rows {
   const rows = new Map(scenarios.map(s => [s.id, new Set<string>()]));
   for (const s of scenarios) {
     const row = rows.get(s.id)!;
-    for (const metric of metrics) for (const id of s.hits[metric]) row.add(metric + ':' + id);
+    for (const metric of metrics) for (const id of s.hits[metric]) {
+      // Инвариант типа, необходимого только для фикстуры, участвует
+      // в симуляции, но за пределами целей сокращаемого набора.
+      if (metric !== 'conditions' || !rules || rules.has(id)) row.add(metric + ':' + id);
+    }
     for (const id of s.emptyIterations ?? []) row.add('empty:' + id);
     if (s.status === 'negative') {
       const { operation, code, rule, protocol, state, rules } = s.rejection!;
@@ -163,7 +169,7 @@ function solve(rows: Rows, choices: Choices, strong: boolean): Solution {
 }
 
 export function minimizeScenarios(ir: Spec, scenarios: readonly Scenario[] = [],
-    { boundaries, mutations, sensitivity, strong = false }: MinimizeOptions = {}): MinimizeReport {
+    { boundaries, mutations, sensitivity, strong = false, replaySpec }: MinimizeOptions = {}): MinimizeReport {
   const ids = scenarios.map(s => s.id);
   const keepAll = (reason: KeepReason, count = 0): MinimizeReport => ({
     status: ids.length ? 'partial' : 'not-evaluated', total: ids.length, kept: ids, removed: [],
@@ -172,20 +178,21 @@ export function minimizeScenarios(ir: Spec, scenarios: readonly Scenario[] = [],
   if (!ids.length) return keepAll('no-scenarios');
   if (new Set(ids).size < ids.length) return keepAll('duplicate-id');
   if (scenarios.some(s => s.status !== 'passed' && s.status !== 'negative')) return keepAll('invalid-scenarios');
-  const simulator = createSimulator(ir);
+  const simulator = createSimulator(replaySpec ?? ir);
   const baseline = scenarios.map(s => simulator.run(s).scenario);
   if (baseline.some((s, i) => s.status !== scenarios[i].status)) return keepAll('invalid-baseline');
-  boundaries ??= analyzeBoundaries(ir, baseline, { strong });
-  const limits = strong ? { budget: Number.MAX_SAFE_INTEGER } : {};
+  boundaries ??= analyzeBoundaries(ir, baseline, { strong, replaySpec });
+  const limits = { ...(strong && {budget:Number.MAX_SAFE_INTEGER}), replaySpec };
   mutations ??= assessMutations(ir, baseline, limits);
   sensitivity ??= assessSensitivity(ir, baseline, limits);
   if (boundaries.reason === 'limit') return keepAll('boundary-limit');
   if (mutations.truncated || sensitivity.truncated) {
     return keepAll(mutations.truncated ? 'mutation-budget' : 'sensitivity-budget');
   }
-  const settings = { budget: mutations.budget, kinds: Object.keys(mutations.byKind) as MutationKind[] };
-  const options = { budget: sensitivity.budget };
-  const rows = obligations(baseline, boundaries);
+  const settings = { budget: mutations.budget, kinds: Object.keys(mutations.byKind) as MutationKind[], replaySpec };
+  const options = { budget: sensitivity.budget, replaySpec };
+  const rules = replaySpec && new Set(ir.rules.map(rule => rule.id));
+  const rows = obligations(baseline, boundaries, rules);
   observations(rows, mutations, 'mutation');
   observations(rows, sensitivity, 'sensitivity');
   const required = matrix(rows);
@@ -215,7 +222,7 @@ export function minimizeScenarios(ir: Spec, scenarios: readonly Scenario[] = [],
   const chosen = baseline.filter(s => solution.selected.has(s.id));
   const replay = chosen.map(s => simulator.run(s).scenario);
   if (replay.some((s, i) => s.status !== chosen[i].status)) return keepAll('replay-failed', required.size);
-  const reduced = obligations(replay, analyzeBoundaries(ir, replay, { strong }));
+  const reduced = obligations(replay, analyzeBoundaries(ir, replay, { strong, replaySpec }), rules);
   const checked = assessMutations(ir, replay, settings), states = assessSensitivity(ir, replay, options);
   observations(reduced, checked, 'mutation');
   observations(reduced, states, 'sensitivity');

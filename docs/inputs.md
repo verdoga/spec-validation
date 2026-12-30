@@ -42,7 +42,7 @@ CLI выполняет все объявленные проверки. При н
 | Раздел | Что проверяет |
 |---|---|
 | [`typespec`](inputs/typespec.md) | Компиляция, импорты и модели. Дополнительно [примеры значений](inputs/examples.md) и [шаблоны строк](inputs/patterns.md) |
-| [`contracts`](contracts/cli/suite.md) | Правила TypeSpec, сценарии Gherkin и [анализ проекта](contracts/design/README.md), включая `dataflow`, `resources`, `system` и `completeness`. Без выбора этапа действует [строгий режим](contracts/cli/strong.md) |
+| [`contracts`](contracts/cli/suite.md) | Правила TypeSpec, сценарии Gherkin и [анализ проекта](contracts/design/README.md). Можно выбрать `feasibility`, `changes` или `priorities` для отдельного этапа. Без выбора этапа действует [строгий режим](contracts/cli/strong.md) |
 | [`structurizr`](#structurizr) | Модель архитектуры и зависимости |
 | [`links`](#ссылки) | Локальные ссылки Markdown |
 
@@ -54,6 +54,8 @@ CLI выполняет все объявленные проверки. При н
 `--limit NAME=INTEGER` меняет один ключ в текущем запуске. Селекторы для
 [точечной проверки](contracts/cli/focus.md), путь [кеша](contracts/cli/cache.md)
 и [отключения](contracts/cli/skips.md) передаются при запуске.
+Для [офлайн-сравнения](contracts/cli/compare.md) укажите два сохранённых
+отчёта через `--compare BEFORE AFTER`. Набор и корень проекта не требуются.
 
 ## Пути
 

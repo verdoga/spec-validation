@@ -15,7 +15,7 @@ export const TOOLKIT = expand(process.env.SPEC_VALIDATION_HOME ?? dirname(dirnam
 
 // Общие модули берём из той же установки, что и CLI контрактов.
 // При отдельной подстановке исполняемого файла используем пакет workspace.
-export function contractSource(name: "compute-limits" | "entry-pattern" | "skip-plan" | "stages"): string {
+export function contractSource(name: "compare-cli" | "compute-limits" | "entry-pattern" | "skip-plan" | "stages"): string {
   const path = join(TOOLKIT, "tools", "contracts", "src", name + ".mjs");
   return existsSync(path) ? pathToFileURL(path).href : "@spec-validation/contracts/src/" + name + ".mjs";
 }

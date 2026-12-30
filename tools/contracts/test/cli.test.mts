@@ -1,15 +1,53 @@
 import { test, type TestContext } from "node:test";
 import { strict as assert } from "node:assert";
-import { mkdtemp, readdir, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, open, readdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { MultiDirectedGraph } from "graphology";
-import { assessMutations, compileSpec, mutationKinds, runValidation, InputError, vocabulary } from "@spec-validation/contracts";
+import { assessMutations, compareReports, compileSpec, mutationKinds, runValidation, InputError, vocabulary } from "@spec-validation/contracts";
 
 const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const example = fileURLToPath(new URL("../examples/dispatch/", import.meta.url));
+
+test("CLI сравнивает сохранённые отчёты без компиляции и проверяет входные файлы", async t => {
+  const cwd = await mkdtemp(join(tmpdir(), "contracts-saved-"));
+  t.after(() => rm(cwd, {recursive:true, force:true}));
+  const entry = join(cwd, "main.tsp");
+  await writeFile(entry, `import "@spec-validation/contracts";
+    const Formula = #{eq: #[#{add: #[1, 2, 3]}, 3]};
+    @Spec.ensures(Formula) op decode(): void;`);
+  const report = await runValidation({root:cwd, stage:"check"});
+  assert.equal(report.ok, false);
+  assert.ok(report.diagnostics.some(item => item.code === "condition.arity"));
+  await rm(entry);
+  const json = JSON.stringify(report);
+  await writeFile(join(cwd, "старый отчёт.json"), json);
+  await writeFile(join(cwd, "новый отчёт.json"), json);
+  const paths = ["старый отчёт.json", "новый отчёт.json"];
+  const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], {cwd, encoding:"utf8", timeout:10_000});
+  const result = run("--format=json", "--compare", ...paths);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout), compareReports(report, report));
+  assert.match(run("--compare", ...paths).stdout, /Сохранено сообщений/);
+  assert.match(run("--help").stdout, /--compare BEFORE AFTER/);
+  for (const extra of ["--help", "--vocabulary", "--graphs", "--stage=check", "--root=."]) {
+    const invalid = run("--compare", ...paths, extra);
+    assert.equal(invalid.status, 2, extra);
+    assert.match(invalid.stderr, /--compare/);
+  }
+  await writeFile(join(cwd, "broken.json"), "{");
+  const large = await open(join(cwd, "too-large.json"), "w");
+  try { await large.truncate(4 * 1024 * 1024 * 1024 + 1); }
+  finally { await large.close(); }
+  for (const [path, reason] of [["missing.json", /Новый отчёт/], ["broken.json", /JSON/], [".", /обычный файл/],
+    ["too-large.json", /4 ГиБ/], ...(process.platform === "win32" ? [] : [["/dev/null", /обычный файл/]])] as [string, RegExp][]) {
+    const invalid = run("--compare", paths[0], path, "--format", "json");
+    assert.equal(invalid.status, 2, invalid.stderr + invalid.stdout);
+    assert.match(JSON.parse(invalid.stdout).error, reason);
+  }
+});
 
 test("автономный словарь шагов совпадает с публичным API", () => {
   const run = (format: "text" | "json") => spawnSync(process.execPath, [cli, "--vocabulary", "--format", format],
@@ -142,7 +180,7 @@ test("полное покрытие переходов не подтвержда
   assert.equal(strong.sensitivity.detected, 1);
 });
 
-test("gherkin автономен, all останавливается после ошибки TypeSpec и противоречия", async t => {
+test("Gherkin разбирается даже после ошибки компиляции или блокировки сценария", async t => {
   const root = await fixture(t);
   await writeFile(join(root,"main.tsp"), spec.replace("op buy()", "op buy(p: Missing)"));
   await writeFile(join(root,"buy.feature"), "Feature: Shop\n Scenario: Buy\n  When I call Shop.buy() as x\n  Then x is void\n");
@@ -153,13 +191,18 @@ test("gherkin автономен, all останавливается после 
   assert.equal(invalid.ok, false);
   assert.equal(invalid.diagnostics[0].code, "invalid-ref");
   assert.equal(invalid.coverage.status, "not-evaluated");
+  assert.deepEqual(invalid.scenarios.map(item => item.status), ["parsed"]);
   await writeFile(join(root,"main.tsp"), spec.replace("op buy()", "@requires(false) op buy()"));
   assert.equal((await runValidation({root,stage:"compile"})).ok, true);
   const broken = await runValidation({root, stage:"all"});
   assert.equal(broken.ok, false);
   assert.ok(broken.diagnostics.some(d => d.code === "condition.contradiction"));
   assert.equal(broken.coverage.status, "not-evaluated");
-  assert.equal(broken.scenarios.length, 0);
+  assert.deepEqual(broken.scenarios.map(item => item.status), ["parsed"]);
+  const scope = broken.partialAnalysis!;
+  const cause = scope.blockedOperations.find(item => item.id === "Shop.buy")!.cause;
+  assert.deepEqual(scope.blockedScenarios, [{id:broken.scenarios[0].id, causes:[cause]}]);
+  assert.ok(scope.causes[cause].diagnosticIndices.some(index => broken.diagnostics[index].code === "condition.contradiction"));
 });
 
 test("CLI, ESM и общая проверка дают одинаковую оценку для выбранных видов мутаций", async () => {

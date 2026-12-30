@@ -1,5 +1,5 @@
 import type { DataFlowReport } from './dataflow.mjs';
-import type { Diagnostic } from './model.mjs';
+import type { Diagnostic, Spec } from './model.mjs';
 import type { ResourceReport } from './resources.mjs';
 import type { Scenario, ScenarioGraph } from './scenario-model.mjs';
 import type { TransitionOutcome } from './transition-outcomes.mjs';
@@ -14,6 +14,7 @@ export interface CompletenessOptions {
   skip?: readonly string[];
   specOnly?: boolean;
   checkError?: boolean;
+  replaySpec?: Spec;
 }
 
 export type CompletenessStatus = 'evaluated' | 'not-evaluated' | 'partial';

@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { FocusReport } from "@spec-validation/contracts/src/analysis-focus.mjs";
 import { defaultLimits, type ComputeLimits } from "@spec-validation/contracts/src/compute-limits.mjs";
+import type { ValidationReport } from "@spec-validation/contracts/src/validation-report.mjs";
 import { temporaryDirectory } from "../spec_validation/process.mjs";
 import { PROJECT } from "../spec_validation/runtime.mjs";
 
 const suite = ["--suite", "suite.json"];
 interface Percent { percent: number | null }
-interface Report {
+interface Report extends Pick<ValidationReport, "feasibility" | "changes" | "priorities"> {
   stage: string;
   focus?: FocusReport;
   limits?: ComputeLimits;
@@ -29,6 +30,36 @@ interface Report {
   formalization: { operations: Percent; required: boolean };
 }
 interface Item { id: string; message: string; report?: Report; inputError?: boolean }
+
+test("общий CLI сравнивает обёртку и отчёт контрактов без проекта", t => {
+  const temp = temporaryDirectory();
+  t.after(temp.close);
+  const off = {status:"not-evaluated"};
+  const report = {ok:false, strong:false, stage:"check", entries:[], features:[], metrics:{}, scenarios:[],
+    diagnostics:[{severity:"error", code:"MISSING_SPEC", message:"Нет точек входа .tsp"}],
+    coverage:off, mutations:off, sensitivity:off, comparisonIndex:{version:1, rules:[], targets:[]}};
+  writeFileSync(join(temp.path, "before.json"), JSON.stringify({ok:false, results:[{id:"contracts", ok:false, report}]}));
+  writeFileSync(join(temp.path, "after.json"), JSON.stringify(report));
+  const run = (...args: string[]) => spawnSync(process.execPath, [join(PROJECT, "validate.mjs"), ...args],
+    {cwd:temp.path, encoding:"utf8", timeout:10_000});
+  const result = run("--compare", "before.json", "after.json", "--format=json");
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout).ambiguous, [
+    {before:0, reason:"identity-unavailable"}, {after:0, reason:"identity-unavailable"},
+  ]);
+  const text = run("--compare", "before.json", "after.json");
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /не удалось сопоставить сообщение \(2\)/);
+  assert.match(run("--help").stdout, /--compare BEFORE AFTER/);
+  for (const extra of ["--suite=absent.json", "--check=links", "--list", "--root=."]) {
+    const invalid = run("--compare", "before.json", "after.json", extra);
+    assert.equal(invalid.status, 2, extra);
+    assert.match(invalid.stderr, /--compare/);
+  }
+  const invalid = run("--compare", "after.json", "missing.json", "--format", "json");
+  assert.equal(invalid.status, 2);
+  assert.match(JSON.parse(invalid.stdout).error, /Новый отчёт/);
+});
 
 function project(t: TestContext, example = "dispatch"): string {
   const temp = temporaryDirectory();
@@ -87,6 +118,36 @@ test("проверки TypeSpec и контрактов используют о�
   assert.deepEqual(one.map(item => item.id), ["contracts"]);
   assert.equal(contract(one).report.coverage.flows.percent, 100);
   assert.deepEqual(snapshot(root), before);
+});
+
+test("новые этапы доступны в наборе, каталоге и в полном запуске с независимыми пропусками", t => {
+  const root = project(t, "approval");
+  const stages = ["feasibility", "changes", "priorities"] as const;
+  for (const stage of stages) {
+    const timeouts = { [stage]: 30 };
+    const contracts = { stage, ...(stage === "priorities" && { specOnly: true }) };
+    writeFileSync(join(root, "suite.json"), JSON.stringify({ version: 1, contracts, timeouts }));
+    const fromSuite = contract(results(root, 0, ...suite)).report;
+    assert.equal(fromSuite.stage, stage);
+    assert.ok(fromSuite[stage]);
+    assert.deepEqual(fromSuite.features, []);
+    for (const other of stages) if (other !== stage) assert.equal(fromSuite[other], undefined);
+    const args = stage === "priorities" ? ["--spec-only"] : [];
+    const direct = contract(results(root, 0, "--stage", stage, "--timeout", `${stage}=30`, ...args)).report;
+    assert.deepEqual(direct[stage], fromSuite[stage]);
+  }
+  const list = spawnSync(process.execPath, [join(PROJECT, "validate.mjs"), "--list-stages", "--format", "json"],
+    { encoding: "utf8", timeout: 30_000 });
+  assert.equal(list.status, 0, list.stderr);
+  const catalog: { id: string; features: string }[] = JSON.parse(list.stdout);
+  assert.deepEqual(catalog.filter(row => stages.some(stage => stage === row.id)).map(row => row.features),
+    ["none", "none", "optional"]);
+  for (const stage of ["feasibility", "changes"]) {
+    assert.match(invalid(root, { stage, features: ["approval.feature"] }), /features|contracts/);
+  }
+  const full = contract(results(root, 0, "--stage", "strong", "--skip", "require-formalization",
+    ...stages.flatMap(stage => ["--skip", stage]))).report;
+  for (const stage of stages) assert.deepEqual(full[stage], { status: "not-evaluated", reason: "skip:"+stage });
 });
 
 test("общий CLI передаёт операцию, состояние, исход и точный идентификатор правила", t => {

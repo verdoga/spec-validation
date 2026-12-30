@@ -7,7 +7,7 @@ import type { Scenario, ScenarioResult } from './scenario-model.mjs';
 
 export { mutationKinds, type MutationKind, type MutationReport, type MutationResult, type MutationSummary };
 
-export interface MutationOptions { budget?: number; kinds?: readonly MutationKind[] }
+export interface MutationOptions { budget?: number; kinds?: readonly MutationKind[]; replaySpec?: Spec }
 interface Limits { budget: number; replays: number; truncated: boolean }
 type Evidence = Map<MutationMetric, Map<string, Scenario[]>>;
 type ReplayScenario = (scenario: Scenario, plan: MutationPlan) => ScenarioResult<undefined>;
@@ -127,7 +127,7 @@ function summarize(items: MutationResult[]): MutationSummary {
 
 /** Одно изменение за повтор. Принимает проверенную модель и результаты runScenarios. */
 export function assessMutations(ir: Spec | null | undefined, scenarios: readonly Scenario[] = [],
-    { budget = 1000, kinds = mutationKinds }: MutationOptions = {}): MutationReport {
+    { budget = 1000, kinds = mutationKinds, replaySpec }: MutationOptions = {}): MutationReport {
   if (!Number.isSafeInteger(budget) || budget < 0) throw new RangeError('Некорректный лимит повторов');
   if (!Array.isArray(kinds) || !kinds.length || new Set(kinds).size !== kinds.length ||
       [...kinds].some(k => !mutationKinds.includes(k))) throw new TypeError('Некорректный список мутаций');
@@ -137,7 +137,7 @@ export function assessMutations(ir: Spec | null | undefined, scenarios: readonly
   if (ir) {
     let simulator: ReturnType<typeof createSimulator> | undefined;
     const replay: ReplayScenario = (scenario, plan) =>
-      (simulator ??= createSimulator(ir)).run(scenario, undefined, undefined, plan);
+      (simulator ??= createSimulator(replaySpec ?? ir)).run(scenario, undefined, undefined, plan);
     for (const plan of plans(ir, kinds)) results.push(assess(plan, replay, index, limits));
   }
   const byKind = Object.fromEntries(mutationKinds.filter(k => kinds.includes(k))

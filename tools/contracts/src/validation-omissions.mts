@@ -1,4 +1,5 @@
 import { fullStages, scoringStages } from "./pipeline-options.mjs";
+import type { AnalysisArea } from "./analysis-scope-summary.mjs";
 import { designFields } from "./quality.mjs";
 import { skipNames, type SkipName } from "./skip-plan.mjs";
 import { analysisStages, graphPlan } from "./stages.mjs";
@@ -13,6 +14,7 @@ export interface ValidationOmission {
   kind: ValidationOmissionKind;
   reason: string;
   sections: string[];
+  scope?: AnalysisArea;
   diagnosticIndices?: number[];
   phase?: string;
   timeoutSeconds?: number;
@@ -20,7 +22,7 @@ export interface ValidationOmission {
 
 export const verificationFields = ["compile", "check", "gherkin", "scenarios", "sensitivity", "mutations",
   ...designFields.filter(key => key !== "completeness")] as const;
-type Section = typeof verificationFields[number] | "formalization" | "completeness" | "coverage";
+type Section = typeof verificationFields[number] | "formalization" | "completeness" | "coverage" | "priorities";
 
 export function selectedSections(stage: string, requireFormalization = false): ReadonlySet<string> {
   const selected = new Set<Section>();
@@ -35,13 +37,14 @@ export function selectedSections(stage: string, requireFormalization = false): R
     selected.add("gherkin");
     if (stage !== "gherkin") {
       selected.add("scenarios");
-      selected.add("coverage");
+      if (stage !== "priorities") selected.add("coverage");
     }
   }
   if (score || stage === "sensitivity") selected.add("sensitivity");
   if (score) selected.add("mutations");
   if (requireFormalization || full || stage === "formalization") selected.add("formalization");
   for (const key of designFields) if (full || stage === key) selected.add(key);
+  if (full || stage === "priorities") selected.add("priorities");
   if (stage === "minimize" || stage === "reachability" || stage === "counterexamples") selected.add("boundaries");
   return selected;
 }
@@ -50,7 +53,14 @@ const limitReasons = new Set(["limit", "budget", "condition.limit", "depth", "va
 const isLimit = (reason: string) => limitReasons.has(reason) || reason.endsWith("-limit") || reason.endsWith("-budget");
 const isGlobal = (reason: string) => reason === "check-error" || reason === "compile-error";
 
-export interface OmissionObservation { section: string; reason: string; partial?: boolean; diagnostics?: readonly Diagnostic[] }
+export interface OmissionObservation {
+  section: string;
+  reason: string;
+  partial?: boolean;
+  diagnostics?: readonly Diagnostic[];
+  diagnosticIndices?: readonly number[];
+  scope?: AnalysisArea;
+}
 interface OmissionContext {
   blockingDiagnostics?: readonly Diagnostic[];
   scenarioDiagnostics?: readonly Diagnostic[];
@@ -62,18 +72,19 @@ export function collectOmissions(report: ValidationReport, observations: readonl
   const byItem = new Map(report.diagnostics.map((item, index) => [item, index]));
   const groups = new Map<string, { omission: ValidationOmission; indices: Set<number> }>();
   const timeout = report.diagnostics.find(item => item.code === "TIMEOUT");
-  function add(section: string, reason: string, diagnostics?: readonly Diagnostic[], partial?: boolean) {
+  function add({section, reason, diagnostics, partial, diagnosticIndices, scope}: OmissionObservation) {
     const kind: ValidationOmissionKind = reason.startsWith("skip:")
       ? reason.slice(5) === section ? "explicit-skip" : "dependent-skip"
-      : isGlobal(reason) ? "global-gate"
+      : isGlobal(reason) && !scope ? "global-gate"
       : reason === "timeout" || reason === "report-unavailable" ? "timeout"
       : isLimit(reason) ? "limit" : reason === "stage" ? "stage"
-      : diagnostics?.length || reason === "scenario-error" ? "diagnostic" : partial ? "incomplete" : "not-applicable";
-    const shared = kind === "global-gate" || kind === "timeout" || reason === "scenario-error";
-    const key = kind + " " + reason + (!shared && diagnostics?.length ? " " + section : "");
+      : diagnostics?.length || diagnosticIndices?.length || reason === "scenario-error" ? "diagnostic"
+      : partial ? "incomplete" : "not-applicable";
+    const shared = kind === "global-gate" || kind === "timeout" || reason === "scenario-error" || reason === "partial-analysis";
+    const key = [kind, reason, scope, !shared && (diagnostics?.length || diagnosticIndices?.length) ? section : undefined].join(" ");
     let group = groups.get(key);
     if (!group) {
-      group = {omission:{kind, reason, sections:[]}, indices:new Set()};
+      group = {omission:{kind, reason, sections:[], ...(scope && {scope})}, indices:new Set()};
       groups.set(key, group);
       // Эти причины распространяются на всю указанную область.
       if (kind === "global-gate") diagnostics = blockingDiagnostics;
@@ -85,6 +96,7 @@ export function collectOmissions(report: ValidationReport, observations: readonl
       }
     } else if (shared) diagnostics = undefined;
     if (!group.omission.sections.includes(section)) group.omission.sections.push(section);
+    if (diagnosticIndices && !group.indices.size) for (const index of diagnosticIndices) group.indices.add(index);
     for (const diagnostic of diagnostics ?? []) {
       const index = byItem.get(diagnostic);
       if (index !== undefined) group.indices.add(index);
@@ -92,17 +104,24 @@ export function collectOmissions(report: ValidationReport, observations: readonl
   }
   for (const key of skipNames) {
     const reason = report.skipReasons?.[key];
-    if (reason) add(key, reason);
+    if (reason) add({section:key, reason});
   }
-  for (const {section, reason, diagnostics, partial} of observations) {
+  for (const observation of observations) {
+    const {section, reason} = observation;
     if (report.skipReasons?.[section as SkipName] === reason) continue;
-    add(section, reason, diagnostics, partial);
+    add(observation);
   }
   return [...groups.values()].map(({omission, indices}) => indices.size
     ? {...omission, diagnosticIndices:[...indices].sort((a, b) => a - b)} : omission);
 }
 
 export type OmissionDiagnostic = Pick<Diagnostic, "code" | "id" | "conditionLimit">;
+
+export function diagnosticIndexReference(index: number, diagnostics: readonly OmissionDiagnostic[]) {
+  const diagnostic = diagnostics[index];
+  const reference = diagnostic?.id ?? `diagnostics[${index}]`;
+  return diagnostic ? `${reference} (${diagnostic.code})` : reference;
+}
 
 export function diagnosticReferences(diagnostics: readonly OmissionDiagnostic[]) {
   const codes = new Map(diagnostics.flatMap(({id, code}) => id ? [[id, code] as const] : []));
@@ -113,7 +132,7 @@ export function diagnosticReferences(diagnostics: readonly OmissionDiagnostic[])
 export function* omissionDetails(omissions: readonly ValidationOmission[], diagnostics: readonly OmissionDiagnostic[]) {
   const globallyBlocked = new Set(omissions.filter(item => item.kind === "global-gate").flatMap(item => item.sections));
   for (const omission of omissions) {
-    const {kind, reason, sections, diagnosticIndices, phase, timeoutSeconds} = omission;
+    const {kind, reason, sections, diagnosticIndices, phase, timeoutSeconds, scope} = omission;
     if (kind === "explicit-skip" || kind === "dependent-skip") continue;
     if (reason === "no-scenarios") {
       const alsoBlocked = sections.filter(section => globallyBlocked.has(section));
@@ -122,16 +141,18 @@ export function* omissionDetails(omissions: readonly ValidationOmission[], diagn
     }
     if (!diagnosticIndices?.length && reason !== "report-unavailable") continue;
     const label = kind === "global-gate" ? "Общий запрет запуска" : reason === "report-unavailable"
-      ? "Результат завершённой фазы недоступен" : "Причина неполной проверки";
+      ? "Результат завершённой фазы недоступен" : reason === "partial-analysis" ? "Проверка ограничена доступной областью"
+      : reason === "blocked-dependencies" ? "Ошибки зависимостей исключили цели" : "Причина неполной проверки";
     const deadline = phase ? `, фаза ${phase}${timeoutSeconds === undefined ? "" : ", " + timeoutSeconds + " с"}` : "";
-    yield `  ${label} (${reason}${deadline}) — ${sections.join(", ")}`;
+    const area = scope === "connected" ? ", связанная область" : scope === "local" ? ", локальная область" : "";
+    yield `  ${label} (${reason}${deadline}${area}) — ${sections.join(", ")}`;
     const shown = diagnosticIndices?.slice(0, 5) ?? [];
     for (const index of shown) {
       const diagnostic = diagnostics[index];
       if (!diagnostic) continue;
       const limit = diagnostic.conditionLimit;
       const suffix = limit ? ` — ${limit.kind}, порог ${limit.threshold}, получено ${limit.observed}, ${limit.path}` : "";
-      yield `    ${diagnostic.id ?? "diagnostics[" + index + "]"} (${diagnostic.code})${suffix}`;
+      yield `    ${diagnosticIndexReference(index, diagnostics)}${suffix}`;
     }
     const remaining = (diagnosticIndices?.length ?? 0) - shown.length;
     if (remaining) yield `    Ещё причин ${remaining}, полный список — --format json`;

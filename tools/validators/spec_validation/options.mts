@@ -69,7 +69,7 @@ const options = {
   "list-stages": flag("перечислить этапы проверки контрактов"),
   "list-skips": flag("перечислить имена для --skip и зависимые проверки"),
   format: parameter("{text,json}", "формат отчёта"),
-  stage: parameter("NAME", "выбрать один этап из --list-stages, без остальных проверок набора"),
+  stage: parameter("NAME", "выбрать один этап из --list-stages, например feasibility, changes или priorities"),
   operation: parameter("NAME", "проверить выбранную операцию на этапе check"),
   state: parameter("NAME", "выбрать состояние протокола для --operation"),
   outcome: parameter("NAME", "выбрать исход для --operation и --state"),
@@ -91,7 +91,10 @@ const options = {
 
 export function help(): string {
   const lines = ["spec-validate --root DIR [--suite SUITE] [--skip NAME] [параметры]",
-    "spec-validate --root DIR [--suite SUITE] --check NAME | --stage NAME", "",
+    "spec-validate --root DIR [--suite SUITE] --check NAME | --stage NAME",
+    "spec-validate --compare BEFORE AFTER [--format text|json]", "",
+    "--compare читает сохранённые JSON-отчёты от текущего каталога.",
+    "Успешное сравнение завершается кодом 0 независимо от ошибок в отчётах.", "",
     "По умолчанию запускаются все применимые проверки проекта или набора.",
     "Для .tsp включены TypeSpec и контракты в режиме strong с обязательной",
     "формализацией операций. Для .dsl проверяется Structurizr, для .md — ссылки.",

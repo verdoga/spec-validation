@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { runValidation, type ValidationReport } from "@spec-validation/contracts";
+import { runValidation, type Diagnostic, type ValidationReport } from "@spec-validation/contracts";
 import { summarizeValidation, validationSummaryLines, validationVerdictLines } from "../src/validation-summary.mjs";
 
 test("доля 1003 из 1004 относится только к наличию правил", () => {
@@ -25,6 +25,24 @@ test("доля 1003 из 1004 относится только к наличию 
   assert.deepEqual(lines.filter(line=>line.includes("1003/1004")),
     ["  Формализация, операции — 1003/1004 (99.90%), пропущено 1, исключено 0"]);
   assert.deepEqual(lines.join("\n").match(/\d+\.\d+%/g),["99.90%"]);
+});
+
+test("сводка выполнимости считает все противоречия при сокращении диагностик", () => {
+  const code = "feasibility.impossible";
+  const errors: Diagnostic[] = Array.from({length:128}, (_, index) => ({code, severity:"error" as const,
+    value:`Rejected${index}`, message:"Постусловия исключают объявленный отказ"}));
+  errors.push({code, severity:"error", value:22, message:"Других объявленных отказов, исключённых постусловиями, — 22"});
+  const diagnostics = [{code, severity:"warning" as const, value:10, message:"Других исключённых отказов — 10"}, ...errors];
+  const skipped = {status:"not-evaluated"} as const;
+  const report: ValidationReport = {stage:"feasibility", strong:false, ok:false, metrics:{}, diagnostics,
+    entries:[], features:[], scenarios:[], coverage:skipped, sensitivity:skipped, mutations:skipped,
+    feasibility:{status:"evaluated", total:160, possible:0, impossible:160, unknown:0, results:[], diagnostics}};
+  const summary = summarizeValidation(report);
+  const finding = summary.verification.violations.find(item => item.check === "feasibility");
+  assert.equal(finding?.count, 150);
+  assert.equal(summary.verification.checks.feasibility.errors, 129);
+  assert.deepEqual(finding?.diagnosticIndices, errors.map((_, index) => index + 1));
+  assert.match([...validationVerdictLines(summary)].join("\n"), /Противоречия объявленных отказов с постусловиями \(150\)/);
 });
 
 test("заключение отделяет неполный вход от доказанного пропуска и считает все исходы", async t => {
@@ -141,12 +159,22 @@ op other(): void;`);
     Then result is void
 `);
   const strong = await runValidation({root});
+  assert.equal(strong.ok, false);
+  assert.deepEqual(strong.partialAnalysis?.operations, ["other"]);
+  assert.deepEqual(strong.summary!.scenarioCoverage, {status:"not-evaluated", reason:"check-error"});
   const gate = strong.summary!.omissions!.filter(item => item.kind === "global-gate");
   assert.equal(gate.length, 1);
   assert.equal(gate[0].reason, "check-error");
-  assert.ok(["dataflow", "resources", "termination", "scenarios", "coverage", "completeness.data.categories.transfers"]
+  assert.ok(["scenarios", "coverage", "sensitivity", "mutations", "minimize"]
     .every(section => gate[0].sections.includes(section)));
-  assert.ok(["gherkin", "formalization", "check", "completeness"].every(section => !gate[0].sections.includes(section)));
+  assert.ok(["gherkin", "formalization", "check", "completeness", "dataflow", "resources", "termination"]
+    .every(section => !gate[0].sections.includes(section)));
+  const scoped = strong.summary!.omissions!.find(item => item.reason === "partial-analysis" && item.scope === "connected");
+  assert.deepEqual(scoped?.sections, strong.partialAnalysis?.sections);
+  assert.ok(["dataflow", "resources", "termination"].every(section => scoped?.sections.includes(section)));
+  assert.equal(strong.summary!.verification.checks.resources.scope, "connected");
+  assert.deepEqual(strong.summary!.omissions!.find(item => item.reason === "blocked-dependencies")?.diagnosticIndices,
+    gate[0].diagnosticIndices);
   const causes = gate[0].diagnosticIndices!.map(index => strong.diagnostics[index]);
   assert.deepEqual(causes.map(item => item.code), ["condition.path"]);
   assert.ok(causes[0].id);
@@ -160,15 +188,18 @@ op other(): void;`);
     const result = spawnSync(process.execPath, [cli, "--root", root, ...args], {encoding:"utf8", timeout:30000});
     assert.equal(result.status, 1, result.stderr || result.stdout);
     const text = result.stdout + result.stderr;
-    assert.match(text, /Общий запрет запуска \(check-error\).*resources/);
+    assert.match(text, /Общий запрет запуска \(check-error\).*coverage/);
+    assert.match(text, /Проверка ограничена доступной областью \(partial-analysis, связанная область\).*resources/);
+    assert.match(text, /Заблокировано сценариев 1/);
     assert.ok(text.includes(`${causes[0].id} (condition.path)`));
   }
 
   const partial = await runValidation({root, stage:"resources"});
   assert.deepEqual(partial.summary!.verification.checks.reachability, {status:"not-evaluated", reason:"stage"});
   const partialGate = partial.summary!.omissions!.find(item => item.kind === "global-gate");
-  assert.ok(partialGate?.sections.includes("resources"));
-  assert.ok(partialGate?.sections.includes("gherkin"));
+  assert.ok(partialGate?.sections.includes("scenarios"));
+  assert.ok(!partialGate?.sections.includes("resources"));
+  assert.ok(!partialGate?.sections.includes("gherkin"));
   assert.ok(!partialGate?.sections.includes("reachability"));
 
   await writeFile(join(root, "main.tsp"), "op run(ok: boolean): void;");
@@ -176,6 +207,38 @@ op other(): void;`);
   assert.ok(fixed.diagnostics.some(diagnostic => diagnostic.code === "formalization.missing"));
   assert.equal(fixed.summary!.verification.checks.scenarios.status, "evaluated");
   assert.ok(!fixed.summary!.omissions!.some(item => item.kind === "global-gate"));
+});
+
+test("локальный анализ показывает собственные причины при полном блоке связанной области", () => {
+  const operations = Array.from({length:543}, (_, index) => `Example.op${index}`);
+  const blocked = operations.map(id => ({id, cause:0}));
+  const skipped = {status:"not-evaluated"} as const;
+  const report: ValidationReport = {stage:"all", strong:false, ok:false, metrics:{}, entries:[], features:[], scenarios:[],
+    coverage:skipped, sensitivity:skipped, mutations:skipped,
+    diagnostics:[{severity:"error", code:"condition.path", id:"connected", message:"Условия связанной области"},
+      {severity:"error", code:"condition.arity", id:"local", message:"Условия локальной области"}],
+    partialAnalysis:{status:"blocked", scope:"local", sections:[], localSections:["feasibility"],
+      operations:[], blockedOperations:blocked, protocols:[], blockedProtocols:[], rules:[],
+      causes:[{diagnosticIndices:[0], dependencies:[]}], local:{status:"partial", scope:"local",
+        operations:operations.slice(31), blockedOperations:blocked.slice(0, 31), protocols:[], blockedProtocols:[], rules:[],
+        causes:[{diagnosticIndices:[1], dependencies:[]}]}},
+    feasibility:{status:"evaluated", total:512, possible:512, impossible:0, unknown:0, results:[], diagnostics:[]},
+  };
+  const summary = summarizeValidation(report, {compiled:true, blocker:"check-error", blockingDiagnostics:report.diagnostics,
+    staticDiagnostics:report.diagnostics});
+  assert.deepEqual(summary.verification.checks.feasibility, {status:"partial", reason:"partial-analysis", scope:"local"});
+  assert.deepEqual(summary.verification.checks.dataflow, {status:"not-evaluated", reason:"check-error"});
+  const scoped = summary.omissions!.find(item => item.scope === "local");
+  assert.deepEqual(scoped?.sections, ["feasibility"]);
+  assert.deepEqual(scoped?.diagnosticIndices, [1]);
+  assert.deepEqual(summary.partialAnalysis?.local?.blockedOperations.examples[0].diagnosticIndices, [1]);
+  assert.deepEqual(summary.partialAnalysis?.connected.blockedOperations.examples[0].diagnosticIndices, [0]);
+  const text = [...validationSummaryLines(summary, report.diagnostics)].join("\n");
+  assert.match(text, /Связанная область после ошибок — операций 0\/543.*\n  Запущенные этапы — нет/);
+  assert.match(text, /Локальная область после ошибок — операций 512\/543.*\n  Запущенные этапы — feasibility/);
+  assert.match(text, /\blocal \(condition\.arity\)/);
+  assert.match(text, /\bconnected \(condition\.path\)/);
+  assert.ok(!summary.partialAnalysis?.coverage);
 });
 
 test("при подготовке и повторном запуске сохраняются явные и зависимые пропуски", async t => {
@@ -238,8 +301,11 @@ test("ошибка контракта и отсутствие сценариев
   assert.deepEqual(empty.diagnostics.map(item => item.code), ["condition.path", "EMPTY_FEATURE"]);
   assert.ok(dependent.every(section => empty.summary!.omissions!.some(item => item.reason === "no-scenarios" &&
     item.sections.includes(section))));
-  const unread = await runValidation({root, stage:"all", features:["empty.feature"]});
-  assert.ok(!unread.summary!.omissions!.some(item => item.reason === "no-scenarios"));
+  const all = await runValidation({root, stage:"all", features:["empty.feature"]});
+  assert.equal(all.summary!.verification.checks.gherkin.status, "evaluated");
+  assert.deepEqual(all.diagnostics.map(item => item.code), ["condition.path", "EMPTY_FEATURE"]);
+  assert.ok(dependent.every(section => all.summary!.omissions!.some(item => item.reason === "no-scenarios" &&
+    item.sections.includes(section))));
 
   await writeFile(join(root, "broken.feature"), "Feature: Broken\n@dangling\n");
   const malformed = await runValidation({root, stage:"strong", requireFormalization:false});

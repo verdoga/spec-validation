@@ -2,12 +2,12 @@ import { predicate } from './coverage.mjs';
 import { evaluateCondition } from './conditions.mjs';
 import { inspect } from './expression-check.mjs';
 import { createSimulator } from './trace.mjs';
-import { arrayType, integerRange, type TypeIndex } from './trace-types.mjs';
+import { arrayType, integerRange, typeIndex, type TypeIndex } from './trace-types.mjs';
 import { boundaryExpressions, countCondition, integral, type Analysis, type Comparison } from './boundary-expressions.mjs';
 import { boundaryFields } from './boundary-fields.mjs';
 import { boundaryInputs } from './boundary-types.mjs';
 import type { Bound, Field, Measure, PreparedField, SelectValues, Shape, Threshold } from './boundary-types.mjs';
-import type { Constraints, Diagnostic, Rule, SourceLocation, Spec, SpecType } from './model.mjs';
+import type { Constraints, Diagnostic, Operation, Rule, SourceLocation, Spec, SpecType } from './model.mjs';
 import type { Scenario, Trace } from './scenario-model.mjs';
 import { stringDomain } from './string-domain.mjs';
 import { adjacentInteger, compareNumbers, isNumeric, numberKey, parseInteger, type Numeric } from './exact.mjs';
@@ -188,6 +188,23 @@ function unavailable(shape: ComparisonShape, n: Numeric | undefined, index: Type
   if (typeof n !== 'number' || n > 0xffffffff) return 'size-limit';
 }
 
+/** Достаточный признак, что объявленный порог даёт точку в известном домене. */
+export function hasAvailableBoundary(index: TypeIndex, field: Field, comparison?: {value: number; measure: Measure}): boolean {
+  const info = shape(index.types, field);
+  const {measure, chain} = info;
+  if (!measure || measure === 'length' && chain.some(schema => schema.pattern !== undefined)) return false;
+  function available(value: Numeric) {
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) return false;
+    const discrete = integerNeighbors(info, value);
+    return [-1, 0, 1].some(direction => !unavailable(info, neighbor(value, direction, discrete), index));
+  }
+  if (comparison) return comparison.measure === measure && available(comparison.value);
+  return chain.some(schema => operators.some(key => {
+    const value = thresholdOf(schema, key);
+    return measures[key] === measure && value !== undefined && available(value);
+  }));
+}
+
 // Для каждой точки нужны только предпосылки, которым достаточно значения
 // одного пути. Номер правила сохраняет порядок отказов и короткого замыкания.
 function conditions(rules: Rule[], analyze: (rule: Rule, condition: unknown) => Analysis | undefined) {
@@ -322,14 +339,24 @@ function comparisonShape(comparison: Comparison, index: TypeIndex, rules: Map<st
   return { alternatives, measure, base, field: { type: names.size === 1 ? [...names][0] : measure === 'items' ? 'array' : base } };
 }
 
-export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [], { strong = false } = {}): BoundaryReport {
+export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [], options: {
+  strong?: boolean;
+  supportOperations?: readonly Operation[];
+  replaySpec?: Spec;
+} = {}): BoundaryReport {
+  const {strong = false, supportOperations = [], replaySpec} = options;
   const points: BoundaryPoint[] = [], unsupported: Unsupported[] = [], diagnostics: Diagnostic[] = [];
   const accepted = scenarios.filter(s => s.status === 'passed' || s.status === 'negative');
   const byOperation = new Map<string, Call[]>(), rules = new Map<string, Rule[]>();
-  const operations = new Map(ir.operations.map(op => [op.id, op]));
-  const { calls, index } = createSimulator(ir), { types } = index;
+  // Вызываемая операция нужна для типа пути steps/history. Граничные
+  // точки по её собственным условиям остаются за пределами анализа.
+  const operations = new Map<string, Operation>();
+  for (const op of supportOperations) operations.set(op.id, op);
+  for (const op of ir.operations) operations.set(op.id, op);
+  const simulator = accepted.length ? createSimulator(replaySpec ?? ir) : undefined;
+  const index = (replaySpec ? undefined : simulator?.index) ?? typeIndex(ir), { types } = index;
   for (const scenario of accepted) {
-    for (const call of calls(scenario)) {
+    for (const call of simulator!.calls(scenario)) {
       const row = { scenario: scenario.id, call };
       const group = byOperation.get(call.operation);
       if (group) group.push(row);

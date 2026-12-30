@@ -17,6 +17,8 @@
 | `"stage": "check"` | Только статическая проверка правил и связей внутри `contracts` |
 | `"stage": "dataflow"`, `"stage": "resources"` или `"stage": "system"` | Отдельный [анализ данных, ресурсов или состояния](report.md#данные-и-состояние-системы). Сценарии необязательны |
 | `"stage": "completeness"` | [Оценка полноты проверок](report.md#полнота-проверок). Допустимы `"specOnly": true` и таймер `completeness` в корне набора |
+| `"stage": "feasibility"` или `"stage": "changes"` | [Выполнимость исходов](../design/feasibility.md) или [сохранность полей снимков](../design/changes.md). Этапы читают только TypeSpec. Поля `features` и `specOnly` опустите |
+| `"stage": "priorities"` | [План исправлений](priorities.md). Сценарии необязательны, допустимо `"specOnly": true` |
 | `"specOnly": true` | Для подходящих [этапов](stages.md) исключает Gherkin. Без этапа выбирает `all` |
 
 Настройка `stage` **в наборе** относится к разделу `contracts`. Параметр
@@ -70,6 +72,7 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch --su
 - `limits` — непустой объект [вычислительных лимитов](limits.md) с целыми
   значениями. Допустимость настройки зависит от этапа.
 - [`timeouts`](../../timeouts.md) задаются в корне набора, рядом с `version`.
+  Для отдельных этапов используйте, например, `"timeouts": {"changes": 30}`.
   [Селекторы](focus.md), [кеш](cache.md) и [отключения](skips.md) указываются
   в команде.
 

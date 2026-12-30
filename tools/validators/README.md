@@ -16,6 +16,7 @@ node tools/validators/validate.mjs --list-skips
 node tools/validators/validate.mjs --root tools/contracts/examples/counters
 node tools/validators/validate.mjs --root tools/validators/examples/inventory --suite suite.json --check typespec
 node tools/validators/validate.mjs --root tools/contracts/examples/dispatch --stage graphs --format json
+node tools/validators/validate.mjs --root tools/contracts/examples/counters --stage changes --format json
 node tools/validators/validate.mjs --root . --check links
 ```
 
@@ -40,6 +41,7 @@ node tools/validators/validate.mjs --root . --check links
 | Ограничить [время](../../docs/timeouts.md) | `--timeout NAME=SECONDS` |
 | Настроить [вычислительные лимиты](../../docs/contracts/cli/limits.md) | Повторяемый `--limit NAME=INTEGER` для разных имён |
 | Получить справку | `--help`, `--list`, `--list-stages`, `--list-skips` или `--vocabulary` |
+| Сравнить сохранённые отчёты | [`--compare BEFORE AFTER --format json`](../../docs/contracts/cli/compare.md) |
 
 [Выбор проверок с набором и кешем](../../docs/contracts/cli/validator.md)
 показывает, как совместить параметры. Для проверки архитектуры отдельно
@@ -63,6 +65,8 @@ node tools/validators/validate.mjs --root . --check links
 Поле `ok` даёт общий результат. В `results` у каждой проверки есть `id`,
 `ok` и `message`. Элемент `contracts` содержит [отчёт](../../docs/contracts/cli/report.md)
 в `report`. Отключения показаны в `skipped` и `skipReasons`.
+Если после ошибки часть проверок продолжилась, смотрите
+[`report.partialAnalysis`](../../docs/contracts/cli/partial-analysis.md).
 Ошибка входного набора возвращает `ok: false` и `error`. При
 [тайм-ауте](../../docs/timeouts.md) схемы в `results` приходит ошибка
 `TIMEOUT` с `id: "schema"`. Синтаксические ошибки аргументов CLI выводит в stderr.

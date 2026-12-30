@@ -118,7 +118,7 @@ export function countCondition(condition: unknown, path: string) {
 
 // Схемы пути нужны и для is, и для выбора соседей сравнения. У элемента
 // цикла selector содержит *, у явно запрошенной позиции — её номер.
-export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<string, Rule[]>, operations: Map<string, Operation>,
+export function boundaryExpressions(operation: Operation, rules: ReadonlyMap<string, Rule[]>, operations: ReadonlyMap<string, Operation>,
     index: TypeIndex, shape: (field: Field) => Shape) {
   const { types, properties, variants } = index;
   function context(operation: Operation) {

@@ -15,8 +15,9 @@
       "propertyNames": {"enum": [
         "schema", "typespec", "structurizr", "links", "contracts",
         "input", "cache", "compile", "check", "graphs", "formalization", "scenarios", "sensitivity",
-        "mutations", "dataflow", "resources", "system", "completeness", "boundaries", "termination", "exploration", "impact", "complexity",
-        "minimize", "quality", "gherkin", "coverage", "reachability", "counterexamples",
+        "mutations", "dataflow", "resources", "system", "completeness", "boundaries", "feasibility", "changes",
+        "termination", "exploration", "impact", "complexity", "minimize", "quality", "priorities",
+        "gherkin", "coverage", "reachability", "counterexamples",
         "structural", "data", "behavior"
       ]},
       "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 2147483}
@@ -29,7 +30,8 @@
         "stage": {"enum": [
           "compile", "check", "formalization", "graphs", "structural", "data", "behavior", "gherkin", "scenarios",
           "coverage", "mutations", "sensitivity", "all", "strong", "termination", "reachability",
-          "counterexamples", "boundaries", "minimize", "impact", "complexity", "dataflow", "resources", "system", "completeness"
+          "counterexamples", "boundaries", "minimize", "impact", "complexity", "dataflow", "resources", "system",
+          "completeness", "feasibility", "changes", "priorities"
         ]},
         "strong": {"type": "boolean"},
         "requireFormalization": {"type": "boolean"},
@@ -73,7 +75,8 @@
         {
           "if": {"required":["specOnly"]},
           "then": {"properties":{"stage":{"enum":[
-            "all", "strong", "impact", "boundaries", "counterexamples", "reachability", "dataflow", "resources", "system", "completeness"
+            "all", "strong", "impact", "boundaries", "counterexamples", "reachability", "dataflow", "resources", "system",
+            "completeness", "priorities"
           ]}}}
         },
         {
@@ -99,7 +102,8 @@
         },
         {
           "if": {"required": ["stage"], "properties": {"stage": {"enum": [
-            "compile", "check", "formalization", "graphs", "structural", "data", "behavior", "termination", "complexity"
+            "compile", "check", "formalization", "graphs", "structural", "data", "behavior", "termination", "complexity",
+            "feasibility", "changes"
           ]}}},
           "then": {"not": {"required": ["features"]}}
         },

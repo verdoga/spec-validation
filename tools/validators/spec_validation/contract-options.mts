@@ -5,7 +5,8 @@ import type { Args } from "./options.mjs";
 import { contractSource } from "./runtime.mjs";
 import { buildSkipPlan, focusSelectors, validationMode, type SkipName, type SkipPlan } from "./skips.mjs";
 
-const { graphPlan }: typeof import("@spec-validation/contracts/src/stages.mjs") = await import(contractSource("stages"));
+const { analysisStages, graphPlan }: typeof import("@spec-validation/contracts/src/stages.mjs") =
+  await import(contractSource("stages"));
 
 // Числа набора уже прошли проверку схемы. Строки CLI разбирает сам инструмент контрактов.
 export interface ContractSettings<T extends number | string = number> {
@@ -114,12 +115,9 @@ function forStage(options: ContractOptions, stage: string, explicit: ContractOpt
   if (focus || compileCache) delete options.graphs;
   const { compileOnly } = graphPlan(stage, explicit.requireFormalization ?? options.requireFormalization);
   if (stage === "gherkin" || compileOnly) delete options.limits;
-  if (explicit.specOnly || ["compile", "check", "formalization", "graphs", "structural", "data", "behavior",
-    "complexity", "termination"].includes(stage)) delete options.features;
-  if (!["all", "impact", "boundaries", "reachability", "counterexamples",
-    "dataflow", "resources", "system", "completeness"].includes(stage)) {
-    delete options.specOnly;
-  }
+  const features = analysisStages.find(item => item.id === stage)?.features;
+  if (explicit.specOnly || features === "none") delete options.features;
+  if (features !== "optional") delete options.specOnly;
   if (!["all", "impact"].includes(stage)) delete options.targets;
   if (!["all", "reachability", "counterexamples"].includes(stage)) {
     delete options.depth;

@@ -200,7 +200,8 @@ test("кеш и лимиты применяются только к включё
   assert.equal(prepared.cache?.status, "created");
   const skip: SkipName[] = ["mutations","boundaries","impact","termination"];
   const {value, log} = await phases({root:approval, prepared:file, skip, timeouts:{cache:30,mutations:1}});
-  assert.deepEqual(log, ["input","cache","formalization","scenarios","sensitivity","dataflow","resources","system","completeness","complexity","quality"]);
+  assert.deepEqual(log, ["input", "cache", "formalization", "scenarios", "sensitivity", "dataflow", "resources", "system",
+    "completeness", "feasibility", "changes", "complexity", "quality", "priorities"]);
   assert.equal(value.stage, "strong");
   assert.equal(value.formalization?.required, true);
   assert.deepEqual(value.diagnostics.map(d => d.code), Array(3).fill("formalization.missing"));

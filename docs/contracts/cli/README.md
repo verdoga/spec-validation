@@ -19,9 +19,12 @@ node tools/contracts/src/cli.mjs --root tools/contracts/examples/counters
 | Полная проверка с исключениями | Один или несколько [`--skip NAME`](skips.md) |
 | Обычный анализ с информационной оценкой формализации | `--stage all` или `--skip strong` |
 | Один [этап](stages.md) и его зависимости | `--stage NAME` |
+| Выполнимость исходов и сохранность полей снимка | [`--stage feasibility`](../design/feasibility.md), [`--stage changes`](../design/changes.md) |
+| Причины пропусков и эффект одной правки | [`--stage priorities`](priorities.md) |
 | Проверка отдельной операции, состояния, исхода или правила | [Селекторы `--operation`, `--state`, `--outcome`, `--rule`](focus.md) |
 | Обычный анализ без чтения сценариев | `--spec-only` |
 | Потребовать правило или обоснованное исключение на этапе с TypeSpec | [`--require-formalization`](formalization.md) |
+| Сопоставить сохранённые отчёты | [`--compare BEFORE AFTER --format json`](compare.md) |
 
 ```sh
 npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage check --entry main.tsp
@@ -44,8 +47,9 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage i
   `.feature`. Обход пропускает символические ссылки, `.git`, `.hg`, `.svn`,
   `.venv`, `__pycache__`, `node_modules` и `.tools`.
 - `--spec-only` доступен на этапах `all`, `impact`, `dataflow`, `resources`, `system`,
-  `completeness`, `boundaries`, `reachability` и `counterexamples` без `--feature`. Для строгой проверки
-  без сценариев используйте `--skip gherkin`.
+  `completeness`, `boundaries`, `reachability`, `counterexamples` и `priorities`
+  без `--feature`. Этапы `feasibility` и `changes` и так читают только TypeSpec.
+  Для строгой проверки без сценариев используйте `--skip gherkin`.
 - `--graphs` добавляет [экспорты графов](../graphs/README.md). В `spec-contracts`
   этот флаг и графовые этапы выбирают JSON. Формат можно задать явно
   через `--format text` или `--format json`.
@@ -56,6 +60,10 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch --stage i
   логической проверки. Измеренный расход доступен в `usage`.
 - [`--timeout NAME=SECONDS`](timeouts.md) ограничивает время фазы. Для разных
   имён повторите параметр.
+
+При ошибках статической проверки смотрите [доступную область и причины
+пропуска](partial-analysis.md) в отчёте. Сравнить прогоны после исправления
+можно отдельно через [`--compare`](compare.md) без `--root`.
 
 ## Настройка обычного анализа
 

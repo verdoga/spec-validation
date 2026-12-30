@@ -12,6 +12,7 @@ Spec Validation проверяет спецификации локально и 
 | [Контракты](docs/contracts/README.md) | Строит [три графа](docs/contracts/graphs/README.md) для анализа структуры, потоков данных и поведения. Проверяет достижимость состояний и ищет контрпримеры |
 | Данные и состояние системы | Проверяет [передачу данных между вызовами](docs/contracts/design/dataflow.md), ищет [утечки ресурсов](docs/contracts/design/resources.md) и показывает [изменения состояния](docs/contracts/design/system.md) по шагам сценария |
 | Правила состояния | Проверяет [происхождение данных в снимках](docs/contracts/decorators/state-flow.md), [исходы операций из заданного состояния](docs/contracts/decorators/protocol.md#какие-исходы-возможны-из-состояния) и [восстановление после сбоя публикации](docs/contracts/decorators/recovery.md) |
+| Исходы и поля снимков | Ищет [выполнимые исходы](docs/contracts/design/feasibility.md) и проверяет [сохранность полей](docs/contracts/design/changes.md) по ветвям операций |
 | [Полнота проверок](docs/contracts/design/completeness.md) | Показывает, где не хватает сведений для проверки структуры, данных или поведения. Эта оценка не меняет итог `strong` |
 | [Gherkin на русском и английском](docs/contracts/gherkin/README.md) | Моделирует вызовы и смену состояний, измеряет покрытие и проверяет, заметят ли сценарии подмену правила |
 | [План действий](docs/contracts/decorators/sequence.md) | Проверяет порядок вызовов, источники аргументов, остановку или паузу и сверяет выполненные действия с журналом |
@@ -126,6 +127,9 @@ npm run --silent contracts -- --root tools/contracts/examples/dispatch \
 
 # Пропустить мутации и зависимое от них сокращение набора сценариев
 npm run --silent contracts -- --root tools/contracts/examples/counters --skip mutations
+
+# Проверить сохранность полей по ветвям операции
+npm run --silent contracts -- --root tools/contracts/examples/counters --stage changes --format json
 ```
 
 В обоих инструментах [`--stage`](docs/contracts/cli/stages.md) запускает только
@@ -145,6 +149,18 @@ npm run --silent contracts -- --root tools/contracts/examples/counters --skip mu
 сохраните модель командой `--stage compile --prepare FILE`. Флаг
 `--prepared FILE` обходит повторную компиляцию, `--clear-cache FILE` удаляет кеш.
 
+После ошибки правил `partialAnalysis` показывает, какие проверки продолжились
+в [независимой части модели](docs/contracts/cli/partial-analysis.md). Этап
+[`priorities`](docs/contracts/cli/priorities.md) связывает причины с пропущенными
+проверками. Для CI сохраните отчёты в JSON и сравните их по файлам.
+
+```sh
+npm run --silent validate -- --compare before.json after.json --format json
+```
+
+Сравнение работает офлайн в обоих CLI. В `resolved` попадают сообщения,
+снятые после перепроверки соответствующих целей. [Сравнение отчётов](docs/contracts/cli/compare.md)
+
 ### Документация
 
 - [Установка и сборка](docs/install.md) · [Общий валидатор](tools/validators/README.md) · [Валидатор контрактов](tools/contracts/README.md)
@@ -152,6 +168,7 @@ npm run --silent contracts -- --root tools/contracts/examples/counters --skip mu
 - [Команды](docs/contracts/cli/README.md) · [Анализ проекта](docs/contracts/design/README.md) · [Отчёт и пороги](docs/contracts/cli/report.md) · [Тайм-ауты](docs/timeouts.md) · [API Node.js](docs/contracts/cli/api.md)
 - [Точечная проверка](docs/contracts/cli/focus.md) · [Исходы из состояния](docs/contracts/cli/focus-outcomes.md) · [Вычислительные лимиты](docs/contracts/cli/limits.md) · [Подготовка модели](docs/contracts/cli/cache.md)
 - [Матрица свидетельств по операциям](docs/contracts/cli/formalization.md#свидетельства-по-операциям) · [Заключение и сводка проверки](docs/contracts/cli/summary.md)
+- [Частичная проверка](docs/contracts/cli/partial-analysis.md) · [План исправлений](docs/contracts/cli/priorities.md) · [Сравнение отчётов](docs/contracts/cli/compare.md)
 
 ## Разработчику
 

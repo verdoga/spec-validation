@@ -12,6 +12,7 @@ const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const root = fileURLToPath(new URL("../examples/approval/", import.meta.url));
 const parcel = fileURLToPath(new URL("../examples/dispatch/", import.meta.url));
 const traceStages = ["dataflow", "resources", "system", "completeness"] as const;
+const newStages = ["feasibility", "changes", "priorities"] as const;
 function command(exit: number, ...args: string[]) {
   const proc = spawnSync(process.execPath, [cli,"--format","json",...args], {encoding:"utf8",timeout:30000});
   assert.equal(proc.status, exit, proc.stderr || proc.stdout.slice(0,1000));
@@ -27,13 +28,14 @@ async function project(t: TestContext, spec?: string, feature?: string) {
 
 test("список, все стадии и отдельные проекции доступны без внешних настроек", async () => {
   assert.deepEqual(command(0,"--list-stages"), analysisStages);
-  const design = [...traceStages,"termination","reachability","counterexamples","boundaries","minimize","complexity","impact"];
+  const design = [...traceStages, ...newStages, "termination", "reachability", "counterexamples", "boundaries", "minimize",
+    "complexity", "impact"];
   for (const {id:stage,features} of analysisStages) {
     const report = await runValidation({root,stage, requireFormalization:false});
     assert.equal(report.ok,true,stage+" "+JSON.stringify(report.diagnostics));
     if (features === "none") assert.deepEqual(report.features,[]);
     if (design.includes(stage)) assert.ok(report[stage],stage);
-    for (const name of traceStages) {
+    for (const name of [...traceStages, ...newStages]) {
       assert.equal(!!report[name], stage === "strong" || stage === "all" || stage === name, stage + " → " + name);
     }
     if (["structural","data","behavior"].includes(stage)) assert.deepEqual(Object.keys(report.graphs), [stage]);
@@ -45,6 +47,42 @@ test("список, все стадии и отдельные проекции �
       assert.equal(report.sensitivity.percent,100);
       assert.equal(report.mutations.status,"not-evaluated");
     }
+  }
+});
+
+test("доступность новых этапов через API, каталог, фазовые таймеры и подготовленную модель", async t => {
+  const root = await project(t, `import "@spec-validation/contracts";
+using Spec;
+namespace Settings;
+model Reading { unit: string; }
+@snapshot(Reading)
+@ensures(#{unchanged: "data"})
+op inspect(): void;
+`);
+  const prepared = join(root, "model.json");
+  command(0, "--root", root, "--stage", "compile", "--prepare", prepared);
+  const skips = command(0, "--list-skips");
+  for (const stage of newStages) {
+    assert.deepEqual(skips.find(row => row.id === stage)?.alsoSkips, []);
+    const phases: string[] = [];
+    const report = await runValidation({root, stage}, {phase: name => phases.push(name)});
+    assert.equal(report.ok, true);
+    assert.ok(phases.includes(stage));
+    const timed = command(0, "--root", root, "--stage", stage, "--prepared", prepared, "--timeout", stage+"=30");
+    assert.equal(timed.cache.status, "reused");
+    assert.deepEqual(timed[stage], JSON.parse(JSON.stringify(report[stage])));
+    assert.equal(command(2, "--root", root, "--stage", stage, "--skip", stage).diagnostics[0].code, "INPUT");
+    if (stage === "feasibility") assert.equal(timed.feasibility.total, 1);
+    if (stage === "changes") assert.equal(timed.changes.totals.preserved, 1);
+    if (stage === "priorities") {
+      assert.deepEqual(phases, ["input", "compile", "check", "quality", "priorities"]);
+      assert.equal(report.coverage.status, "not-evaluated");
+    }
+  }
+  const skipped = command(0, "--root", root, "--stage", "all", "--spec-only", ...newStages.flatMap(stage =>
+    ["--skip", stage]));
+  for (const stage of newStages) {
+    assert.deepEqual(skipped[stage], {status: "not-evaluated", reason: "skip:"+stage});
   }
 });
 
@@ -155,13 +193,11 @@ op close():void;`);
     const omissions=report.summary?.omissions;
     assert.ok(omissions);
     if (stage === "all") {
-      assert.deepEqual(report.counterexamples,{status:"not-evaluated",reason:"check-error"});
-      assert.equal(report.completeness.reason,"check-error");
-      const gate=omissions.find(item=>item.kind==="global-gate" && item.reason==="check-error");
-      assert.ok(gate?.sections.includes("counterexamples"));
-      assert.ok(gate.sections.includes("reachability"));
-      assert.ok(!gate.sections.includes("completeness"));
-      assert.ok(gate.diagnosticIndices?.some(index=>report.diagnostics[index].code==="transition.overlap"));
+      assert.ok(report.partialAnalysis?.sections.includes("counterexamples"));
+      assert.ok(report.partialAnalysis?.sections.includes("completeness"));
+      assert.deepEqual(report.partialAnalysis?.blockedProtocols.map(row=>row.id),["Demo.P"]);
+      assert.deepEqual(Object.keys(report.reachability.protocols),["Demo.Q"]);
+      assert.ok(!omissions.some(item=>item.kind==="global-gate" && item.sections.includes("reachability")));
       continue;
     }
     assert.ok(!omissions.some(item=>item.kind==="global-gate" && item.sections.includes("counterexamples")));

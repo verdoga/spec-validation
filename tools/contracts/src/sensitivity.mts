@@ -28,7 +28,7 @@ export function sensitivityOutcome(replay: ScenarioResult<undefined>) {
  * симулятор читает остальные записи, а изменяемая заменяется копией.
  */
 export function assessSensitivity(ir: Spec | null | undefined, scenarios: readonly Scenario[] | null = [],
-    { budget = 1000 } = {}): SensitivityReport {
+    { budget = 1000, replaySpec }: { budget?: number; replaySpec?: Spec } = {}): SensitivityReport {
   if (!Number.isSafeInteger(budget) || budget < 0) throw new RangeError('Некорректный лимит повторов');
   const results: SensitivityResult[] = [];
   let detected = 0, survived = 0, untested = 0, replays = 0, truncated = false;
@@ -61,7 +61,7 @@ export function assessSensitivity(ir: Spec | null | undefined, scenarios: readon
           break;
         }
         replays++;
-        simulator ??= createSimulator(ir);
+        simulator ??= createSimulator(replaySpec ?? ir);
         const replay = simulator.run(scenario, undefined, undefined, change);
         const code = replay.diagnostics[0]?.code;
         item.scenarios.push({ id: scenario.id, status: replay.scenario.status, code });

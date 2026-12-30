@@ -67,7 +67,7 @@ function product(fields: Choices, cap: number, limit: (code: 'combinations') => 
 
 // После inspect обходим только проверенные узлы в исходном порядке. Содержимое
 // literal не является выражением, даже если ключи совпадают с операторами.
-export function visitOperators(expr: unknown, visit: (name: string, argument: unknown) => void) {
+export function visitOperators(expr: unknown, visit: (name: string, argument: unknown) => void, limit = Infinity) {
   const stack: { node: Record<string, unknown>; keys: string[]; next: number }[] = [];
   function enter(value: unknown) {
     if (value && typeof value === 'object' && !('literal' in value)) {
@@ -78,10 +78,12 @@ export function visitOperators(expr: unknown, visit: (name: string, argument: un
   while (stack.length) {
     const frame = stack[stack.length - 1];
     if (frame.next === frame.keys.length) { stack.pop(); continue; }
+    if (limit-- <= 0) return false;
     const name = frame.keys[frame.next++], argument = frame.node[name];
     visit(name, argument);
     enter(argument);
   }
+  return true;
 }
 
 export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, strong: boolean, limited: Set<SearchLimit>,

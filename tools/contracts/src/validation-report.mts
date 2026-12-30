@@ -1,6 +1,7 @@
 import type { Analysis, GraphMetrics } from "./analysis.mjs";
 import type { AnalysisFocus, FocusReport } from "./analysis-focus.mjs";
 import type { BoundaryReport } from "./boundaries.mjs";
+import type { ChangesReport } from "./changes.mjs";
 import type { CompletenessReport } from "./completeness.mjs";
 import type { ComputeLimits, ComputeUsage } from "./compute-limits.mjs";
 import type { ComplexityReport } from "./complexity.mjs";
@@ -8,12 +9,16 @@ import type { Coverage } from "./coverage.mjs";
 import type { DataFlowReport } from "./dataflow.mjs";
 import type { ConditionDiagnosticGroup } from "./diagnostic-groups.mjs";
 import type { ExplorationReport } from "./exploration.mjs";
+import type { FeasibilityReport } from "./feasibility.mjs";
 import type { FormalizationReport } from "./formalization.mjs";
 import type { ImpactReport } from "./impact-model.mjs";
 import type { MinimizeReport } from "./minimize.mjs";
 import type { Diagnostic, StructuralGraph } from "./model.mjs";
 import type { MutationReport, SensitivityReport } from "./mutation-model.mjs";
+import type { PartialAnalysisReport } from "./partial-validation.mjs";
+import type { PrioritiesReport } from "./priorities.mjs";
 import type { ResourceReport } from "./resources.mjs";
+import type { ComparisonIndex } from "./report-comparison-index.mjs";
 import { skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
 import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
 import type { SystemReport } from "./system-state.mjs";
@@ -41,6 +46,14 @@ export type ExportedGraphs = {
 
 /** У пропущенной проверки нет счётчиков. У проведённой без наблюдений они остаются. */
 export interface Skipped { status: "not-evaluated"; reason?: string }
+export interface PartialAnalysisSection extends PartialAnalysisReport {
+  /** Проверки, запущенные для этой области. Их собственные статусы сохраняются. */
+  sections: string[];
+  localSections?: string[];
+  coverage?: Extract<Coverage, {status: "evaluated"}>;
+  blockedScenarios?: {id: string; causes: number[]}[];
+  blockedImpactTargets?: {id: string; cause: number}[];
+}
 export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagnostics">> {
   ok: boolean;
   summary?: ValidationSummary;
@@ -52,6 +65,8 @@ export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagn
   limits?: ComputeLimits;
   usage?: ComputeUsage;
   conditionGroups?: ConditionDiagnosticGroup[];
+  partialAnalysis?: PartialAnalysisSection;
+  comparisonIndex?: ComparisonIndex;
   transitionOutcomes?: Analysis["transitionOutcomes"];
   recoveryPlans?: Analysis["recoveryPlans"];
   metrics: ValidationMetrics;
@@ -70,9 +85,12 @@ export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagn
   system?: SystemReport | Skipped;
   completeness?: CompletenessReport | Skipped;
   boundaries?: BoundaryReport | Skipped;
+  feasibility?: FeasibilityReport | Skipped;
+  changes?: ChangesReport | Skipped;
   impact?: ImpactReport | Skipped;
   complexity?: ComplexityReport | Skipped;
   minimize?: MinimizeReport | Skipped;
+  priorities?: PrioritiesReport | Skipped;
   overrides?: string[];
   skipped?: SkipName[];
   skipReasons?: SkipPlan;
@@ -99,6 +117,15 @@ export function recordSkips(report: ValidationReport, plan: SkipPlan) {
       // всех вариантов статусов при записи по динамическому ключу.
       case "completeness":
         report.completeness = section;
+        break;
+      case "feasibility":
+        report.feasibility = section;
+        break;
+      case "changes":
+        report.changes = section;
+        break;
+      case "priorities":
+        report.priorities = section;
         break;
       default:
         report[key] = section;

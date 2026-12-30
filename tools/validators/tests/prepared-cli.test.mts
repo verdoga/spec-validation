@@ -139,10 +139,13 @@ test("текст impact показывает операции и цепочки 
 test("все перечисленные этапы используют одну подготовленную модель", t => {
   const { cache, run, report, checks } = project(t);
   const stages: { id: string; typespec: boolean; features: string }[] = JSON.parse(run(0, ["--list-stages"], "json", false));
-  assert.equal(stages.length, 25);
-  const optional = ["dataflow", "resources", "system", "completeness"];
-  for (const name of optional) {
-    assert.equal(stages.find(row => row.id === name)?.features, "optional", name);
+  assert.equal(stages.length, 28);
+  const analyses = {
+    dataflow: "optional", resources: "optional", system: "optional", completeness: "optional",
+    feasibility: "none", changes: "none", priorities: "optional",
+  };
+  for (const [name, features] of Object.entries(analyses)) {
+    assert.equal(stages.find(row => row.id === name)?.features, features, name);
   }
   const steps: object[] = JSON.parse(run(0, ["--vocabulary"], "json", false));
   assert.ok(steps.length && "ru" in steps[0] && "en" in steps[0]);
@@ -152,7 +155,7 @@ test("все перечисленные этапы используют одну
   for (const { id, typespec } of stages) {
     const result = report(0, ...prepared, "--stage", id, ...(id === "strong" ? ["--skip=require-formalization"] : []));
     assert.equal(result.stage, id);
-    if (optional.includes(id)) assert.ok(Object.hasOwn(result, id));
+    if (Object.hasOwn(analyses, id)) assert.ok(Object.hasOwn(result, id), id);
     if (typespec) assert.deepEqual(result.cache, { status: "reused", file: cache }, id);
     else assert.ok(!("cache" in result), id);
     if (["structural", "data", "behavior"].includes(id)) {
