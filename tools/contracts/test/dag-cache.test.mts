@@ -234,16 +234,25 @@ test("Кеш и воркер сохраняют компактный when вну
   }
 });
 
-test("Кеш прежней версии с пятью секциями устарел и по-прежнему удаляется", async t => {
+test("Кеши версий 4 и 5 с пятью секциями считаются устаревшими и удаляются", async t => {
   const {root, file} = await project(t, "op run():void;");
   const ir = await compileSpec({root, entries, prepare:file});
   await writePrepared(file, {root, entries, fingerprint:await fingerprint(root, entries), ir});
-  const payload = (await readFile(file)).subarray(0, -65).toString("utf8").replace(
-    /^(@spec-validation\/contracts\/prepared [\da-f]{64}) 0005 /, "$1 0004 ");
-  await writeFile(file, payload + createHash("sha256").update(payload).digest("hex") + "\n");
-  await assert.rejects(readPrepared(file, {root, entries}), /Кеш устарел/);
-  await clearPrepared(file, {root});
-  await assert.rejects(readFile(file), {code:"ENOENT"});
+  await readPrepared(file, {root, entries});
+  const payload = (await readFile(file)).subarray(0, -65).toString("utf8");
+  for (const version of [4, 5]) {
+    await t.test(`Версия ${version}`, async () => {
+      const legacy = payload.replace(/^(@spec-validation\/contracts\/prepared [\da-f]{64}) \d{4} /,
+        (_header, prefix) => `${prefix} ${String(version).padStart(4, "0")} `);
+      assert.notEqual(legacy, payload, "Версия в заголовке кеша должна измениться");
+      const checksum = createHash("sha256").update(legacy).digest("hex");
+      await writeFile(file, legacy + checksum + "\n");
+      await assert.rejects(readPrepared(file, {root, entries}), (error: unknown) =>
+        error instanceof InputError && /Кеш устарел/.test(error.message));
+      await clearPrepared(file, {root});
+      await assert.rejects(readFile(file), {code:"ENOENT"});
+    });
+  }
 });
 
 test("Таблица DAG отклоняет ссылки вперёд, дубли, недостижимые узлы и превышение лимитов", async () => {
