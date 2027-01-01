@@ -7,8 +7,11 @@ import { computationLines, validationSummaryLines, validationVerdictLines,
 import type { ComputeLimits, ComputeUsage } from "@spec-validation/contracts/src/compute-limits.mjs";
 import { diagnosticLines, type ConditionDiagnosticGroup, type ReportDiagnostic } from "@spec-validation/contracts/src/diagnostic-groups.mjs";
 import { formalizationMatrixLines, type OperationFormalization } from "@spec-validation/contracts/src/formalization-matrix.mjs";
+import { blockedScenarioPathLines } from "@spec-validation/contracts/src/partial-paths.mjs";
+import { scenarioReplayLines } from "@spec-validation/contracts/src/scenario-replay-report.mjs";
 import { diagnosticReferences, type OmissionDiagnostic } from "@spec-validation/contracts/src/validation-omissions.mjs";
 import { progressText, type ValidationProgress } from "@spec-validation/contracts/src/validation-progress.mjs";
+import type { PartialAnalysisSection } from "@spec-validation/contracts/src/validation-report.mjs";
 
 /** Данные общей сводки. В кратком отчёте вместо длинных списков приходят счётчики. */
 interface Source {
@@ -81,7 +84,7 @@ export interface ContractReport extends AnalysisPhaseData, Partial<Record<typeof
   [key: string]: unknown;
   ok: boolean;
   summary?: ValidationSummary;
-  partialAnalysis?: ValidationSummary["partialAnalysis"];
+  partialAnalysis?: ValidationSummary["partialAnalysis"] | PartialAnalysisSection;
   computation?: string[];
   scenarioPaths?: string[];
   scenarioReplays?: string[];
@@ -260,12 +263,14 @@ function* reportLines(report: ContractReport) {
   if (report.overrides?.length) yield "Изменены настройки набора — " + report.overrides.join(", ");
   if (report.cache) yield `Кеш (${report.cache.status}) — ${report.cache.file}`;
   if (report.stage === "clear-cache" || "error" in report) return;
-  const { metrics, coverage, sensitivity, mutations } = report;
+  const { metrics, coverage, sensitivity, mutations, partialAnalysis } = report;
   if (metrics?.operations !== undefined) yield `операций ${metrics.operations}, правил ${metrics.rules}`;
   yield* report.computation ?? computationLines(report);
   if (report.summary) yield* validationSummaryLines(report.summary, report.diagnostics);
-  yield* report.scenarioPaths ?? [];
-  yield* report.scenarioReplays ?? [];
+  yield* report.scenarioPaths ?? blockedScenarioPathLines(
+    partialAnalysis && "blockedScenarioPaths" in partialAnalysis ? partialAnalysis.blockedScenarioPaths : undefined);
+  yield* report.scenarioReplays ?? scenarioReplayLines(
+    partialAnalysis && "scenarioReplays" in partialAnalysis ? partialAnalysis.scenarioReplays : undefined);
   yield* analysisPhaseLines(report);
   if (report.formalization && !report.skipReasons?.formalization) {
     yield* formalizationLines(report.formalization, !report.summary, report.diagnostics ?? []);

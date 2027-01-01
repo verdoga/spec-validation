@@ -290,12 +290,14 @@ op run():void;`);
   const standalone = await runNode([contractCli, "--root", root, "--stage", "all", "--target", "blocked", "--target", "run",
     "--threshold", "operations=100"], {phase:"cli"});
   assert.equal(standalone.code, 1, standalone.stderr);
-  for (const text of [compact.message, standalone.stdout]) {
+  for (const text of [full.message, compact.message, standalone.stdout]) {
     assert.match(text, /Связанная область после ошибок — операций 1\/2/);
     assert.match(text, /Локальная область после ошибок — операций 1\/2/);
     assert.match(text, /Покрытие сценариями — not-evaluated, check-error, весь проект/);
     assert.match(text, /Покрытие сценариями в связанной области — operations 1\/1/);
     assert.match(text, /Заблокировано целей impact 1.*blocked.*condition\.path/);
+    assert.match(text, /Блокировка сценариев — статические зависимости\n  Blocked \(run\.feature:3:5\), blocked as result.*condition\.path/);
+    assert.match(text, /Диагностический повтор сценариев вне зачёта\n  Blocked \(run\.feature:2:3\) — заблокирован — SCENARIO_REPLAY_BLOCKED/);
     assert.match(text, /План исправлений \(priorities, evaluated\).*причин [1-9]/);
     assert.match(text, /Выполнимость исходов \(feasibility,.*локальная область\).*исходов 1/);
   }
