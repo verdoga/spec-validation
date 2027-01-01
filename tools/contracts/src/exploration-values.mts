@@ -1,8 +1,10 @@
 import { predicate } from './coverage.mjs';
+import { boundaryPointsForOperation, compactBoundaryArray } from './boundary-records.mjs';
 import { boundaryInputs } from './boundary-types.mjs';
 import { typeIndex } from './trace-types.mjs';
 import { stringDomain } from './string-domain.mjs';
 import { scopeSamples } from './exploration-scopes.mjs';
+import { dates, literal, numeric, sampleAccess, samplePaths, sampleTypes } from './exploration-paths.mjs';
 import type { Constraints, Operation, Spec } from './model.mjs';
 import type { Arguments, Hints, Observations, Outcome, SampleBoundaries, SampleLimit, SampleLimitCode, SearchLimit } from './exploration-model.mjs';
 
@@ -11,13 +13,7 @@ type Choices = [name: string, values: unknown[]][];
 type LimitInfo = Pick<SampleLimit, 'reason' | 'type' | 'size'>;
 type Position = number | '*';
 
-const literal = (name: string) => /^(?:true|false|null|-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*")$/.test(name);
-const numeric = /^(?:u?int\d+|float\d*|decimal\d*|numeric|integer|safeint)$/;
 const comparisons = new Set(['gt', 'ge', 'lt', 'le', 'eq', 'ne']);
-const dates = new Map([
-  ['plainDate', '2000-01-01'], ['plainTime', '12:00:00'],
-  ['utcDateTime', '2000-01-01T12:00:00Z'], ['offsetDateTime', '2000-01-01T12:00:00+01:00'],
-]);
 export const basicSampleCaps = { combinations: 32, values: 12, depth: 4, size: 8192, work: 1024 } as const;
 const maxSize = basicSampleCaps.size;
 
@@ -87,66 +83,118 @@ export function visitOperators(expr: unknown, visit: (name: string, argument: un
   return true;
 }
 
+function pointSelector(points: SampleBoundaries['points']) {
+  if (points && compactBoundaryArray(points)) return (operation: string) => boundaryPointsForOperation(points, operation);
+  // Для массива от вызывающей стороны один раз индексируем смежные серии.
+  let ranges: Map<string, number[]> | undefined;
+  return function* (operation: string) {
+    if (!points?.length) return;
+    if (!ranges) {
+      ranges = new Map();
+      for (let start = 0; start < points.length;) {
+        const owner = points[start].operation;
+        let end = start + 1;
+        while (end < points.length && points[end].operation === owner) end++;
+        const runs = ranges.get(owner);
+        if (runs) runs.push(start, end);
+        else ranges.set(owner, [start, end]);
+        start = end;
+      }
+    }
+    const runs = ranges.get(operation) ?? [];
+    for (let run = 0; run < runs.length; run += 2) {
+      for (let i = runs[run]; i < runs[run + 1]; i++) yield points[i];
+    }
+  };
+}
+
+function hint<T>(map: Map<string, Set<T>>, path: string, value: T) {
+  const values = map.get(path);
+  if (values) values.add(value);
+  else map.set(path, new Set([value]));
+}
+
+// Локальный элемент коллекции пробуем в нулевой позиции и как заполнение
+// массива. Позиции передаём даже тогда, когда подсказка в конце пути не нужна.
+function inputPath(path: string, position?: (path: string, position: Position) => void) {
+  if (!/\.(?:\*|\d+)(?:\.|$)/.test(path)) return path;
+  const [root, ...parts] = path.split('.');
+  let address = root;
+  for (const part of parts) {
+    if (part === '*' || /^(0|[1-9]\d*)$/.test(part) && Number(part) < 0xffffffff) {
+      position?.(address, part === '*' ? '*' : Number(part));
+    }
+    address += '.' + (part === '*' ? '0' : part);
+  }
+  return address;
+}
+
 export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, strong: boolean, limited: Set<SearchLimit>,
     observations: Observations = new Map(), details: SampleLimit[] = [], index = typeIndex(ir),
     observeLimit?: (code: SampleLimitCode, reason?: string, outcome?: string, resource?: string) => void) {
-  const hints: Hints = new Map(), { types } = index;
-  const domains = new Map<string, ReturnType<typeof stringDomain>>(), sizes = new Map<string, Set<number>>();
-  const positions = new Map<string, Set<Position>>();
+  const { types } = index, resolve = sampleTypes(types);
+  const domains = new Map<string, ReturnType<typeof stringDomain>>();
   const combinations = strong ? 96 : basicSampleCaps.combinations, perField = strong ? 24 : basicSampleCaps.values;
-  const maxDepth = strong ? 6 : basicSampleCaps.depth;
+  const maxDepth = strong ? 6 : basicSampleCaps.depth, work = strong ? 4096 : basicSampleCaps.work;
+  const paths = samplePaths(resolve, maxDepth, work, Math.floor((maxSize - 1) / 2) - 1);
+  const pointsFor = pointSelector(boundaries?.points), rules = Map.groupBy(ir.rules, rule => rule.owner);
+  const scopeHints = new Map<string, Hints>();
+  const scoped = scopeSamples(ir, hintsForScope, observations, perField);
   let remaining: number;
   let outcome: string | undefined;
-  function hint<T>(map: Map<string, Set<T>>, op: string, path: string, value: T) {
-    const key = op + ':' + path;
-    const values = map.get(key);
-    if (values) values.add(value);
-    else map.set(key, new Set([value]));
-  }
-  // У локального элемента коллекции нет фиксированного индекса. Его
-  // варианты пробуем в нулевой позиции и как заполнение всего массива.
-  function inputPath(op: string, path: string) {
-    if (!/\.(?:\*|\d+)(?:\.|$)/.test(path)) return path;
-    const [root, ...parts] = path.split('.');
-    let address = root;
-    for (const part of parts) {
-      if (part === '*' || /^(0|[1-9]\d*)$/.test(part) && Number(part) < 0xffffffff) {
-        hint(positions, op, address, part === '*' ? '*' : Number(part));
+  let hints: Hints, sizes: Map<string, Set<number>>, positions: Map<string, Set<Position>>;
+
+  function visitHints(owner: string, value: (path: string, value: unknown) => void,
+      size?: (path: string, size: number) => void, position?: (path: string, position: Position) => void) {
+    for (const point of pointsFor(owner)) {
+      if (!point.available) continue;
+      const sources = boundaryInputs.get(point);
+      if (sources) for (const source of sources) pointHint(source);
+      else pointHint(point);
+      function pointHint(source: Pick<typeof point, 'path' | 'measure'>) {
+        const path = inputPath(source.path, position);
+        if (source.measure === 'length' || source.measure === 'items') {
+          if (typeof point.value === 'number') size?.(path, point.value);
+        } else value(path, point.value);
       }
-      address += '.' + (part === '*' ? '0' : part);
     }
-    return address;
-  }
-  for (const point of boundaries?.points ?? []) {
-    if (!point.available) continue;
-    for (const source of boundaryInputs.get(point) ?? [point]) {
-      const path = inputPath(point.operation, source.path);
-      if (source.measure === 'length' || source.measure === 'items') {
-        // Размеры строк и массивов на доступных границах всегда целые JS-числа.
-        if (typeof point.value === 'number') hint(sizes, point.operation, path, point.value);
-      } else hint(hints, point.operation, path, point.value);
-    }
-  }
-  for (const rule of ir.rules) {
-    const op = rule.owner;
-    visitOperators(predicate(rule), (operator, args) => {
-      if (comparisons.has(operator) && Array.isArray(args)) {
-        const [left, right]: unknown[] = args;
-        const first = operandPath(left);
-        const input = first ?? operandPath(right), raw = first ? right : left;
-        const value = raw && typeof raw === 'object' && 'literal' in raw ? raw.literal : raw;
-        if (input && (typeof value !== 'object' || value === null)) {
-          const path = inputPath(op, input);
-          hint(hints, op, path, value);
-          if (typeof value === 'number') {
-            hint(hints, op, path, value - 1);
-            hint(hints, op, path, value + 1);
+    for (const rule of rules.get(owner) ?? []) {
+      visitOperators(predicate(rule), (operator, args) => {
+        if (comparisons.has(operator) && Array.isArray(args)) {
+          const [left, right]: unknown[] = args;
+          const first = operandPath(left);
+          const input = first ?? operandPath(right), raw = first ? right : left;
+          const candidate = raw && typeof raw === 'object' && 'literal' in raw ? raw.literal : raw;
+          if (input && (typeof candidate !== 'object' || candidate === null)) {
+            const path = inputPath(input, position);
+            value(path, candidate);
+            if (typeof candidate === 'number') {
+              value(path, candidate - 1);
+              value(path, candidate + 1);
+            }
           }
         }
-      }
-    });
+      });
+    }
   }
-  const scoped = scopeSamples(ir, hints, observations, perField);
+
+  function scopeCollector(owner: string) {
+    const keys = scoped.paths.get(owner);
+    if (!keys || scopeHints.has(owner)) return;
+    const values: Hints = new Map();
+    scopeHints.set(owner, values);
+    return (path: string, value: unknown) => {
+      // Первые cap + 1 различных значений сохраняют порядок и признак
+      // переполнения даже после объединения с подсказками другого действия.
+      if (keys.has(path) && value !== undefined && (value === null || typeof value !== 'object') &&
+          (values.get(path)?.size ?? 0) <= perField) hint(values, path, value);
+    };
+  }
+  function hintsForScope(owner: string, path: string): Iterable<unknown> | undefined {
+    const collect = scopeCollector(owner);
+    if (collect) visitHints(owner, collect);
+    return scopeHints.get(owner)?.get(path);
+  }
 
   function limit(op: Operation, path: string, code: SampleLimitCode, info: LimitInfo = {}, resource?: string) {
     limited.add(code);
@@ -177,9 +225,14 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     if (depth > maxDepth) { limit(operation, path, 'value-depth'); return []; }
     // У наблюдения путь конкретный (arg.items.0), а у ограничения он общий
     // для типа элемента (arg.items[]) или отдельной ветви объединения.
-    const original = spec.type, key = operation.id + ':' + path, bound = operation.id + ':' + schema;
-    const direct = new Set(hints.get(key));
-    if (key !== bound) for (const value of hints.get(bound) ?? []) direct.add(value);
+    const original = spec.type;
+    function* direct() {
+      const actual = hints.get(path);
+      yield* actual ?? [];
+      if (path !== schema) for (const value of hints.get(schema) ?? []) {
+        if (!actual?.has(value)) yield value;
+      }
+    }
     const before = details.length, distinct = new Map<string, unknown>();
     const seenLimits = new Set<SampleLimitCode>();
     function fail(code: SampleLimitCode, info?: LimitInfo, resource?: string) {
@@ -220,17 +273,10 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
       return false;
     }
     const candidates: unknown[] = [];
-    const bounds: [Field, ...Constraints[]] = [spec], visited = new Set<Constraints>(bounds);
-    let name = original, def = types.get(name);
-    while (def?.kind === 'Scalar' && !numeric.test(name) && def.base && !visited.has(def)) {
-      visited.add(def);
-      bounds.push(def);
-      name = def.base;
-      def = types.get(name);
-    }
-    if (def) bounds.push(def);
-    for (const value of direct) if (!offer(value) && distinct.size === perField) break;
-    scoped(key, name, bounds, offer, fail);
+    const bounds: [Field, ...Constraints[]] = [spec];
+    const { name, def } = resolve(original, bounds);
+    for (const value of direct()) if (!offer(value) && distinct.size === perField) break;
+    scoped.offer(operation.id + ':' + path, name, bounds, offer, fail);
     if (literal(name)) candidates.push(JSON.parse(name));
     else if (numeric.test(name)) {
       for (const b of bounds) for (const k of ['minValue', 'maxValue', 'minValueExclusive', 'maxValueExclusive'] as const) {
@@ -242,8 +288,8 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     else if (dates.has(name)) candidates.push(dates.get(name));
     else if (name === 'string') {
       for (const value of ['x', '', 'A', '1']) offer(value);
-      const lengths = new Set<number | undefined>(sizes.get(key));
-      if (key !== bound) for (const size of sizes.get(bound) ?? []) lengths.add(size);
+      const lengths = new Set<number | undefined>(sizes.get(path));
+      if (path !== schema) for (const size of sizes.get(schema) ?? []) lengths.add(size);
       for (const b of bounds) {
         if (b.minLength !== undefined) lengths.add(b.minLength);
         if (b.maxLength !== undefined) lengths.add(b.maxLength);
@@ -279,7 +325,7 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
       candidates.push(...fields(operation, specs, path, depth + 1, schema, true).map(row => Object.values(row)));
     } else if (def?.kind === 'Array') {
       offer([]);
-      const requested = positions.get(key), cells = new Set<number>();
+      const requested = positions.get(path), cells = new Set<number>();
       let required = 0;
       for (const position of requested ?? []) {
         const i = position === '*' ? 0 : position;
@@ -292,8 +338,8 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
       if (required) lengths.add(bounds.reduce((n, b) => Math.max(n, b.minItems ?? 0), required));
       lengths.add(1);
       lengths.add(2);
-      for (const size of sizes.get(key) ?? []) lengths.add(size);
-      if (key !== bound) for (const size of sizes.get(bound) ?? []) lengths.add(size);
+      for (const size of sizes.get(path) ?? []) lengths.add(size);
+      if (path !== schema) for (const size of sizes.get(schema) ?? []) lengths.add(size);
       for (const b of bounds) {
         if (b.minItems !== undefined) lengths.add(b.minItems);
         if (b.maxItems !== undefined) lengths.add(b.maxItems);
@@ -349,8 +395,22 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
   }
 
   return (operation: Operation) => {
+    hints = new Map();
+    sizes = new Map();
+    positions = new Map();
+    let access: ReturnType<typeof paths> | undefined;
+    const accessFor = (path: string) => (access ??= paths(operation))(path);
+    const collectScope = scopeCollector(operation.id);
+    visitHints(operation.id, (path, value) => {
+      if (accessFor(path) & sampleAccess.value) hint(hints, path, value);
+      collectScope?.(path, value);
+    }, (path, size) => {
+      if (accessFor(path) & sampleAccess.size) hint(sizes, path, size);
+    }, (path, position) => {
+      if (accessFor(path) & sampleAccess.position) hint(positions, path, position);
+    });
     outcome = undefined;
-    remaining = strong ? 4096 : basicSampleCaps.work;
+    remaining = work;
     const args = fields(operation, operation.parameters, 'arg', 0);
     const outcomes = operation.returns.flatMap<Outcome>(type => {
       outcome = type;
@@ -358,6 +418,9 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
       if (!results.length) return [{ type }];
       return results.map(value => ({ type, value }));
     });
+    hints.clear();
+    sizes.clear();
+    positions.clear();
     if (!args.length || !outcomes.length) limited.add('no-values');
     return { args, outcomes };
   };

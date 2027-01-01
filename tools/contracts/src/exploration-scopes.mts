@@ -1,18 +1,19 @@
 import { protocolOf } from './termination.mjs';
 import { stringDomain } from './string-domain.mjs';
 import type { Constraints, Parameter, Spec } from './model.mjs';
-import type { Hints, Observations } from './exploration-model.mjs';
+import type { Observations } from './exploration-model.mjs';
 
 interface ProtocolKeys {
   type: string;
-  keys: Map<string, { field: Parameter; key: string }>;
+  keys: Map<string, Parameter>;
   samples?: { pool: Set<unknown>; truncated: boolean };
 }
 
 // Один ключ должен пройти ограничения каждой операции на пути. Передаём
 // генератору предложения, а не готовые аргументы. Каждый получатель заново
 // проверяет свой тип и свои ограничения. Проверка экземпляра остаётся в trace.
-export function scopeSamples(ir: Spec, hints: Hints, observations: Observations, cap: number) {
+export function scopeSamples(ir: Spec, hints: (operation: string, path: string) => Iterable<unknown> | undefined,
+    observations: Observations, cap: number) {
   const operations = new Map(ir.operations.map(op => [op.id, op]));
   const protocols = new Map<string, ProtocolKeys>(), membership = new Map<string, ProtocolKeys[]>();
   for (const r of ir.rules) {
@@ -25,10 +26,19 @@ export function scopeSamples(ir: Spec, hints: Hints, observations: Observations,
     const inputs = operations.get(r.owner)!.parameters.filter(p => p.type === protocol.type);
     if (inputs.length !== 1) continue;
     const field = inputs[0], key = r.owner + ':arg.' + field.name;
-    protocol.keys.set(r.owner, { field, key });
+    protocol.keys.set(r.owner, field);
     const members = membership.get(key);
     if (members) members.push(protocol);
     else membership.set(key, [protocol]);
+  }
+
+  const paths = new Map<string, Set<string>>();
+  for (const protocol of protocols.values()) {
+    if (protocol.keys.size < 2) continue;
+    for (const [owner, field] of protocol.keys) {
+      if (!paths.has(owner)) paths.set(owner, new Set());
+      paths.get(owner)!.add('arg.' + field.name);
+    }
   }
 
   function collect(protocol: ProtocolKeys, name: string, base: Constraints[]) {
@@ -39,13 +49,13 @@ export function scopeSamples(ir: Spec, hints: Hints, observations: Observations,
       if (pool.size === cap && !pool.has(value)) { truncated = true; return; }
       pool.add(value);
     }
-    for (const [owner, { field, key }] of protocol.keys) {
+    for (const [owner, field] of protocol.keys) {
       const signature = JSON.stringify([field.minLength, field.maxLength, field.pattern]);
       if (!constraints.has(signature)) {
         if (constraints.size === cap) truncated = true;
         else constraints.set(signature, field);
       }
-      for (const value of hints.get(key) ?? []) add(value);
+      for (const value of hints(owner, 'arg.' + field.name) ?? []) add(value);
       // Не добавляем все разные идентификаторы из большого набора сценариев.
       const observed = observations.get(owner)?.find(c => c.arg[field.name] !== undefined);
       if (observed) add(observed.arg[field.name]);
@@ -69,13 +79,14 @@ export function scopeSamples(ir: Spec, hints: Hints, observations: Observations,
     return { pool, truncated };
   }
 
-  return (key: string, name: string, bounds: [Constraints & { type: string }, ...Constraints[]],
-      offer: (value: unknown) => boolean, fail: (code: 'values', info: { reason: 'scope' }) => void) => {
+  function offerSamples(key: string, name: string, bounds: [Constraints & { type: string }, ...Constraints[]],
+      offer: (value: unknown) => boolean, fail: (code: 'values', info: { reason: 'scope' }) => void) {
     for (const protocol of membership.get(key) ?? []) {
       if (protocol.keys.size < 2 || bounds[0].type !== protocol.type) continue;
       protocol.samples ??= collect(protocol, name, bounds.slice(1));
       for (const value of protocol.samples.pool) offer(value);
       if (protocol.samples.truncated) fail('values', { reason: 'scope' });
     }
-  };
+  }
+  return { paths, offer: offerSamples };
 }

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { Writable } from 'node:stream';
 import { analyzeSpec } from '../src/analysis.mjs';
 import { analyzeBoundaries } from '../src/boundaries.mjs';
+import { boundaryInputs } from '../src/boundary-types.mjs';
 import { exploreBehavior } from '../src/exploration.mjs';
+import { sampleAccess, samplePaths, sampleTypes } from '../src/exploration-paths.mjs';
 import { inputs } from '../src/exploration-values.mjs';
 import { expandImpact } from '../src/impact.mjs';
 import { impactWalker } from '../src/impact-walk.mjs';
@@ -165,6 +167,78 @@ test('выборка большого перечисления и тысяч д�
   assert.deepEqual(args[0], { tag: values[0], list: [] });
   assert.deepEqual(details.filter(x => x.limit === 'values').map(x => x.path), ['arg.tag', 'arg.list']);
   assert.deepEqual([...limited], ['values', 'combinations']);
+});
+
+test('выборка читает граничные подсказки по операции, сохраняя адреса коллекций и общие ключи', () => {
+  const start = op('start', [{ name: 'id', type: 'int32' }, { name: 'values', type: 'List' }]);
+  const finish = op('finish', [{ name: 'id', type: 'int32' }]);
+  const types = [
+    { id: 'List', kind: 'Array', element: 'Element' },
+    { id: 'Element', kind: 'Union', variants: ['Pair', 'boolean'] },
+    { id: 'Pair', kind: 'Tuple', elements: ['int32', 'int32'] },
+  ];
+  const rules = [rule('p', 'P', 'protocol', 'P.Start', 'int32'),
+    rule('a', 'start', 'transition', 'P.Start', 'P.Middle', 'void'),
+    rule('b', 'finish', 'transition', 'P.Middle', 'P.End', 'void')];
+  const point = (operation: string, path: string, value: number) => ({
+    operation, path, value, available: true, measure: 'value' as const,
+  });
+  const local = point('start', 'item', 9);
+  boundaryInputs.set(local, [{ path: 'arg.values.*.1', measure: 'value' }]);
+  const unused = { ...point('unused', '', 0), get path(): string { throw new Error('Подсказка другой операции'); } };
+  const points = [point('start', 'arg.values.3.1', 7), unused, point('finish', 'arg.id', 11),
+    point('start', 'arg.values[]<Pair>[0]', 8), local];
+  const sample = inputs({ types, operations: [start, finish, op('unused')], rules }, { points }, false, new Set());
+  const { args } = sample(start);
+  assert.deepEqual(args.slice(0, 3), [
+    { id: 11, values: [] },
+    { id: 0, values: [] },
+    { id: 11, values: [[8, 9], [8, 9], [8, 9], [8, 7]] },
+  ]);
+  assert.deepEqual(sample(finish).args[0], { id: 11 });
+});
+
+test('поиск пути в общих элементах объединений обходится без произведения ветвей', () => {
+  const width = 1000, types = new Map();
+  for (let i = 0; i < 3; i++) {
+    const variants = Array.from({ length: width }, (_, j) => `A${i}_${j}`);
+    types.set('U' + i, { kind: 'Union', variants });
+    for (const variant of variants) types.set(variant, { kind: 'Array', element: i === 2 ? 'int32' : 'U' + (i + 1) });
+  }
+  const paths = samplePaths(sampleTypes(types), 6, 4096, 4094)(op('f', [{ name: 'x', type: 'U0' }]));
+  const address = 'arg.x.0.0.0';
+  // Считаем чтения индекса из адреса, чтобы проверка не зависела от времени выполнения.
+  let reads = 0;
+  const counted = Object.assign(new String(address), {
+    slice(start: number, end: number) {
+      assert.ok(++reads <= 3 * width + 10);
+      return address.slice(start, end);
+    },
+  });
+  assert.equal(paths(counted as unknown as string), sampleAccess.value);
+  assert.equal(paths('arg.x.0.0.4095'), 0);
+  assert.equal(paths('arg.x.0.00.0'), 0);
+  assert.equal(paths('arg.x.0.0.0.extra'), 0);
+  assert.equal(paths('arg.x<A0_0>[]<A1_0>[]<A2_0>[]'), sampleAccess.value);
+  assert.equal(paths('arg.x<A0_missing>[]<A1_0>[]<A2_0>[]'), 0);
+  assert.equal(paths(address), sampleAccess.value);
+});
+
+test('общий узел учитывает позицию в адресе и больший остаток работы', () => {
+  const types = new Map([
+    ['Offsets', { kind: 'Model', properties: [{ name: 'a', type: 'Shared' }, { name: 'a.b', type: 'Shared' }] }],
+    ['Work', { kind: 'Model', properties: [{ name: 'a.b', type: 'Long' }, { name: 'a', type: 'Short' }] }],
+    ['Long', { kind: 'Model', properties: [{ name: 'c', type: 'Shared' }] }],
+    ['Short', { kind: 'Model', properties: [{ name: 'b.c', type: 'Shared' }] }],
+    ['Shared', { kind: 'Model', properties: [{ name: 'deep', type: 'Leaf' }] }],
+    ['Leaf', { kind: 'Model', properties: [{ name: 'leaf', type: 'int32' }] }],
+  ]);
+  const paths = samplePaths(sampleTypes(types), 6, 8, 4094);
+  const offsets = paths(op('f', [{ name: 'x', type: 'Offsets' }]));
+  const work = paths(op('f', [{ name: 'x', type: 'Work' }]));
+  assert.equal(offsets('arg.x.a.b.deep.leaf'), sampleAccess.value);
+  assert.equal(work('arg.x.a.b.c.deep.leaf'), sampleAccess.value);
+  assert.equal(work('arg.x.a.b.c.deep.missing'), 0);
 });
 
 test('длинная цепочка ограничений строки и глубокий поток JSON обходятся без рекурсии', async () => {
