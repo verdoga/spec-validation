@@ -64,6 +64,9 @@ And state Document.Phase.Ready for "A"
 Рёбра `beforeData`, `afterData` связывают
 вызов со снимками, `continues` связывает последовательные наблюдения.
 
+Если получатель использует копию снимка с признаком выбранного отказа,
+сверьте обе копии с [снимком конкретного вызова](snapshot-origin.md).
+
 ```sh
 node tools/contracts/src/cli.mjs --root tools/contracts/examples/counters
 ```
