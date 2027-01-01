@@ -3,7 +3,7 @@ import { currentLimits } from './compute-limits.mjs';
 import { conditionDag } from './condition-dag.mjs';
 import { inspect } from './expression-check.mjs';
 import { useInspectionSchema } from './expression-check-dag.mjs';
-import { historyOps, stateOps } from './expression-operators.mjs';
+import { historyOps, stateOps, stateReadPath } from './expression-operators.mjs';
 import { primitive, roots, validPath } from './expression-values.mjs';
 import { typeIndex } from './trace-types.mjs';
 import type { Operation, Rule, Spec } from './model.mjs';
@@ -38,9 +38,9 @@ export function readAnalysis(ir: Spec, operations: ReadonlyMap<string, Operation
         addPath(selector, owner);
         return checkPath(rule, path, mode, selector, outcome, guards, owner);
       },
-      validState(name) {
+      validState(name, event, _temporal, op) {
         const protocol = protocolOfState(name);
-        addPath('state.' + protocol, rule.owner);
+        addPath(stateReadPath(op, name), op === 'inStateAtEntry' ? event ?? rule.owner : rule.owner);
         if (!protocols.has(protocol)) return false;
         let members = states.get(protocol);
         if (!members) states.set(protocol, members = new Set(index.types.get(protocol)?.members ?? []));
@@ -92,7 +92,7 @@ export function syntacticPaths(expression: unknown) {
       const value = ownValue(object, op);
       if (validPath(value)) {
         if (op === 'path' && roots.has(value.split('.', 1)[0])) paths.add(value);
-        if (stateOps.has(op) && value.includes('.')) paths.add('state.' + protocolOfState(value));
+        if (stateOps.has(op) && value.includes('.')) paths.add(stateReadPath(op, value));
         if (historyOps.has(op)) {
           if (op !== 'new') paths.add('old.' + value);
           if (op !== 'old') paths.add('new.' + value);

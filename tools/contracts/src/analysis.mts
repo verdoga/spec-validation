@@ -5,6 +5,7 @@ import { analyzeCheckedCondition, conditionGroupIssue, conditionPaths, validateC
 import { useInspectionSchema } from './expression-check-dag.mjs';
 import { conditionOrigin } from './condition-origin.mjs';
 import { prepareCondition } from './expression-run.mjs';
+import { stateReadPath } from './expression-operators.mjs';
 import { predicate } from './coverage.mjs';
 import { typeIndex } from './trace-types.mjs';
 import { componentsOf, reachable, strongComponents } from './termination.mjs';
@@ -288,11 +289,11 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       return true;
     });
   }
-  function checkScope(r: Rule, type: string, code: string, owner = r.owner, defer = report) {
+  function checkScope(r: Rule, type: string, code: string, owner = r.owner, defer = report, expressionPath?: string) {
     if (typeof type === 'string' && receivers.get(owner)?.args[0] === type) return true;
     const inputs = ops.get(owner)?.parameters.filter(p => p.type === type) ?? [];
     if (inputs.length === 1 && !inputs[0].optional) return true;
-    defer(r, code, 'Нужен получатель или один обязательный параметр типа ' + type);
+    defer(r, code, 'Нужен получатель или один обязательный параметр типа ' + type, 'error', { expressionPath });
     return false;
   }
   const put = (g: MultiDirectedGraph, id: string, kind: string, attrs: Attributes = {}) =>
@@ -506,17 +507,17 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   function inspectCondition(r: Rule, expr: unknown, policy = false) {
     const events = new Set<string>(), pathOwners = new Map<string, Set<string>>();
     const checkedScopes = new Map<string, Set<string>>();
-    function requireStateKey(owner: string, name: string, defer: ReportRule) {
+    const pending: Parameters<ReportRule>[] = [];
+    const defer: ReportRule = (...args) => { pending.push(args); };
+    function requireStateKey(owner: string, name: string, entryPath?: string) {
       const definition = protocols.get(name)?.rule;
-      if (!receivers.has(owner) || definition?.args[2]?.instances !== true) return;
+      if (definition?.args[2]?.instances !== true || entryPath === undefined && !receivers.has(owner)) return;
       if (!checkedScopes.has(owner)) checkedScopes.set(owner, new Set());
       const checked = checkedScopes.get(owner)!;
       if (checked.has(name)) return;
       checked.add(name);
-      checkScope(r, definition.args[1], 'protocol.scope', owner, defer);
+      checkScope(r, definition.args[1], entryPath === undefined ? 'protocol.scope' : 'condition.path', owner, defer, entryPath);
     }
-    const pending: Parameters<ReportRule>[] = [];
-    const defer: ReportRule = (...args) => { pending.push(args); };
     const options: ExpressionOptions = useInspectionSchema({
       valueOnly: !!r.subject,
       variantPath: true,
@@ -527,15 +528,25 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
           pathOwners.get(path)!.add(event);
           const [root, ...parts] = (selector ?? path).split('.');
           if (root === 'state' || root === 'old' || root === 'new') {
-            requireStateKey(event, parts.join('.'), defer);
+            requireStateKey(event, parts.join('.'));
           }
         }
         return checkPath(r, path, mode, selector, outcome, guards, event, expressionPath, defer);
       },
-      validState(name, event, temporal) {
+      validState(name, event, temporal, op, expressionPath) {
         const protocol = parent(name);
         const valid = protocols.get(protocol)?.graph.hasNode(name);
-        if (valid && (event || !temporal)) requireStateKey(event ?? r.owner, protocol, defer);
+        if (valid && (event || !temporal)) {
+          const owner = event ?? r.owner;
+          if (op === 'inStateAtEntry') {
+            requireStateKey(owner, protocol, expressionPath);
+            const path = stateReadPath(op, name);
+            if (!pathOwners.has(path)) pathOwners.set(path, new Set());
+            pathOwners.get(path)!.add(owner);
+          } else {
+            requireStateKey(owner, protocol);
+          }
+        }
         return valid;
       },
       validEvent(name) {

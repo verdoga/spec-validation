@@ -1,5 +1,6 @@
 import { receiverKey } from './receiver.mjs';
 import { prepareCondition, type ConditionEvaluation } from './expression-run.mjs';
+import { stateOps } from './expression-operators.mjs';
 import { budget, primitive, read, record, unknown } from './expression-values.mjs';
 import { fixtureType } from './fixture-values.mjs';
 import { sameSnapshot, type EvaluationContext } from './expression-time.mjs';
@@ -472,7 +473,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
 
 export const statePath = (op: string, arg: unknown) => {
   if (typeof arg !== 'string') return;
-  if (op === 'inState' || op === 'entered' || op === 'exited') return protocolOf(arg);
+  if (stateOps.has(op)) return protocolOf(arg);
   if (op === 'path') return /^(?:state|old|new)\.(.+)$/.exec(arg)?.[1];
   if (op === 'old' || op === 'new' || op === 'changed' || op === 'unchanged') return arg;
 };

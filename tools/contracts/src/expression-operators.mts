@@ -26,7 +26,9 @@ interface Parsed {
   names?: string[];
 }
 
-export const stateOps = new Set(['inState', 'entered', 'exited']);
+export const stateOps = new Set(['inState', 'inStateAtEntry', 'entered', 'exited']);
+export const stateReadPath = (op: string, member: string) =>
+  (op === 'inStateAtEntry' ? 'old.' : 'state.') + member.slice(0, member.lastIndexOf('.'));
 export const historyOps = new Set(['old', 'new', 'changed', 'unchanged']);
 export const temporalOps = new Set(['always', 'eventually', 'next', 'until']);
 export const orderOps = new Set(['before', 'after', 'within', 'beforeEach', 'afterEach', 'withinEach']);

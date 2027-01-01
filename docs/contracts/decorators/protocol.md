@@ -70,8 +70,8 @@ op refresh(): void | Blocked;
 задайте `@protocol(Phase.Idle, Id, {instances: true, terminal: [Phase.Done]})`.
 Операции с таким переходом нужен получатель типа `Id` либо ровно один
 обязательный параметр этого типа. Значение ключа выбирает экземпляр
-в `state`, `old`, `new`, `inState`, `entered` и `exited`. Новый ключ
-начинает с `Phase.Idle`.
+в `state`, `old`, `new`, `inState`, `inStateAtEntry`, `entered`
+и `exited`. Новый ключ начинает с `Phase.Idle`.
 [Пример в Gherkin](../gherkin/snapshots.md) чередует вызовы по двум ключам.
 
 Условия — структурированные данные [языка выражений](../conditions/README.md).
@@ -109,5 +109,39 @@ op validate(): void;
 типу скаляра, например непустой строкой для `DocumentId`. Два ключа могут
 иметь одинаковые данные снимка и независимые состояния. Для протокола
 без `instances: true` продолжает действовать общее состояние.
+
+## Чтение состояния при входе
+
+Обозначьте проверку чужого протокола через `inStateAtEntry`.
+
+```typespec
+import "@spec-validation/contracts";
+using Spec;
+
+namespace Archive {
+  @protocol(Phase.Open, string, {terminal: [Phase.Closed]})
+  enum Phase { Open, Closed }
+
+  @transition(Phase.Open, Phase.Closed, void)
+  op close(): void;
+}
+
+namespace Report {
+  @requires(#{inStateAtEntry: "Archive.Phase.Open"})
+  op preview(): void;
+}
+```
+
+После `Archive.close` вызов `Report.preview` даёт `PRECONDITION_FAILED`.
+Обязательство `preview` ограничено проверкой начального состояния.
+Полноту переходов анализатор проверяет по объявленным переходам, разрешениям
+исходов и обычным предусловиям `inState`. Операция, которая сама выполняет
+переход, может одновременно читать состояние другого протокола при входе.
+
+Предикат читает состояние из `old`. Это справедливо и в постусловии,
+где обычный `inState` читает состояние после вызова. Для протокола с
+`instances: true` экземпляр выбирает [получатель](#получатель-операции)
+того же типа либо единственный обязательный параметр типа ключа.
+При отсутствии значения ключа результат проверки в трассе неопределён.
 
 [Каталог декораторов](README.md)

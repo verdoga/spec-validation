@@ -70,6 +70,7 @@ export function state(op: string, member: string, ctx: EvaluationContext, get = 
     return unavailable(value) ? unknown : value === target || value === member;
   };
   if (op === 'inState') return matches('state');
+  if (op === 'inStateAtEntry') return matches('old');
   const was = matches('old'), now = matches('new');
   return op === 'entered' ? and(negate(was), now) : and(was, negate(now));
 }

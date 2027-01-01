@@ -41,7 +41,7 @@ op book(input: Plan): Window;
 наличие, используйте `exists` в инварианте модели. Для условий, зависящих
 от вызова, подходят [декораторы операций](protocol.md).
 Инвариант значения проверяется без снимков состояния и трассы. Операторы
-`inState`, `entered`, `exited`, `old`, `new`, `changed`, `unchanged` и
+`inState`, `inStateAtEntry`, `entered`, `exited`, `old`, `new`, `changed`, `unchanged` и
 [операторы времени](../conditions/temporal.md) в таком инварианте дают
 `condition.path` ещё при статической проверке.
 

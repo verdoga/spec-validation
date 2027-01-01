@@ -4,7 +4,7 @@ import {
 } from './expression-values.mjs';
 import { conditionMeasurement, currentLimits } from './compute-limits.mjs';
 import {
-  allowed, bindingNames, checkSignature, historyOps, operands, operation, orderOps, stateOps, temporalOps,
+  allowed, bindingNames, checkSignature, historyOps, operands, operation, orderOps, stateOps, stateReadPath, temporalOps,
 } from './expression-operators.mjs';
 import {
   array, branchResult, common, dynamic, equality, refineElement, selectedType, selectValue, typeBranches, typeResolver,
@@ -384,9 +384,11 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       if (!validPath(value) || !value.includes('.')) return invalid();
       if (options.validState) {
         observeSchema?.();
-        if (!options.validState(value, scope.event, scope.position !== undefined)) return fail('Неизвестное состояние ' + value, 'condition.path');
+        if (!options.validState(value, scope.event, scope.position !== undefined, op, path)) {
+          return fail('Неизвестное состояние ' + value, 'condition.path');
+        }
       }
-      if (!scope.inactive) collectPath('state.' + value.slice(0, value.lastIndexOf('.')));
+      if (!scope.inactive) collectPath(stateReadPath(op, value));
       return fresh({ type: 'boolean' });
     }
     if (historyOps.has(op)) {

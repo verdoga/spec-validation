@@ -1,6 +1,7 @@
 import { currentLimits, recordOutcome } from './compute-limits.mjs';
 import { prepareCondition } from './expression-run.mjs';
 import { validateCondition } from './expression-check.mjs';
+import { stateOps } from './expression-operators.mjs';
 import { visitOperators } from './exploration-values.mjs';
 import { boundedOutcomeTypeTests, checkOutcomeConditions, initialOutcomeConditionWork, resultBooleans } from './outcome-conditions.mjs';
 import { outcomePolicy, requiredStates } from './transition-outcomes.mjs';
@@ -167,9 +168,12 @@ function prepare(operation: Operation, rules: Rule[], catalog: Map<string, Proto
       if (['new', 'inState', 'entered', 'exited', 'changed', 'unchanged'].includes(operator) ||
           operator === 'path' && typeof arg === 'string' && /^(?:state|new)(?:\.|$)/.test(arg)) readsAfter = true;
       const name = statePath(operator, arg);
-      if (name !== undefined && catalog.has(name)) {
-        if (!addProtocol(name, false)) invalidState = true;
-      } else if (operator === 'inState' || operator === 'entered' || operator === 'exited') invalidState = true;
+      const declaration = name === undefined ? undefined : catalog.get(name);
+      if (name !== undefined && declaration) {
+        if (!addProtocol(name, false) || operator === 'inStateAtEntry' && typeof arg === 'string' && !declaration.known.has(arg)) {
+          invalidState = true;
+        }
+      } else if (stateOps.has(operator)) invalidState = true;
       else if (name !== undefined && namespaces.has(name) ||
           catalog.size && operator === 'path' && typeof arg === 'string' && ['old', 'new', 'state'].includes(arg)) {
         plan.incompleteStateView.add(rule);

@@ -1,7 +1,7 @@
 import { inherits } from './ancestry.mjs';
 import { predicate } from './coverage.mjs';
 import { isNumeric } from './exact.mjs';
-import { operation } from './expression-operators.mjs';
+import { operation, stateOps } from './expression-operators.mjs';
 import { evaluateCheckedCondition } from './expression-run.mjs';
 import { budget, primitive, record, unknown, type Primitive } from './expression-values.mjs';
 import { solveOutcomeClauses, type AtomRestriction, type Clause, type Formula, type SolverAnswer, type Spend } from './outcome-solver.mjs';
@@ -295,8 +295,8 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
       if (op === 'literal') return primitive(value) ? constant(value) : unavailable;
       if (op === 'path' && typeof value === 'string') return path(value);
       if ((op === 'old' || op === 'new') && typeof value === 'string') return path(`${op}.${value}`);
-      if (['inState', 'entered', 'exited'].includes(op) && typeof value === 'string' &&
-          value.slice(0, value.lastIndexOf('.')) === protocol) {
+      if (stateOps.has(op) && typeof value === 'string' && value.slice(0, value.lastIndexOf('.')) === protocol) {
+        if (op === 'inStateAtEntry') return constant(value === from);
         if (op === 'inState') return constant(value === (post ? to : from));
         if (op === 'entered' && from === value || op === 'exited' && from !== value) return constant(false);
         if (post) return constant(op === 'entered' ? to === value : to !== value);

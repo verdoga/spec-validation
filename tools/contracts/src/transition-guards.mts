@@ -40,7 +40,9 @@ function inspect(expr: unknown, protocol: string, plan: Plan, self = false): boo
     plan.names.add(value.slice(4));
     return true;
   }
-  if (op === 'inState') return typeof value === 'string' && value.slice(0, value.lastIndexOf('.')) === protocol;
+  if (op === 'inState' || op === 'inStateAtEntry') {
+    return typeof value === 'string' && value.slice(0, value.lastIndexOf('.')) === protocol;
+  }
   if (op === 'old') return value === protocol;
   if (op === 'literal') return primitive(value) && inspect(value, protocol, plan, self);
   if (!supported.has(op)) return false;
