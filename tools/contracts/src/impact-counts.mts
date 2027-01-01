@@ -132,6 +132,7 @@ export function impactCounts(roots: Vertex[], directRoot: (node: Vertex) => Node
   for (const row of rows) {
     row.indirect = row.operations - row.direct;
     row.paths = row.operations;
+    // У каждого правила потока одна цепочка с любым числом вариантов.
     row.chains = row.flows;
   }
   return rows;

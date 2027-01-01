@@ -36,7 +36,7 @@ function append<T>(map: Map<string, T[]>, key: string, item: T) {
 // сами по себе не переносят изменения от одного потребителя к другому.
 function dependencies(ir: Spec, graphs: Graphs, transfers?: Map<string, Transfer[]>) {
   const edges: Dependency[] = [], names = new Set<string>(), defaults = new Set<string>();
-  const flows = new Map<string, ImpactFlow>();
+  const flows = new Map<string, ImpactFlow[]>();
   const link = (source: string | undefined, target: string | undefined, graph: Dependency['graph'], kind: string,
       rule?: string, reverse = false) => {
     if (!source || !target || source === target) return;
@@ -126,15 +126,21 @@ function dependencies(ir: Spec, graphs: Graphs, transfers?: Map<string, Transfer
   });
   graphs.data.forEachEdge((_, attr, from, to) => {
     const {kind, rule, owner} = attr;
-    link(from, to, "data", kind, rule);
     if (kind === "flow" || kind === "derive" || parentFlow(kind)) {
+      // Варианты одного @flow различаются входящими рёбрами produces,
+      // а между местами вызова проходят по одному маршруту.
+      if (!flows.has(rule)) {
+        link(from, to, "data", kind, rule);
+        link(from, rule, "data", kind, rule);
+        link(rule, attr.target, "data", "supplies", rule);
+      }
       // Рёбра inputFlow и returnFlow задают свои концы цепочки в атрибутах.
       const details = attr as Omit<ImpactFlow, 'fromSite' | 'toSite' | 'producer' | 'consumer' | 'observations'>;
-      if (transfers) flows.set(rule, {fromSite:from, toSite:to, producer:graphs.data.getNodeAttribute(from, "operation"),
-        consumer:graphs.data.getNodeAttribute(to, "operation"), ...details, observations:transfers.get(rule) ?? []});
-      link(from, rule, "data", kind, rule);
-      link(rule, attr.target, "data", "supplies", rule);
+      if (transfers) append(flows, rule, {fromSite:from, toSite:to, producer:graphs.data.getNodeAttribute(from, "operation"),
+        consumer:graphs.data.getNodeAttribute(to, "operation"), ...details, observations:[]});
+      return;
     }
+    link(from, to, "data", kind, rule);
     if (kind === "operand") {
       const base = from.slice(owner.length+2);
       if (base.startsWith("parameters.")) {
@@ -146,6 +152,18 @@ function dependencies(ir: Spec, graphs: Graphs, transfers?: Map<string, Transfer
       } else link(owner, from, "data", "value", rule);
     }
   });
+  for (const [rule, observed] of transfers ?? []) {
+    const variants = flows.get(rule);
+    if (!variants) continue;
+    if (variants.length === 1) {
+      variants[0].observations = observed;
+      continue;
+    }
+    const byResult = new Map(variants.map(flow => [flow.result, flow]));
+    for (const transfer of observed) {
+      if (transfer.result !== undefined) byResult.get(transfer.result)?.observations.push(transfer);
+    }
+  }
   return {edges, names, defaults, flows};
 }
 
@@ -247,12 +265,14 @@ export function analyzeImpact(ir: Spec, {graphs, targets, scenarios = []}: Impac
     condition:timingPolicy(rule.kind) ? rule.args[0] : predicate(rule),
     ...(rule.kind === "transition" && {from:rule.args[0], to:rule.args[1], outcome:rule.args[2]}),
     ...(rule.kind === "call" && rule.args[2]?.on !== undefined && {on:rule.args[2].on}),
+    ...(rule.kind === "flow" && typeof rule.args[1] === "string" && (flows.get(rule.id)?.length ?? 0) > 1 &&
+      {resultGroup:rule.args[1]}),
     evidence:evidence.get(rule.id) ?? [],
   }));
   const calls = (ops: string[]) => Object.fromEntries(ops.map(op => [op, invocations.get(op) ?? []]));
   const operations = ir.operations.map(op => op.id);
   const index = impactWalker({operations, rules, invocations:calls(operations),
-    flows:[...flows.values()], dependencies:edges});
+    flows:[...flows.values()].flat(), dependencies:edges});
   const limit = (targets ? 64 : 16) * 1024 * 1024;
   let size = 0;
   for (let i = 0; i < rows.length; i++) {
@@ -289,7 +309,7 @@ export function analyzeImpact(ir: Spec, {graphs, targets, scenarios = []}: Impac
       : {mode:"detailed", results:rows.map(row => index.details(row.target, row.key))}),
     operations:used.operations, scenarios:used.scenarios, invocations:calls(used.operations),
     rules:selectedRules,
-    flows:used.rules.filter(id => flows.has(id)).map(id => flows.get(id)!), diagnostics };
+    flows:used.rules.flatMap(id => flows.get(id) ?? []), diagnostics };
 }
 
 /** Восстанавливает подробную строку в том числе из сохранённого компактного отчёта. */

@@ -37,10 +37,21 @@ export interface DirectRoot {
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) + 1;
 const names = (rows: Entry[]) => rows.map(row => row.id);
 
-function chain(flow: ImpactFlow): Chain {
-  return {rule:flow.rule, producer:flow.producer, origin:flow.origin,
-    sites:[flow.fromSite, flow.toSite], via:flow.via, parameter:flow.target,
-    consumer:flow.consumer, caller:flow.owner, observations:flow.observations.map(t => t.scenario)};
+function chain(flows: ImpactFlow[], resultGroup?: string): Chain {
+  const [first] = flows;
+  const route = {rule:first.rule, producer:first.producer,
+    origin:resultGroup === undefined ? first.origin : first.producer + "::result:" + resultGroup,
+    sites:[first.fromSite, first.toSite] as [string, string], via:first.via,
+    parameter:first.target, consumer:first.consumer, caller:first.owner};
+  if (flows.length === 1) return {...route, observations:first.observations.map(t => t.scenario)};
+  // Несколько рёбер одного правила возникают у @flow с вариантами результата.
+  const scenarios = new Set<string>();
+  const variants = flows.map(flow => ({origin:flow.origin, result:flow.result!,
+    observations:flow.observations.map(({scenario}) => {
+      scenarios.add(scenario);
+      return scenario;
+    })}));
+  return {...route, observations:[...scenarios], variants};
 }
 
 function stepsTo(path: Path | null) {
@@ -92,11 +103,16 @@ export function impactWalker({operations, rules, flows, invocations, dependencie
     node.bytes = 3 * bytes(id) + 32;
     if (Object.hasOwn(invocations, id)) observe(node, new Set(invocations[id].map(item => item.scenario)));
   }
-  const transfers = new Map(flows.map(flow => [flow.rule, chain(flow)]));
+  const transfers = new Map<string, ImpactFlow[]>();
+  for (const flow of flows) {
+    const variants = transfers.get(flow.rule);
+    if (variants) variants.push(flow);
+    else transfers.set(flow.rule, [flow]);
+  }
   for (const rule of rules) {
     const {id, owner} = rule;
     const condition = rule.condition !== undefined, transition = rule.kind === "transition";
-    const flow = transfers.get(id);
+    const variants = transfers.get(id), flow = variants && chain(variants, rule.resultGroup);
     const size = bytes(id) * (1 + Number(condition) + Number(transition) + Number(!!flow)) + (flow ? bytes(flow) : 0);
     const item = {id, condition, transition, flow, seen:0, bytes:size};
     const node = vertex(id), parent = vertex(owner);

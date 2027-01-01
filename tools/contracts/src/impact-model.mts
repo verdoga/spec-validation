@@ -61,6 +61,7 @@ export interface Chain {
   consumer: string;
   caller: string;
   observations: string[];
+  variants?: { origin: string; result: string; observations: string[] }[];
 }
 
 export interface ImpactDetail {
@@ -90,6 +91,7 @@ export interface ImpactRule extends Omit<Rule, 'args' | 'subject'> {
   from?: string;
   to?: string;
   outcome?: string;
+  resultGroup?: string;
   on?: string | boolean;
   evidence: string[];
 }

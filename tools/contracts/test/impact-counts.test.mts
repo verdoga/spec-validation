@@ -45,8 +45,8 @@ function model() {
 
 // Для сравнения строим каждую строку полным обходом в ширину со всеми путями.
 // Состав отчёта сравниваем до раскрытия, которое само изменяет метки обхода.
-function compare(keys: string[], warm: string[] = []) {
-  const data = model(), bfs = impactWalker(data), index = impactWalker(data);
+function compare(keys: string[], warm: string[] = [], data = model()) {
+  const bfs = impactWalker(data), index = impactWalker(data);
   for (const key of warm) assert.deepEqual(index.walk(key).counts, lengths(bfs.details(key)));
   const actual = index.batch(keys);
   const expected = keys.map(key => bfs.details(key));
@@ -85,9 +85,34 @@ test("правило на ребре и изолированное правил�
   const {expected:[edge, root], saved} = compare(["single", "isolated"]);
   assert.deepEqual(edge.rules, ["transfer"]);
   assert.deepEqual(edge.chains[0].observations, ["shared"]);
+  assert.equal(edge.chains[0].variants, undefined);
   assert.deepEqual(root.conditions, ["isolated"]);
   assert.deepEqual(saved.operations, []);
   assert.deepEqual(saved.scenarios, []);
+});
+
+test("пакет считает одну цепочку на правило и сохраняет наблюдения вариантов при раскрытии JSON", () => {
+  const data = model();
+  const route = { rule: "transfer", fromSite: "hidden#read", toSite: "hidden#write",
+    producer: "log", owner: "hidden", consumer: "display", target: "display::parameters.value" };
+  const rules = data.rules.map(rule => rule.id === route.rule ? {...rule, kind: "flow", resultGroup: "Failed"} : rule);
+  const flows = [
+    { ...route, origin: "log::result:Busy", result: "Busy", observations: [{ scenario: "shared" }] },
+    { ...route, origin: "log::result:Denied", result: "Denied", observations: [{ scenario: "shared" }] },
+  ];
+  const {expected:[edge], saved} = compare(["single", "P.No", "both"], [], {...data, rules, flows});
+  assert.deepEqual(edge.rules, [route.rule]);
+  assert.deepEqual(edge.flows, [route.rule]);
+  assert.deepEqual(edge.chains, [{ rule: route.rule, producer: route.producer, caller: route.owner,
+    consumer: route.consumer, sites: [route.fromSite, route.toSite], parameter: route.target, via: undefined,
+    origin: "log::result:Failed", observations: ["shared"],
+    variants: [
+      { origin: "log::result:Busy", result: "Busy", observations: ["shared"] },
+      { origin: "log::result:Denied", result: "Denied", observations: ["shared"] },
+    ],
+  }]);
+  assert.equal(saved.rules.length, new Set(saved.rules.map(rule => rule.id)).size);
+  assert.equal(saved.flows.length, 2);
 });
 
 test("поля общего типа используют готовую сводку, незнакомая цепочка с циклом завершается", t => {

@@ -33,11 +33,16 @@ function* impactLines(results: ImpactReport["results"], mode?: string) {
       }
     }
     if (!("chains" in row)) continue;
-    for (let i=0; i<row.chains.length && total+i<limit; i++) {
-      const c = row.chains[i];
-      yield "    "+c.caller+" — "+c.origin+" → "+c.parameter+" ("+c.observations.length+" наблюдений)";
+    for (const c of row.chains) {
+      if (total < limit) {
+        const origins = c.variants ?? [c];
+        for (let i=0; i<origins.length && total+i<limit; i++) {
+          const {origin, observations} = origins[i];
+          yield "    "+c.caller+" — "+origin+" → "+c.parameter+" ("+observations.length+" наблюдений)";
+        }
+      }
+      total += c.variants?.length ?? 1;
     }
-    total += row.chains.length;
   }
   if (total > limit) yield "  Ещё строк "+(total-limit)+", полный отчёт — --format json";
   if (mode === "compact") yield "  Общий граф доступен в JSON. Для отдельной цели используйте --target.";

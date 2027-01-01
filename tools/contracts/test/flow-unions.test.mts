@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+import { analyzeImpact, analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+import { analysisDetailLines } from '../src/analysis-detail-lines.mjs';
 import { analyzeDataFlow } from '../src/dataflow.mjs';
 
 async function fixture(t: TestContext, declarations: string) {
@@ -49,7 +50,7 @@ test('один @flow связывает два отказа и подтверж�
     op send(): void;`);
   const ir = await compileSpec({ root, entries: ['main.tsp'] });
   assert.deepEqual(ir.diagnostics, []);
-  const { data, diagnostics } = analyzeSpec(ir);
+  const analysis = analyzeSpec(ir), { data, diagnostics } = analysis;
   assert.deepEqual(diagnostics, []);
   const flow = ir.rules.find(rule => rule.kind === 'flow')!;
   const edges = data.filterEdges((_, attrs) => attrs.kind === 'flow').map(id => data.getEdgeAttributes(id));
@@ -76,6 +77,28 @@ test('один @flow связывает два отказа и подтверж�
     assert.equal(audit.results.linked, 2);
     assert.equal(audit.inputs.linked, 1);
     assert.equal(audit.transfers.linked, 1);
+
+    const options = { targets: [flow.id], scenarios: [scenario] };
+    const impact = analyzeImpact(ir, { ...options, graphs: { structural: ir.structural, ...analysis, scenarios: graph } });
+    assert.equal(impact.mode, 'detailed');
+    assert.deepEqual(analyzeImpact(ir, options), impact);
+    assert.deepEqual(impact.flows.map(f => [f.rule, f.result, f.observations.map(t => [t.result, t.from, t.to])]),
+      edges.map(({ result }) => [flow.id, result, result === 'Mail.' + type
+        ? [[result, scenario.id + '/r', scenario.id + '/w']] : []]));
+    const [row] = impact.results;
+    assert.deepEqual(row.flows, [flow.id]);
+    assert.equal(row.rules.filter(id => id === flow.id).length, 1);
+    assert.equal(row.chains.length, 1);
+    assert.equal(row.chains[0].origin, 'Mail.read::result:' + flow.args[1]);
+    assert.deepEqual(row.chains[0].observations, [scenario.id]);
+    assert.deepEqual(row.chains[0].variants, edges.map(({ origin, result }) => ({
+      origin, result, observations: result === 'Mail.' + type ? [scenario.id] : [],
+    })));
+    const lines = [...analysisDetailLines({ stage: 'impact', impact }, 'impact')];
+    for (const { origin, result } of edges) {
+      const count = Number(result === 'Mail.' + type);
+      assert.ok(lines.some(line => line.includes(origin) && line.endsWith(`(${count} наблюдений)`)));
+    }
   }
   run(ir, body('Busy', '$m.label'), 'FLOW_ORIGIN');
   run(ir, body('Busy', '$m.label', 'Mail.Ready'), 'FLOW_ORIGIN');
@@ -114,7 +137,16 @@ test('в повторных вызовах группа сохраняет но�
     When I call Mail.write(name=${argument}) as x at p.Mail.Site.write
     And I call Mail.write(name=${second}) as y at p.Mail.Site.write
     Then p is void`;
-  assert.deepEqual(run(ir, body('busy', '$a')).hits.flows, [flow.id, flow.id]);
+  const scenario = run(ir, body('busy', '$a'));
+  assert.deepEqual(scenario.hits.flows, [flow.id, flow.id]);
+  const impact = analyzeImpact(ir, { targets: [flow.id], scenarios: [scenario] });
+  assert.equal(impact.mode, 'detailed');
+  const [chain] = impact.results[0].chains;
+  assert.equal(chain.origin, 'Mail.read::result:Mail.Failed');
+  assert.deepEqual(chain.observations, [scenario.id]);
+  assert.deepEqual(chain.variants, ['"busy"', '"denied"'].map(result => ({
+    origin: 'Mail.read::result:' + result, result, observations: [scenario.id],
+  })));
   assert.deepEqual(run(ir, body('ok', '$a')).hits.flows, [flow.id]);
   run(ir, body('busy', '$b', '$a'), 'FLOW_ORIGIN');
   run(ir, body('ok', '$b'), 'FLOW_ORIGIN');
