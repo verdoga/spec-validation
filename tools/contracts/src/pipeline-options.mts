@@ -6,6 +6,7 @@ import { metrics as coverageMetrics, type Thresholds } from "./coverage.mjs";
 import { analysisStages, graphPlan, isGraphStage, type AnalysisStage } from "./stages.mjs";
 import { normalizeFocus, type AnalysisFocus } from "./analysis-focus.mjs";
 import { defaultLimits, normalizeLimits, type ComputeLimits } from "./compute-limits.mjs";
+import { copyFixtureOptions, type FixtureOptions } from "./named-fixtures.mjs";
 
 import { focusArguments, focusSelectors, InputError, validationMode, type SkipPlan } from "./skip-plan.mjs";
 export { InputError };
@@ -23,7 +24,7 @@ export interface CacheOptions {
 export type ValidationThresholds = Thresholds & Partial<Record<"sensitivity" | "mutations" | "boundaries", number>>;
 
 /** Аргументы API и CLI до проверки имён этапов, метрик, мутаций и фаз. */
-export interface ValidationOptions extends CacheOptions, AnalysisFocus {
+export interface ValidationOptions extends CacheOptions, AnalysisFocus, FixtureOptions {
   root?: string;
   entries?: readonly string[];
   features?: readonly string[];
@@ -54,7 +55,7 @@ interface AnalysisSettings {
   limits?: ComputeLimits;
 }
 
-export interface ProjectOptions extends ProjectFiles, AnalysisSettings, Pick<CacheOptions, "prepare" | "prepared"> {
+export interface ProjectOptions extends ProjectFiles, AnalysisSettings, FixtureOptions, Pick<CacheOptions, "prepare" | "prepared"> {
   stage: AnalysisStage;
   skip: SkipPlan;
   strong: boolean;
@@ -78,7 +79,7 @@ const cacheFlags = {prepare:"--prepare", prepared:"--prepared", clearCache:"--cl
 const cacheModes = Object.keys(cacheFlags) as (keyof CacheOptions)[];
 const known = new Set<string>(["root", "entries", "features", "stage", "skip", "thresholds", "graphs", "mutationKinds",
   "mutationBudget", "targets", "depth", "explorationBudget", "strong", "specOnly", "requireFormalization", "timeouts",
-  "limits", ...focusSelectors, ...cacheModes] satisfies (keyof ValidationOptions)[]);
+  "limits", "fixtureRoot", "fixtures", ...focusSelectors, ...cacheModes] satisfies (keyof ValidationOptions)[]);
 
 /** Фиксируем все собственные параметры до выбора режима, включая неперечислимые поля. */
 export function copyValidationOptions(options: ValidationOptions): ValidationOptions {
@@ -89,12 +90,13 @@ export function copyValidationOptions(options: ValidationOptions): ValidationOpt
   for (const name of known) if (name in options && !Object.hasOwn(fields, name)) {
     throw new InputError("Задайте параметр " + name + " собственным полем объекта");
   }
-  return Object.fromEntries(Reflect.ownKeys(fields).map(name => {
+  const copy: ValidationOptions = Object.fromEntries(Reflect.ownKeys(fields).map(name => {
     if (typeof name !== "string" || !known.has(name)) throw new InputError("Неизвестный параметр " + String(name));
     const field = fields[name];
     if (!Object.hasOwn(field, "value")) throw new InputError("Задайте значение параметра " + name + " полем данных");
     return [name, field.value];
   }));
+  return {...copy, ...copyFixtureOptions(copy)};
 }
 
 /** Проверяем исходные значения до передачи в поток, где prototype и дескрипторы исчезнут. */
@@ -284,7 +286,8 @@ export async function input(options: ValidationOptions): Promise<ProjectOptions 
   }
   return {root: project, stage: analysis.id, strong, thresholds, skip, ...cache, ...settings,
     graphs: stage === "graphs" || isGraphStage(stage) || graphs,
-    entries: tsp, features: scenarios, targets, depth, explorationBudget, specOnly: options.specOnly,
+    entries: tsp, features: scenarios, fixtures: options.fixtures, fixtureRoot: options.fixtureRoot,
+    targets, depth, explorationBudget, specOnly: options.specOnly,
     requireFormalization,
     mutations: strong ? {budget: Number.MAX_SAFE_INTEGER} : {kinds, budget}};
 }

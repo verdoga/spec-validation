@@ -7,8 +7,9 @@ import { explicitType, fixtureType, isOpaque, opaqueValue, sameFixtureTypes, typ
 import { projectOrigin, type Origin } from './trace-origin.mjs';
 import type { Constraints, Parameter, Spec, SpecType } from './model.mjs';
 
-type Decoded = { value: FixtureValue; ambiguity?: string; error?: never; reason?: never; resource?: never };
-type Rejected = { error: string; reason?: 'type-limit' | 'pattern-limit'; resource?: 'normalization-work' | 'normalization-depth' |
+interface Ambiguity { message: string; path: string }
+type Decoded = { value: FixtureValue; ambiguity?: Ambiguity; error?: never; reason?: never; resource?: never };
+type Rejected = { error: string; path: string; reason?: 'type-limit' | 'pattern-limit'; resource?: 'normalization-work' | 'normalization-depth' |
   'pattern-test'; value?: never; ambiguity?: never };
 type Check = Decoded | Rejected;
 export type NormalizationMemo = Map<string, Map<unknown, Check>>;
@@ -119,7 +120,7 @@ function constraints(value: FixtureValue, spec: Constraints, path: string, patte
         patterns.set(spec.pattern, test);
       }
       const match = test(value);
-      if (match === undefined) throw new PatternLimit(path + ' превышен лимит проверки @pattern');
+      if (match === undefined) throw new PatternLimit(path);
       if (!match) return path + ' нарушает pattern=' + spec.pattern;
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
@@ -128,7 +129,9 @@ function constraints(value: FixtureValue, spec: Constraints, path: string, patte
   }
 }
 
-class PatternLimit extends Error {}
+class PatternLimit extends Error {
+  constructor(readonly path: string) { super(path + ' превышен лимит проверки @pattern'); }
+}
 
 export function typeIndex(ir: Pick<Spec, 'types'>) {
   const patterns = new Map<string, PatternTest>();
@@ -255,17 +258,19 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   function normalize(input: unknown, type: string, limit: Constraints = {}, path = '$', depth = 0,
       memo: NormalizationMemo = new Map()): Normalized {
     let remaining: number = normalizationCaps.work;
-    const exhausted: Rejected = { error: path + ' превышен бюджет проверки фикстуры', reason: 'type-limit', resource: 'normalization-work' };
+    const exhausted: Rejected = { error: path + ' превышен бюджет проверки фикстуры', path,
+      reason: 'type-limit', resource: 'normalization-work' };
     function check(raw: unknown, type: string, spec: Constraints | null | undefined, at: string, level: number): Check {
       if (--remaining < 0) return exhausted;
-      if (level > normalizationCaps.depth) return { error: at + ' слишком глубокий тип', reason: 'type-limit', resource: 'normalization-depth' };
+      if (level > normalizationCaps.depth) return { error: at + ' слишком глубокий тип', path: at,
+        reason: 'type-limit', resource: 'normalization-depth' };
       const def = types.get(type);
       // Скаляр и его предки описывают одно значение. Цепочка расходует
       // бюджет работы, но не увеличивает глубину вложенности данных.
       let base = type, schema = def, ancestors: (SpecType | undefined)[] | undefined;
       while (schema?.kind === 'Scalar' && schema.base && !builtins.has(baseName(base))) {
         if (--remaining < 0) return exhausted;
-        if (ancestors && ancestors.length >= types.size) return { error: at + ' циклический базовый тип', reason: 'type-limit' };
+        if (ancestors && ancestors.length >= types.size) return { error: at + ' циклический базовый тип', path: at, reason: 'type-limit' };
         base = schema.base;
         schema = types.get(base);
         (ancestors ??= []).push(schema);
@@ -277,15 +282,15 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
       if (ancestors) for (let i = ancestors.length - 1; i >= 0; i--) {
         const ancestor = ancestors[i];
         const error = ancestor && constraints(result.value, ancestor, at, patterns);
-        if (error) return { error };
+        if (error) return { error, path: at };
       }
       const error = (spec && constraints(result.value, spec, at, patterns)) ||
         (def && constraints(result.value, def, at, patterns));
-      return error ? { error } : result;
+      return error ? { error, path: at } : result;
     }
 
     function decode(value: unknown, type: string, def: SpecType | undefined, at: string, level: number, scalar: string): Check {
-      const bad = { error: at + ' ожидает ' + type };
+      const bad = { error: at + ' ожидает ' + type, path: at };
       const name = baseName(type);
       const object = isObject(value);
       if (name === 'unknown') {
@@ -355,7 +360,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
           const same = sameFixtureTypes(match.value, candidate.value, () => --remaining >= 0, { union: true });
           if (same === undefined) return exhausted;
           if (!same || match.ambiguity || candidate.ambiguity) {
-            match = { value: match.value, ambiguity: at + ' неоднозначная фикстура ' + type };
+            match = { value: match.value, ambiguity: { message: at + ' неоднозначная фикстура ' + type, path: at } };
           }
           if (fixtureType(match.value) || fixtureType(candidate.value)) multipleModels = true;
         }
@@ -386,15 +391,19 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         // У пересечения модели и словаря остаются явные поля. Индексатор
         // задаёт тип дополнительных ключей.
         for (const prop of fields.values()) {
-          if (!prop.optional && !Object.hasOwn(value, prop.name)) return { error: 'Отсутствует ' + at + '.' + prop.name };
+          if (!prop.optional && !Object.hasOwn(value, prop.name)) {
+            const path = at + '.' + prop.name;
+            return { error: 'Отсутствует ' + path, path };
+          }
         }
         const result: FixtureObject = Object.create(null);
-        let ambiguity: string | undefined;
+        let ambiguity: Ambiguity | undefined;
         for (const key of keys) {
           if (tagged && key === '$type') continue;
           const prop = fields.get(key);
-          if (!record && !prop) return { error: 'Неизвестное поле ' + at + '.' + key };
-          const item = check(value[key], prop?.type ?? def.element!, prop, at + '.' + key, level + 1);
+          const path = at + '.' + key;
+          if (!record && !prop) return { error: 'Неизвестное поле ' + path, path };
+          const item = check(value[key], prop?.type ?? def.element!, prop, path, level + 1);
           if (item.error !== undefined) return item;
           ambiguity ??= item.ambiguity;
           result[key] = item.value;
@@ -408,10 +417,10 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
           if (--remaining < 0) return exhausted;
           const parent = types.get(id);
           const error = parent && constraints(value, parent, at, patterns);
-          if (error) return { error };
+          if (error) return { error, path: at };
         }
         const result: FixtureValue[] = [];
-        let ambiguity: string | undefined;
+        let ambiguity: Ambiguity | undefined;
         for (let i = 0; i < value.length; i++) {
           const child = check(value[i], tuple?.[i] ?? item!, null, at + '[' + i + ']', level + 1);
           if (child.error !== undefined) return child;
@@ -420,15 +429,15 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         }
         return { value: result, ambiguity };
       }
-      return { error: 'Нет проверки JSON для ' + type + ' в ' + at };
+      return { error: 'Нет проверки JSON для ' + type + ' в ' + at, path: at };
     }
     try {
       const result = check(input, type, limit, path, depth);
       if (result.error !== undefined) return result;
-      return result.ambiguity ? { error: result.ambiguity } : { value: result.value };
+      return result.ambiguity ? { error: result.ambiguity.message, path: result.ambiguity.path } : { value: result.value };
     } catch (error) {
       // Неудача движка не доказывает, что ветвь union неприменима.
-      if (error instanceof PatternLimit) return { error: error.message, reason: 'pattern-limit', resource: 'pattern-test' };
+      if (error instanceof PatternLimit) return { error: error.message, path: error.path, reason: 'pattern-limit', resource: 'pattern-test' };
       throw error;
     }
   }

@@ -5,10 +5,12 @@ import { IdGenerator, type FeatureChild, type Location, type Pickle, type Pickle
 import { contractGraph } from './contract-graph.mjs';
 import { measure, type Thresholds } from './coverage.mjs';
 import { givenValueStart, readStepType } from './gherkin-type.mjs';
+import { json, forbiddenJsonNames } from './step-json.mjs';
+import { copyFixtureOptions, fixtureNamePattern, fixtureResolver, validFixtureName, type FixtureOptions } from './named-fixtures.mjs';
 import { createSimulator } from './trace.mjs';
 import { violationTarget } from './trace-snapshots.mjs';
 import { validTiming } from './timing.mjs';
-import { validFieldPath, type FieldBinding } from './field-bindings.mjs';
+import type { FieldBinding } from './field-bindings.mjs';
 import { argumentReferences, resultReferences } from './trace-references.mjs';
 import type { Diagnostic, SourceLocation, Spec } from './model.mjs';
 import type {
@@ -20,7 +22,7 @@ interface Feature {
   scenarios: ParsedScenario[];
 }
 
-interface ScenarioOptions {
+interface ScenarioOptions extends FixtureOptions {
   root: string;
   features?: readonly string[];
   thresholds?: Thresholds;
@@ -39,6 +41,7 @@ const reference = id + '(?:\\.(?:' + id + '|[0-9]+))*';
 const argument = '(?:' + id + '::arg\\.)?' + reference;
 const givenPrefix = /^(?:a|an|значение) /u;
 const givenAlias = new RegExp(' (?:as|как) (' + id + ')$', 'u');
+const givenFixture = new RegExp(' (?:from fixture|из фикстуры) (' + fixtureNamePattern + ')$', 'u');
 const resultPrefix = new RegExp('^(' + id + ') (?:is|имеет тип) ', 'u');
 // Только фиксированные шаблоны словаря. Текст шагов в ключи не попадает.
 const patterns = new Map<string, RegExp>();
@@ -50,67 +53,6 @@ function match(str: string, regex: string) {
   }
   return pattern.exec(str);
 }
-const forbidden = new Set(['constructor', 'prototype', '__proto__']);
-
-function json(text: string, nested?: { pattern: string; bindings: FieldBinding[] }): unknown {
-  // До создания объектов ограничиваем вложенность и число значений.
-  // Храним только ключи открытых объектов. Для массива достаточно одного
-  // маркера даже на 500 тысяч элементов. Синтаксис проверяет JSON.parse.
-  const scopes: { names?: Set<string>; key?: string; index: number }[] = [];
-  const reference = nested && new RegExp('\\$(' + nested.pattern + ')(?=\\s*[,}\\]])', 'uy');
-  const pieces: string[] = [];
-  let size = 0, first = false, previous = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch <= ' ' || ch === ':') continue;
-    if (ch === '}' || ch === ']') { scopes.pop(); continue; }
-    const scope = scopes.at(-1);
-    if (ch === ',') {
-      if (scope) { scope.key = undefined; scope.index++; }
-      first = true;
-      continue;
-    }
-    if (scopes.length > 64) throw Error('Глубина JSON превышает 64');
-    if (first && ++size > 500_000) throw Error('Слишком много полей и элементов JSON');
-    const names = first && scope?.names;
-    first = false;
-    if (ch === '{' || ch === '[') {
-      scopes.push({ ...(ch === '{' && { names: new Set<string>() }), index: 0 });
-      first = true;
-    } else if (ch === '"') {
-      const start = i;
-      while (++i < text.length && text[i] !== '"') if (text[i] === '\\') i++;
-      if (!names) continue;
-      const key: string = JSON.parse(text.slice(start, i + 1));
-      if (forbidden.has(key)) throw Error('Запрещённое имя свойства ' + key);
-      if (names.has(key)) throw Error('Повтор ключа JSON ' + key);
-      names.add(key);
-      scope!.key = key;
-    } else if (ch === '$' && reference && scopes.length) {
-      reference.lastIndex = i;
-      const ref = reference.exec(text);
-      if (!ref) throw Error('Некорректная вложенная ссылка');
-      const parts = scopes.map(scope => scope.names ? scope.key : String(scope.index));
-      const targetField = parts.join('.');
-      if (parts.some(part => !part || part.includes('.')) || !validFieldPath(targetField)) {
-        throw Error('Недопустимый путь назначения ' + targetField);
-      }
-      nested!.bindings.push({ targetField, ref: ref[1] });
-      pieces.push(text.slice(previous, i), 'null');
-      previous = reference.lastIndex;
-      i = previous - 1;
-    } else if (ch === '-' || ch >= '0' && ch <= '9') {
-      const start = i;
-      while (i + 1 < text.length && /[0-9eE+.-]/.test(text[i + 1])) i++;
-      const value = Number(text.slice(start, i + 1));
-      if (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value)) {
-        throw Error('Число вне точного диапазона JSON в Node.js');
-      }
-    }
-  }
-  return JSON.parse(pieces.length ? pieces.join('') + text.slice(previous) : text);
-}
-
 // Запятые в JSON и экранированные кавычки не разделяют аргументы.
 function parameters(text: string) {
   const values: Argument[] = [], names = new Set<string>();
@@ -124,7 +66,7 @@ function parameters(text: string) {
     else if (!quote && (ch === '}' || ch === ']')) depth--;
     if ((ch === ',' && !quote && depth === 0) || i === text.length) {
       const pair = match(text.slice(start, i).trim(), '(' + id + ')\\s*=\\s*(.+)');
-      if (!pair || forbidden.has(pair[1])) throw Error('Ожидается имя=значение');
+      if (!pair || forbiddenJsonNames.has(pair[1])) throw Error('Ожидается имя=значение');
       if (names.has(pair[1])) throw Error('Повтор аргумента ' + pair[1]);
       names.add(pair[1]);
       values.push({ name: pair[1], ...structuredObservation(pair[2], argument) });
@@ -164,6 +106,15 @@ function readStep({ type: kind, text, argument }: PickleStep): Step {
     const prefix = givenPrefix.exec(text), suffix = prefix && givenAlias.exec(text);
     if (prefix && suffix) {
       const body = text.slice(prefix[0].length, suffix.index).trimEnd();
+      const fixture = givenFixture.exec(body);
+      if (fixture) {
+        const name = fixture[1];
+        if (!validFixtureName(name)) throw Error('Недопустимое имя фикстуры ' + name);
+        const declaration = body.slice(0, fixture.index).trimEnd();
+        const { type, end } = readStepType(declaration);
+        if (end !== declaration.length) throw Error('Некорректная запись типа в шаге');
+        return { action: 'given', type, value: undefined, alias: suffix[1], fixture: { name } };
+      }
       const start = givenValueStart(body);
       const before = body.slice(0, start), name = before.trimEnd();
       if (name.length === before.length) throw Error('Между типом и значением нужен пробел');
@@ -270,7 +221,7 @@ function parseScenario(pickle: Pickle, file: string, locations: Map<string, Loca
       checks++;
     }
     if (action.action === 'call' || action.action === 'given') {
-      if (bindings.has(action.alias) || forbidden.has(action.alias)) {
+      if (bindings.has(action.alias) || forbiddenJsonNames.has(action.alias)) {
         error('DUPLICATE_ALIAS', 'Недопустимый или повторный псевдоним ' + action.alias);
       }
       if (action.action === 'call') {
@@ -337,7 +288,8 @@ async function readFeature(root: string, file: string) {
 }
 
 export async function runScenarios(ir: Spec | null | undefined, { root, features = [], thresholds = {},
-    measureCoverage = true }: ScenarioOptions, accepts?: (scenario: ParsedScenario) => boolean) {
+    measureCoverage = true, ...fixtures }: ScenarioOptions, accepts?: (scenario: ParsedScenario) => boolean) {
+  const loadFixtures = fixtureResolver(root, copyFixtureOptions(fixtures));
   const diagnostics: Diagnostic[] = [], scenarios: Scenario[] = [];
   const graph: ScenarioGraph = contractGraph();
   let simulator: ReturnType<typeof createSimulator> | undefined;
@@ -353,6 +305,16 @@ export async function runScenarios(ir: Spec | null | undefined, { root, features
     for (const item of parsed.scenarios) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
+      if (item.status === 'parsed') {
+        for (const step of item.steps) {
+          if (step.action !== 'given' || !step.fixture) continue;
+          const diagnostic = await loadFixtures(step, item.id);
+          if (diagnostic) {
+            diagnostics.push(diagnostic);
+            item.status = 'invalid';
+          }
+        }
+      }
       if (item.status === 'parsed' && (!accepts || accepts(item)) && ir) {
         simulator ??= createSimulator(ir);
         const result = simulator.run(item, graph);

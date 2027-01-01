@@ -4,6 +4,7 @@ import { branchId, byMetric, hasBranches, outcomeId, predicate, type Hits } from
 import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import { canonicalScenarioTypes, scenarioTypeResolver } from './scenario-type-aliases.mjs';
 import { invariantIndex, valueInvariants } from './value-invariants.mjs';
+import { fixtureLabel } from './named-fixtures.mjs';
 import { verifyRelations } from './trace-relations.mjs';
 import { registerCall, variables } from './trace-children.mjs';
 import { argumentPort, argumentReference, argumentReferences, hasReturnReferences, returnEdges, returnReferences } from './trace-references.mjs';
@@ -240,11 +241,12 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
         latest = time = step.time;
         continue;
       case 'given': {
+        if (step.fixture && step.fixture.file === undefined) fail('UNKNOWN_FIXTURE', 'Для загрузки используйте runScenarios');
         if (!index.known(step.type)) fail('UNKNOWN_TYPE', 'Неизвестный тип ' + step.type);
-        const { value, error } = index.normalize(step.value, step.type, {}, step.alias);
-        if (error !== undefined) fail('TYPE_MISMATCH', error);
-        checkValue(value, step.type, step.alias, step);
-        values.set(step.alias, { type: step.type, value, origin: step.alias, position: values.size });
+        const fixture = index.normalize(step.value, step.type, {}, step.alias);
+        if (fixture.error !== undefined) stop('TYPE_MISMATCH', fixture.error, step, undefined, { path: fixture.path });
+        checkValue(fixture.value, step.type, step.alias, step);
+        values.set(step.alias, { type: step.type, value: fixture.value, origin: step.alias, position: values.size });
         continue;
       }
       case 'result': returns.confirm(step); continue;
@@ -419,8 +421,15 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
   const target = violationTarget(item.steps);
   const eventIndex: OrderCache = {};
   const stop: Stop = (code, message, step, rule, details) => {
+    const fixture = step.action === 'given' && step.fixture;
+    const { path, ...rest } = details ?? {};
+    const at = step.action === 'given' ? path ?? step.alias : path;
+    if (fixture && at) {
+      message = fixtureLabel(fixture) + ' — ' + (message.includes(at) ? message : at + ' — ' + message);
+    }
     throw new SimulationFailure({ code, message, source: step.source,
-      scenario: item.id, severity: 'error', ...(rule && { rule: rule.id }), ...details }, step);
+      scenario: item.id, severity: 'error', ...(rule && { rule: rule.id }), ...rest,
+      ...(fixture && { fixture, path: at }) }, step);
   };
 
   function checkTiming(call: Call) {

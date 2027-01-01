@@ -6,6 +6,7 @@ import type { EvaluationObserver } from './expression-run.mjs';
 import type { FieldBinding } from './field-bindings.mjs';
 import type { EvaluationContext } from './expression-time.mjs';
 import type { FixtureValue } from './fixture-values.mjs';
+import type { FixtureSource } from './named-fixtures.mjs';
 import type { Diagnostic, Operation, Parameter, Rule, SourceLocation } from './model.mjs';
 import type { TimingCall, TimingStep, TimingValue } from './timing.mjs';
 import type { Binding } from './trace-types.mjs';
@@ -34,7 +35,7 @@ export interface CallStep extends Located {
   parent?: string;
   site?: string;
 }
-export interface GivenStep extends Located { action: 'given'; alias: string; type: string; value: unknown }
+export interface GivenStep extends Located { action: 'given'; alias: string; type: string; value: unknown; fixture?: FixtureSource }
 export interface SnapshotStep extends Located, Observation { action: 'snapshot'; initial: boolean; alias: string }
 export interface StateStep extends Located, Observation { action: 'state'; initial: boolean; state: string }
 export type Step = CallStep | ResultStep | GivenStep | SnapshotStep | StateStep

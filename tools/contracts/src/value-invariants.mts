@@ -34,6 +34,7 @@ export interface InvariantViolationDetails extends Partial<Diagnostic> {
 interface Violation extends Pick<InvariantViolationDetails, 'expressionPath' | 'evaluation' | 'alternatives'> {
   code: InvariantViolationCode;
   message: string;
+  path: string;
   rule?: Rule;
 }
 type Result = Success | Violation;
@@ -46,9 +47,9 @@ export type InvariantIndex = ReturnType<typeof invariantIndex>;
 
 const success = (): Success => ({ hits: new Set() });
 const unknown = (path: string, rule?: Rule, detail = 'Недостаточно данных для инварианта'): Violation =>
-  ({ code: 'CONDITION_UNKNOWN', message: path + ' — ' + detail, rule });
+  ({ code: 'CONDITION_UNKNOWN', message: path + ' — ' + detail, path, rule });
 const failure = (path: string, rule?: Rule): Violation => ({ code: 'INVARIANT_FAILED',
-  message: path + ' — нарушен инвариант' + (rule ? ' ' + rule.id : ' во всех вариантах'), rule });
+  message: path + ' — нарушен инвариант' + (rule ? ' ' + rule.id : ' во всех вариантах'), path, rule });
 
 // Обход по ссылкам в обратную сторону находит в том числе рекурсивные типы.
 // Для типа без применимых инвариантов не требуем фикстуру результата.
@@ -199,7 +200,7 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
       ok = evaluateCondition(rule.args[0], { self, metadata: { self: { type } }, assignable }, undefined, trace);
     } catch (error) {
       return { code: trace?.conditionLimit ? 'CONDITION_UNKNOWN' : 'INVALID_CONDITION',
-        message: error instanceof Error ? error.message : String(error), rule,
+        message: error instanceof Error ? error.message : String(error), path, rule,
         ...(trace && { expressionPath: trace.path, evaluation: trace }) };
     }
     if (ok !== true) {
@@ -283,8 +284,8 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
       if (result.code) {
         if (result.code === 'INVARIANT_FAILED' && result.rule) hit('conditions', result.rule.id);
         const { expressionPath, evaluation, alternatives } = result;
-        stop(result.code, result.message, step, result.rule, expressionPath || evaluation || alternatives
-          ? { expressionPath, evaluation, alternatives } : undefined);
+        stop(result.code, result.message, step, result.rule, { path: result.path,
+          ...(expressionPath || evaluation || alternatives ? { expressionPath, evaluation, alternatives } : undefined) });
       }
       for (const id of result.hits) hit('conditions', id);
     }

@@ -20,7 +20,7 @@ export const vocabulary: VocabularyEntry[] = [
     relation: 'given — исходное значение типа T',
     exampleEn: 'Given a Parcel.Id "p" as parcel',
     exampleRu: 'Дано значение Parcel.Id "p" как parcel',
-    alternatives: ['Given an T JSON as v'],
+    alternatives: ['Given an T JSON as v', 'Given a T from fixture NAME as v', 'Дано значение T из фикстуры NAME как v'],
   },
   {
     id: 'initial-state', keyword: 'Given', action: 'state',

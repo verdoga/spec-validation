@@ -43,6 +43,7 @@ export { currentLimits, defaultLimits, maxLimits, normalizeLimits, parseComputeL
 export { evaluateCondition, validateCondition, analyzeCondition, conditionPaths } from "./conditions.mjs";
 export { validateExpression, expressionType, evaluateExpression, unknown } from "./conditions.mjs";
 export { parseFeature } from "./gherkin.mjs";
+export { validFixtureName, validFixturePath, type FixtureOptions, type FixtureSource } from "./named-fixtures.mjs";
 export { simulate } from "./trace.mjs";
 export { importGraph } from "./contract-graph.mjs";
 export { vocabulary } from "./vocabulary.mjs";
@@ -362,7 +363,8 @@ async function validateProject(opts: ProjectOptions, result: ValidationReport, h
   let linkedScenarios: ValidationReport["scenarios"] = [];
   if (needsTrace) {
     phase(skip.scenarios ? "gherkin" : "scenarios");
-    const options = {root, features, measureCoverage: stage !== "priorities" && !skip.coverage};
+    const options = {root, features, fixtures: opts.fixtures, fixtureRoot: opts.fixtureRoot,
+      measureCoverage: stage !== "priorities" && !skip.coverage};
     const scoped = features.length > 0 && partial && originalIr && !skip.scenarios ?
       await runPartialScenarios(originalIr, partial, options) : undefined;
     const run = scoped ?? await runScenarios(blocker || skip.scenarios ? null : ir, {

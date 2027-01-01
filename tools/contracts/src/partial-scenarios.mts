@@ -6,6 +6,7 @@ import { scenarioTypeResolver } from './scenario-type-aliases.mjs';
 import { protocolOf } from './termination.mjs';
 import { typeIndex } from './trace-types.mjs';
 import type { Spec } from './model.mjs';
+import type { FixtureOptions } from './named-fixtures.mjs';
 import type { PartialValidationPlan } from './partial-validation.mjs';
 import type { ParsedScenario } from './scenario-model.mjs';
 import type { PartialAnalysisSection } from './validation-report.mjs';
@@ -63,7 +64,7 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
   };
 }
 
-export async function runPartialScenarios(source: Spec, plan: PartialValidationPlan, options: {
+export async function runPartialScenarios(source: Spec, plan: PartialValidationPlan, options: FixtureOptions & {
   root: string;
   features: readonly string[];
   measureCoverage: boolean;

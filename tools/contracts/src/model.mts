@@ -1,4 +1,5 @@
 import type { MultiDirectedGraph } from "graphology";
+import type { FixtureSource } from "./named-fixtures.mjs";
 
 /** Путь относительно корня проекта. Строки и столбцы нумеруются с единицы. */
 interface DiagnosticLocation {
@@ -80,6 +81,7 @@ export interface Diagnostic {
   id?: string;
   dependsOn?: string[];
   path?: string;
+  fixture?: FixtureSource;
   conditionLimit?: ConditionLimit;
   conditionOrigin?: ConditionOrigin;
   conditionPath?: ConditionPath;
