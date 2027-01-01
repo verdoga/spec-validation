@@ -29,6 +29,21 @@ async function fixture(t: TestContext, source: string) {
   return { ir, root, run };
 }
 
+test('трасса сообщает предел строкового оператора и отличает его от ложного условия', async t => {
+  const { run } = await fixture(t, `
+    @ensures(#{eq: #[#{count: #{codePoints: #{path: "arg.text"}}}, 1]})
+    op inspect(text: string): void;`);
+  const call = (text: string, end = 'out is void') =>
+    'When I call App.inspect(text=' + JSON.stringify(text) + ') as out\nThen ' + end;
+  run(call('A'));
+  run(call('AA', 'violation POSTCONDITION_FAILED'));
+  const long = 'x'.repeat(16_385);
+  const result = run(call(long), 'CONDITION_UNKNOWN', 3);
+  assert.deepEqual(result.diagnostics.map(({ reason, limit }) => ({ reason, limit })),
+    [{ reason: 'string-items', limit: 16_384 }]);
+  assert.equal(result.scenario.rejection, undefined);
+});
+
 test('одноразовый ресурс сравнивается по типу и данным, неизвестное значение — по источнику', async t => {
   const { run } = await fixture(t, `
     scalar Token;

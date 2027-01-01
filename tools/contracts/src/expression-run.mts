@@ -7,8 +7,11 @@ import { inherits } from './ancestry.mjs';
 import { conditionDag } from './condition-dag.mjs';
 import { currentLimits } from './compute-limits.mjs';
 import { inspect } from './expression-check.mjs';
+import { maxCollectionCells } from './collections.mjs';
+import { exactOperatorCaps } from './exact.mjs';
+import { stringOperatorCaps } from './string-ops.mjs';
 import {
-  atOccurrence, attach, dataAccess, evaluationMemo, occurrenceObserver, plainArray, readDuringEvaluation,
+  atOccurrence, attach, dataAccess, evaluationMemo, maxJournalEntries, observationRecording, occurrenceObserver, plainArray, readDuringEvaluation,
   recordComparison, replay, scalar, watchEvaluationAccess,
   type EvaluationMemo, type Occurrence,
 } from './expression-run-dag.mjs';
@@ -34,15 +37,33 @@ interface Meter extends TemporalMeter {
   hitLimit?: (limit: EvaluationLimit) => void;
   limits?: EvaluationLimit[];
   memo?: EvaluationMemo;
+  sequenceInput?: (value: unknown) => void;
+  textWork?: true;
 }
 
-type EvaluationLimit = ValueBudgetLimit | OperatorLimit | 'evaluation-depth' | 'evaluation-calls' | 'evaluation-observations';
-export const conditionEvaluationCaps = { depth: 256, calls: 64 } as const;
+export type ObservationLimit = 'evaluation-observations' | 'evaluation-journal';
+type EvaluationLimit = ValueBudgetLimit | OperatorLimit | 'text-work' | 'evaluation-depth' | 'evaluation-calls' | ObservationLimit;
+export const conditionEvaluationCaps = { depth: 256, calls: 64, textInputItems: 512,
+  textWork: 2_500_000, textObservations: 262_144, journalEntries: maxJournalEntries } as const;
 export interface ConditionEvaluation {
   path?: string;
   limits?: EvaluationLimit[];
   conditionLimit?: ConditionLimit;
   observationLimit?: number;
+}
+
+export function evaluationThreshold(reason: EvaluationLimit, evaluated: ConditionEvaluation) {
+  if (reason === 'evaluation-observations') return evaluated.observationLimit;
+  return {
+    work: valueBudgetCaps.work, 'text-work': conditionEvaluationCaps.textWork,
+    'value-depth': valueBudgetCaps.depth, 'value-string-length': valueBudgetCaps.string,
+    'value-expanded-size': valueBudgetCaps.expandedSize, 'value-key-units': valueBudgetCaps.keyUnits,
+    'evaluation-depth': conditionEvaluationCaps.depth, 'evaluation-calls': conditionEvaluationCaps.calls,
+    'evaluation-journal': conditionEvaluationCaps.journalEntries,
+    'string-units': stringOperatorCaps.units, 'string-items': stringOperatorCaps.items,
+    'range-items': maxCollectionCells, 'cartesian-cells': maxCollectionCells,
+    'exact-digits': exactOperatorCaps.digits, 'exact-scale': exactOperatorCaps.scale,
+  }[reason];
 }
 
 interface Definition {
@@ -90,12 +111,17 @@ function address(ctx: EvaluationContext, vars: Variables, expr: unknown, memo?: 
   if (source) return { path: source.path + expr.path.slice(name.length), metadata: source.metadata };
 }
 
-function lookup(ctx: EvaluationContext, path: string, vars: Variables, memo?: EvaluationMemo) {
+function lookup(ctx: EvaluationContext, path: string, vars: Variables, meter: Meter) {
+  const { memo, sequenceInput } = meter;
   const get = (value: unknown, name: string, root = true) => memo
     ? readDuringEvaluation(memo, value, name, root) : read(value, name, root);
   const [root] = path.split('.');
   const binding = vars.get(root);
-  if (!binding) return get(ctx, path);
+  if (!binding) {
+    const value = get(ctx, path);
+    sequenceInput?.(value);
+    return value;
+  }
   const { value } = binding;
   return path === root ? value : get(value, path.slice(root.length + 1), false);
 }
@@ -234,7 +260,7 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
   const run = (x: unknown, suffix: string, context = ctx, binding = scope, branch?: ConditionEvaluation, absolute = false,
       decimal?: DecimalProduct) => {
     const limitCount = meter.limits?.length ?? 0;
-    const child = occurrence && atOccurrence(absolute ? suffix : occurrence.path + suffix);
+    const child = occurrence && atOccurrence(absolute ? suffix : occurrence.path + suffix, occurrence.recording);
     const result = compute(x, context, binding, meter, depth + 1, branch, child, decimal);
     if (occurrence && child) attach(occurrence, child, suffix, absolute);
     // Разрешившийся терм отменяет только свои наблюдения. Потраченная работа остаётся списанной.
@@ -257,7 +283,7 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
   const node = expr as ValidatedOperands;
   const [op] = Object.keys(node);
   if (op === 'literal') return checked(node[op]);
-  if (op === 'path') return lookup(ctx, node[op], vars, memo);
+  if (op === 'path') return lookup(ctx, node[op], vars, meter);
   if (op === 'if') {
     const a = node[op], condition = bool(run(a[0], '.if[0]', ctx, scope, trace));
     if (condition === unknown) {
@@ -416,7 +442,7 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
 
 function evaluate(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
     predicate: boolean, trace?: ConditionEvaluation): FixtureValue | typeof unknown {
-  const [error] = inspect(expr, undefined, predicate).diagnostics;
+  const { diagnostics: [error], usesSequences } = inspect(expr, undefined, predicate);
   if (error) {
     if (trace) {
       trace.path = error.conditionLimit?.path ?? error.path;
@@ -424,34 +450,49 @@ function evaluate(expr: unknown, context: EvaluationContext, observed: Evaluatio
     }
     throw new TypeError(error.code + ' ' + error.path + ' ' + error.message);
   }
-  return evaluateChecked(expr, context, observed, predicate, trace);
+  return evaluateChecked(expr, context, observed, predicate, trace, usesSequences);
 }
 
 function evaluateChecked(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
-    predicate: boolean, trace?: ConditionEvaluation): FixtureValue | typeof unknown {
+    predicate: boolean, trace?: ConditionEvaluation, usesSequences?: true): FixtureValue | typeof unknown {
   const occurrenceSink = occurrenceObserver(observed);
   const dag = predicate ? conditionDag(expr) : undefined;
   const memo = dag && (!observed || occurrenceSink) && context && typeof context === 'object'
     ? evaluationMemo() : undefined;
-  const occurrence = memo && atOccurrence('$');
+  const baseObservations = dag ? Math.max(dag.expandedNodes, currentLimits()['condition-work'], valueBudgetCaps.work) : 0;
+  const maxObservations = usesSequences ? Math.max(baseObservations, conditionEvaluationCaps.textObservations) : baseObservations;
+  const occurrence = memo && atOccurrence('$', occurrenceSink && observationRecording(maxObservations));
   const hitLimit = trace || memo ? recordLimit : undefined;
   const meter: Meter = { ...budget(undefined, hitLimit), observed, orderCache: context?.[orderCache], hitLimit, memo };
+  if (usesSequences) meter.sequenceInput = value => {
+    if (!Array.isArray(value) || !plainArray(value) || value.length < conditionEvaluationCaps.textInputItems ||
+        value.length > stringOperatorCaps.units) return;
+    meter.textWork = true;
+    meter.sequenceInput = undefined;
+    meter.extendWork(conditionEvaluationCaps.textWork);
+  };
   function recordLimit(limit: EvaluationLimit) {
     memo?.limit();
     if (!trace) return;
+    if (meter.textWork && limit === 'work') limit = 'text-work';
     const limits = meter.limits ??= [];
     if (!limits.includes(limit)) limits.push(limit);
   }
-  if (trace) trace.path = undefined;
+  if (trace) {
+    trace.path = undefined;
+    if (Object.hasOwn(trace, 'conditionLimit')) delete trace.conditionLimit;
+  }
   const result = compute(expr, context, { vars: new Map(), functions: new Map(), calls: 0 }, meter, 0, trace, occurrence);
   // Для каждого статического вхождения хватает объёма исходного DAG.
   // Дополнительные запуски тел функций и циклов остаются ограничены.
-  const observationLimit = occurrence ? Math.max(dag!.expandedNodes, valueBudgetCaps.work, currentLimits()['condition-work']) : 0;
+  const observationLimit = meter.textWork ? maxObservations : baseObservations;
   const observationExhausted = !!occurrence && occurrence.journal.count > observationLimit;
+  const journalExhausted = occurrence && occurrence.recording?.full;
   if (observationExhausted) hitLimit?.('evaluation-observations');
+  else if (journalExhausted) hitLimit?.('evaluation-journal');
   else if (occurrence && occurrenceSink) replay(occurrence, occurrenceSink);
   const value = predicate ? bool(result) : result;
-  const fits = meter.fits(value), exhausted = meter.exhausted() || observationExhausted;
+  const fits = meter.fits(value), exhausted = meter.exhausted() || observationExhausted || journalExhausted;
   if (trace) {
     if (meter.exhausted()) hitLimit?.('work');
     if (observationExhausted) trace.observationLimit = observationLimit;
@@ -471,10 +512,10 @@ export function evaluateCheckedCondition(expr: unknown) {
 // Для повторных вычислений внутри одного анализа. У каждого вычисления
 // своя область переменных и свой бюджет, общая только проверенная форма.
 export function prepareCondition(expr: unknown) {
-  const { diagnostics, paths } = inspect(expr, undefined, true);
+  const { diagnostics, paths, usesSequences } = inspect(expr, undefined, true);
   if (diagnostics.length) return;
   return { paths, test: (context: EvaluationContext, trace?: ConditionEvaluation) =>
-    evaluateChecked(expr, context, undefined, true, trace) };
+    evaluateChecked(expr, context, undefined, true, trace, usesSequences) };
 }
 
 export const evaluateExpression = (expr: unknown, context: EvaluationContext = {}, observed?: EvaluationObserver) =>

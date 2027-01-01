@@ -32,28 +32,56 @@ interface Branch {
 type Observation = Comparison | Branch;
 interface Journal {
   origin: string;
-  entries: Observation[];
   count: number;
+}
+
+export const maxJournalEntries = 524_288;
+
+export function observationRecording(limit: number) {
+  let entries: WeakMap<Journal, Observation[]> | undefined = new WeakMap();
+  let countEntries = 0, full = false;
+  return {
+    get full() { return full; },
+    get: (journal: Journal) => entries?.get(journal),
+    reserve(count: number) {
+      if (count > limit) entries = undefined;
+      if (!entries) return false;
+      if (countEntries === maxJournalEntries) {
+        entries = undefined;
+        full = true;
+        return false;
+      }
+      countEntries++;
+      return true;
+    },
+    add(journal: Journal, entry: Observation) {
+      if (!entries) return;
+      const found = entries.get(journal);
+      if (found) found.push(entry);
+      else entries.set(journal, [entry]);
+    },
+  };
 }
 
 export interface Occurrence {
   path: string;
   journal: Journal;
+  recording?: ReturnType<typeof observationRecording>;
 }
 
-export function atOccurrence(path: string): Occurrence {
-  return { path, journal: { origin: path, entries: [], count: 0 } };
+export function atOccurrence(path: string, recording?: Occurrence['recording']): Occurrence {
+  return { path, journal: { origin: path, count: 0 }, recording };
 }
 
-export function recordComparison({ journal }: Occurrence, expr: object, left: Numeric, right: Numeric) {
-  journal.entries.push({ expr, left, right });
+export function recordComparison({ journal, recording }: Occurrence, expr: object, left: Numeric, right: Numeric) {
   journal.count++;
+  if (recording?.reserve(journal.count)) recording.add(journal, { expr, left, right });
 }
 
 export function attach(parent: Occurrence, child: Occurrence, suffix: string, absolute: boolean) {
   if (!child.journal.count) return;
-  parent.journal.entries.push({ suffix, occurrence: child, absolute });
   parent.journal.count = Math.min(conditionArgumentLimits.expandedNodes + 1, parent.journal.count + child.journal.count);
+  if (parent.recording?.reserve(parent.journal.count)) parent.recording.add(parent.journal, { suffix, occurrence: child, absolute });
 }
 
 interface Rebase {
@@ -75,11 +103,11 @@ function atDeclaration(path: string, rebase?: Rebase): { path: string; rebase?: 
 }
 
 export function replay(root: Occurrence, observe: Observe) {
-  function visit({ path: target, journal: { origin, entries } }: Occurrence, path: string, outer?: Rebase) {
+  function visit({ path: target, journal, recording }: Occurrence, path: string, outer?: Rebase) {
     // Вызов записывает сравнения в месте объявления. Если общее
     // поддерево перенеслось, сдвигаем только объявления внутри него.
-    const rebase = target === origin ? outer : { origin, target, outer };
-    for (const entry of entries) {
+    const rebase = target === journal.origin ? outer : { origin: journal.origin, target, outer };
+    for (const entry of recording?.get(journal) ?? []) {
       if ('occurrence' in entry) {
         const child = entry.absolute ? atDeclaration(entry.suffix, rebase) : { path: path + entry.suffix, rebase };
         visit(entry.occurrence, child.path, child.rebase);

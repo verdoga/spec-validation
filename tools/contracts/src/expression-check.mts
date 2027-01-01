@@ -150,6 +150,7 @@ function fixedResult(op: string, inputs: ExpressionInfo[], logical: Truth, meter
 export function inspect(expr: unknown, options: ExpressionOptions = {}, predicate = false, visitor?: Visitor,
     fixedTruths?: WeakMap<object, boolean | null>, assertion?: AssertionInspection): Inspection {
   const diagnostics: Inspection['diagnostics'] = [], paths = new Set<string>();
+  let usesSequences: true | undefined;
   let observedPaths = paths;
   let activePath = '$';
   let observations = 0, frame: Frame | undefined, serial = 0;
@@ -321,6 +322,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     }
     if (keys.length !== 1) return fail('Ожидался один оператор');
     const [op] = keys, value = x[op];
+    if (op === 'fromCodePoints' || op === 'concat' || op === 'slice') usesSequences = true;
     const source = (path: string) => ({ type: 'dynamic', path, binding: scope.position, event: scope.event });
     const arity = () => fail('Неверное количество операндов ' + op, 'condition.arity');
     const invalid = () => fail('Недопустимый путь или имя у ' + op, 'condition.path');
@@ -651,7 +653,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
   }
   if (assertion) assertion.checked = !diagnostics.length;
   measure?.(nodeThreshold - nodes, workThreshold - work, deepest, diagnostics);
-  return { type, info, diagnostics, paths: [...paths] };
+  return { type, info, diagnostics, paths: [...paths], ...(usesSequences && { usesSequences }) };
 }
 
 export const conditionPaths = (expr: unknown) => inspect(expr).paths;

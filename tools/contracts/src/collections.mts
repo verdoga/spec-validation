@@ -2,7 +2,7 @@ import { compareNumbers, isNumeric, numberSize, safeInteger, type Numeric } from
 import { graphOps, matrixType } from './graph-ops.mjs';
 import type { BoundBody, Descriptor, OperandType, ResultType } from './expression-operators.mjs';
 import type { Budget } from './expression-values.mjs';
-import type { OperatorContext, Spend } from './value-operators.mjs';
+import type { OperatorContext } from './value-operators.mjs';
 
 interface Group {
   key: unknown;
@@ -26,13 +26,13 @@ function get([object, name]: unknown[], { blocked, fits, spend, missing, unknown
 }
 
 function enumerate(pairs: boolean) {
-  return ([object]: unknown[], { blocked, fits, spend, unknown }: Budget) => {
+  return ([object]: unknown[], { blocked, fits, spend, fitsItems, unknown }: Budget) => {
     if (!dictionary(object)) return unknown;
     const result: (string | { key: string; value: unknown })[] = [];
     for (const name in object) {
       if (!spend()) return unknown;
       if (!Object.hasOwn(object, name)) continue;
-      if (!fits(name) || blocked.has(name)) return unknown;
+      if (!fitsItems(result.length + 1) || !fits(name) || blocked.has(name)) return unknown;
       if (pairs) {
         const value = object[name];
         if (value === undefined) return unknown;
@@ -53,8 +53,8 @@ function at([items, index]: unknown[], { missing, unknown }: Budget) {
 
 // Списываем весь отрезок до копирования. Не передаём его через spread:
 // число элементов корректного результата может превышать лимит аргументов JS.
-function append(result: unknown[], items: unknown[], start: number, end: number, spend: Spend) {
-  if (!spend(end - start)) return false;
+function append(result: unknown[], items: unknown[], start: number, end: number, { spend, fitsItems }: Budget) {
+  if (!fitsItems(result.length + end - start) || !spend(end - start)) return false;
   for (let i = start; i < end; i++) {
     const value = element(items, i);
     if (value === undefined) return false;
@@ -63,15 +63,16 @@ function append(result: unknown[], items: unknown[], start: number, end: number,
   return true;
 }
 
-function slice([items, from, to]: unknown[], { spend, unknown }: Budget) {
+function slice([items, from, to]: unknown[], meter: Budget) {
+  const { unknown } = meter;
   const start = safeInteger(from), end = safeInteger(to);
   if (!Array.isArray(items) || start === undefined || end === undefined ||
       start < 0 || start > end || end > items.length) return unknown;
   const result: unknown[] = [];
-  return append(result, items, start, end, spend) ? result : unknown;
+  return append(result, items, start, end, meter) ? result : unknown;
 }
 
-function range([from, to, by = 1]: unknown[], { spend, unknown, hitLimit }: OperatorBudget) {
+function range([from, to, by = 1]: unknown[], { spend, fitsItems, unknown, hitLimit }: OperatorBudget) {
   const start = safeInteger(from), end = safeInteger(to), step = safeInteger(by);
   if (start === undefined || end === undefined || step === undefined || !step) return unknown;
   if (step > 0 ? start >= end : start <= end) return [];
@@ -80,14 +81,14 @@ function range([from, to, by = 1]: unknown[], { spend, unknown, hitLimit }: Oper
   const stride = BigInt(Math.abs(step));
   const length = (width + stride - 1n) / stride;
   if (length > BigInt(maxCollectionCells)) { hitLimit?.('range-items'); return unknown; }
-  if (!spend(Number(length))) return unknown;
+  if (!fitsItems(Number(length)) || !spend(Number(length))) return unknown;
   const result = new Array<number>(Number(length));
   result[0] = start;
   for (let i = 1; i < result.length; i++) result[i] = result[i - 1] + step;
   return result;
 }
 
-function cartesian([axes]: unknown[], { spend, unknown, hitLimit }: OperatorBudget) {
+function cartesian([axes]: unknown[], { spend, fitsItems, unknown, hitLimit }: OperatorBudget) {
   if (!Array.isArray(axes) || !spend(axes.length)) return unknown;
   const width = axes.length;
   let empty = false;
@@ -104,7 +105,7 @@ function cartesian([axes]: unknown[], { spend, unknown, hitLimit }: OperatorBudg
     if (count > Math.floor(limit / axis.length)) { hitLimit?.('cartesian-cells'); return unknown; }
     count *= axis.length;
   }
-  if (!spend(count * (width + 1))) return unknown;
+  if (!fitsItems(count * (width + 1)) || !spend(count * (width + 1))) return unknown;
   const result = new Array<unknown[]>(count);
   for (let row = 0; row < count; row++) {
     const tuple = new Array<unknown>(width);
@@ -121,7 +122,8 @@ function cartesian([axes]: unknown[], { spend, unknown, hitLimit }: OperatorBudg
 }
 
 function project(op: 'filter' | 'map' | 'flatMap'): Projection {
-  return ([items, body], { spend, unknown }) => {
+  return ([items, body], meter) => {
+    const { spend, fitsItems, unknown } = meter;
     if (!Array.isArray(items) || !spend(items.length)) return unknown;
     const result: unknown[] = [];
     for (let i = 0; i < items.length; i++) {
@@ -129,11 +131,14 @@ function project(op: 'filter' | 'map' | 'flatMap'): Projection {
       if (item === undefined) return unknown;
       const value = body(item);
       if (value === unknown) return unknown;
-      if (op === 'filter') {
-        if (typeof value !== 'boolean') return unknown;
-        if (value) result.push(item);
-      } else if (op === 'map') result.push(value);
-      else if (!Array.isArray(value) || !append(result, value, 0, value.length, spend)) return unknown;
+      if (op === 'flatMap') {
+        if (!Array.isArray(value) || !append(result, value, 0, value.length, meter)) return unknown;
+      } else {
+        if (op === 'filter' && typeof value !== 'boolean') return unknown;
+        if (op === 'filter' && !value) continue;
+        if (!fitsItems(result.length + 1)) return unknown;
+        result.push(op === 'map' ? value : item);
+      }
     }
     return result;
   };
@@ -152,8 +157,8 @@ function reduce([items, initial, body]: [unknown, unknown, BoundBody], { spend, 
 }
 
 function byKey(unique: boolean): Projection {
-  return ([items, body], { spend, unknown, key }) => {
-    if (!Array.isArray(items) || !spend(items.length)) return unknown;
+  return ([items, body], { spend, fitsItems, unknown, key }) => {
+    if (!Array.isArray(items) || !fitsItems(items.length) || !spend(items.length)) return unknown;
     const groups = unique ? new Set<string>() : new Map<string, Group>();
     for (let i = 0; i < items.length; i++) {
       const item = element(items, i);
@@ -175,8 +180,8 @@ function byKey(unique: boolean): Projection {
   };
 }
 
-function sortBy([items, body]: [unknown, BoundBody], { fits, spend, unknown }: Budget) {
-  if (!Array.isArray(items)) return unknown;
+function sortBy([items, body]: [unknown, BoundBody], { fits, fitsItems, spend, unknown }: Budget) {
+  if (!Array.isArray(items) || !fitsItems(items.length)) return unknown;
   const n = items.length, levels = Math.ceil(Math.log2(n || 1));
   if (!spend(n * (1 + levels))) return unknown;
   // Ключ вычисляется один раз на элемент. Стабильная сортировка не меняет вход.

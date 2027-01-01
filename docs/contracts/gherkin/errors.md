@@ -25,7 +25,7 @@ node tools/contracts/src/cli.mjs --root /path/to/project --stage scenarios --for
 | `CALL_COUNT` | После выдачи наклейки должен быть один вызов `send` |
 | `STATE_MISMATCH` | После `send` ожидается `Parcel.Phase.Sent` |
 | `INVALID_OUTCOME` | У `prepare` допустимы `Parcel.Label` и литерал `"heavy"`. Тип `string` в список исходов не входит |
-| `CONDITION_UNKNOWN` | Передайте данные, которые читает условие. Для `result.id` дополните тип наклейки образцом результата |
+| `CONDITION_UNKNOWN` | Если указаны `reason` и `limit`, проверьте достигнутый предел. Если нужны данные, проверьте пути условия. Для `result.id` дополните тип наклейки образцом результата |
 
 Трассы со статусом `invalid` или `unknown` остаются вне [покрытия](coverage.md).
 Чтобы проверить намеренный отказ, используйте [шаг нарушения](negative.md).

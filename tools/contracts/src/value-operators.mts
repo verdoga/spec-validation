@@ -9,4 +9,5 @@ export interface OperatorContext {
   // Восстановление отчёта вызывает оператор без маркера неизвестного значения.
   unknown?: symbol;
   hitLimit?: OperatorLimitObserver;
+  textWork?: true;
 }

@@ -1,6 +1,5 @@
 import { contractGraph, prepareGraph } from './contract-graph.mjs';
 import { evaluateCondition } from './conditions.mjs';
-import { conditionDag } from './condition-dag.mjs';
 import { branchId, byMetric, hasBranches, outcomeId, predicate, type Hits } from './coverage.mjs';
 import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import { invariantIndex, valueInvariants } from './value-invariants.mjs';
@@ -15,7 +14,7 @@ import { protocolOf } from './termination.mjs';
 import { outcomePolicy } from './transition-outcomes.mjs';
 import { orderCache, type EvaluationContext, type OrderCache } from './expression-time.mjs';
 import { observeOccurrences } from './expression-run-dag.mjs';
-import type { ConditionEvaluation } from './expression-run.mjs';
+import { evaluationThreshold, type ConditionEvaluation } from './expression-run.mjs';
 import { observeTiming, timingEdges, timingFailures, timingPolicy, verifyTiming } from './timing.mjs';
 import type { Numeric } from './exact.mjs';
 import type { FixtureValue } from './fixture-values.mjs';
@@ -171,7 +170,8 @@ export function createSimulator(ir: Spec) {
     const observations: Trace[] = [];
     if (item.status === 'passed' || item.status === 'negative') {
       const result = run(item, undefined, observations);
-      if (diagnostics) diagnostics.push(...result.diagnostics.filter(d => d.reason === 'evaluation-observations'));
+      if (diagnostics) diagnostics.push(...result.diagnostics.filter(d =>
+        d.reason === 'evaluation-observations' || d.reason === 'evaluation-journal'));
     }
     return observations;
   }
@@ -406,7 +406,7 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
     if (expr === undefined) return true;
     const ctx = call.context;
     let value: boolean | null;
-    const evaluation: ConditionEvaluation | undefined = conditionDag(expr) && {};
+    const evaluation: ConditionEvaluation = {};
     const observed = observations && (call.comparisons?.get(rule.id) ?? new ComparedValues());
     try { value = evaluateCondition(expr, { ...ctx, state: ctx[phase],
       trace: phase === 'new' ? afterTrace : trace, complete: true, [orderCache]: eventIndex }, observed, evaluation); }
@@ -416,10 +416,12 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
       return true;
     }
     if (value === null) {
-      const limit = evaluation?.observationLimit;
-      if (limit !== undefined) {
-        stop('CONDITION_UNKNOWN', `Достигнут предел наблюдений сравнений (${limit}) для ${rule.id}`, call.step, rule,
-          { reason: 'evaluation-observations', limit });
+      const reasons = evaluation.limits;
+      const reason = reasons?.find(code => code === 'text-work') ?? reasons?.find(code => code === 'work') ?? reasons?.[0];
+      if (reason) {
+        const limit = evaluationThreshold(reason, evaluation);
+        stop('CONDITION_UNKNOWN', `Достигнут предел вычисления ${reason} (${limit}) для ${rule.id}`, call.step, rule,
+          { reason, limit });
       }
       stop('CONDITION_UNKNOWN', 'Недостаточно данных для ' + rule.id, call.step, rule);
     }

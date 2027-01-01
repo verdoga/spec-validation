@@ -42,9 +42,11 @@ const limitSettings = {
   'condition-active-depth': activeDepthLimit,
   'condition-function-parameters': functionParameterLimit,
   'condition-evaluation-work': valueBudgetCaps.work,
+  'condition-evaluation-text-work': conditionEvaluationCaps.textWork,
   'condition-evaluation-depth': conditionEvaluationCaps.depth,
   'condition-evaluation-calls': conditionEvaluationCaps.calls,
   'condition-evaluation-observations': null,
+  'condition-evaluation-journal': conditionEvaluationCaps.journalEntries,
   'condition-evaluation-string-units': stringOperatorCaps.units,
   'condition-evaluation-string-items': stringOperatorCaps.items,
   'condition-evaluation-range-items': maxCollectionCells,
@@ -54,6 +56,7 @@ const limitSettings = {
   'value-depth': valueBudgetCaps.depth,
   'value-string-length': valueBudgetCaps.string,
   'value-expanded-size': valueBudgetCaps.expandedSize,
+  'value-key-units': valueBudgetCaps.keyUnits,
   'candidate-value-work': caps.candidateWork,
   'context-value-work': valueBudgetCaps.work,
   'normalization-work': normalizationCaps.work,
@@ -117,10 +120,10 @@ export function* evaluationLimits(evaluation: ConditionEvaluation): Iterable<Fea
     if (code) yield code;
   }
   for (const limit of evaluation.limits ?? []) {
-    if (limit === 'evaluation-depth' || limit === 'evaluation-calls' || limit === 'evaluation-observations') {
+    if (limit === 'evaluation-depth' || limit === 'evaluation-calls' || limit === 'evaluation-observations' || limit === 'evaluation-journal') {
       yield `condition-${limit}`;
     }
-    else if (limit === 'value-depth' || limit === 'value-string-length' || limit === 'value-expanded-size') yield limit;
+    else if (limit === 'value-depth' || limit === 'value-string-length' || limit === 'value-expanded-size' || limit === 'value-key-units') yield limit;
     else yield `condition-evaluation-${limit}`;
   }
 }

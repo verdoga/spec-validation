@@ -4,7 +4,7 @@ import { inspect } from './expression-check.mjs';
 import { comparedAt, createSimulator } from './trace.mjs';
 import { conditionDag } from './condition-dag.mjs';
 import { observeOccurrences } from './expression-run-dag.mjs';
-import type { ConditionEvaluation, EvaluationObserver } from './expression-run.mjs';
+import type { ConditionEvaluation, EvaluationObserver, ObservationLimit } from './expression-run.mjs';
 import { arrayType, integerRange, typeIndex, type TypeIndex } from './trace-types.mjs';
 import { boundaryExpressions, countCondition, integral, type Analysis, type Comparison } from './boundary-expressions.mjs';
 import { boundaryFields } from './boundary-fields.mjs';
@@ -72,7 +72,7 @@ interface ReachabilityTarget {
   comparison: Comparison;
   point: BoundaryPoint;
   value: Numeric | undefined;
-  limited?: true;
+  limited?: ObservationLimit;
 }
 
 type Candidate = { value: Numeric | undefined; reason: string | undefined };
@@ -264,18 +264,18 @@ function conditions(rules: Rule[], analyze: (rule: Rule, condition: unknown) => 
       return evaluateCondition(other.condition, context(), observed, trace);
     }
     const first = rule.kind === 'requires' || rule.kind === 'invariant';
-    let rejected = Infinity, limited = false;
+    let rejected = Infinity, limited: ObservationLimit | undefined;
     for (const group of [constants, required.get(path) ?? []]) for (const other of group) {
       if (other.position >= rejected || first && other.position >= position) break;
       const trace: ConditionEvaluation | undefined = conditionDag(other.condition) && {};
       if (evaluate(other, undefined, trace) === false) rejected = other.position;
-      if (trace?.limits?.includes('evaluation-observations')) limited = true;
+      if (trace?.limits?.includes('evaluation-observations')) limited = 'evaluation-observations';
     }
     return { rejected, limited, evaluate };
   }
 
   function unreachable(entry: Entry, comparison: Comparison, value: Numeric | undefined):
-      { reason?: 'precondition' | 'short-circuit'; limited?: boolean } | undefined {
+      { reason?: 'precondition' | 'short-circuit'; limited?: ObservationLimit } | undefined {
     const { reference, expr } = comparison;
     if (!reference) return;
     const { rejected, limited, evaluate } = syntheticProbe(entry, reference, value);
@@ -320,14 +320,14 @@ function conditions(rules: Rule[], analyze: (rule: Rule, condition: unknown) => 
           outcome = before.evaluate(entry, observer, trace);
         }
       }
-      const limited = before.limited || trace.limits?.includes('evaluation-observations');
+      const limited = before.limited ?? trace.limits?.find(reason => reason === 'evaluation-observations' || reason === 'evaluation-journal');
       for (const target of targets) {
         const reason = before.rejected >= entry.position && outcome !== null && unseen.has(target.comparison.expressionPath)
           ? 'short-circuit' : before.rejected < Infinity ? 'precondition' : undefined;
         if (reason) {
           target.point.reason = reason;
           target.point.available = false;
-        } else if (limited) target.limited = true;
+        } else if (limited) target.limited = limited;
       }
     }
   }
@@ -611,7 +611,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
         if (probe && !deferred) {
           const outcome = unreachable(probe.entry, probe, value);
           reason = outcome?.reason;
-          if (outcome?.limited) unsupportedRecords.push({ ...common, id, position, value, reason: 'evaluation-observations' });
+          if (outcome?.limited) unsupportedRecords.push({ ...common, id, position, value, reason: outcome.limited });
         }
         // Фактическое типизированное значение уже доказывает допустимость длины.
         if (domain && !reason && !evidence.length && typeof value === 'number') {
@@ -670,7 +670,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
         for (const { point, limited } of deferred.targets) {
           if (!limited) continue;
           const { evidence, available, ...details } = point;
-          unsupportedRecords.push({ ...details, reason: 'evaluation-observations' });
+          unsupportedRecords.push({ ...details, reason: limited });
         }
       }
     }

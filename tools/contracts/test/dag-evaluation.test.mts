@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { restoreConditionDag } from '../src/condition-dag.mjs';
 import { defaultLimits, withComputeLimits } from '../src/compute-limits.mjs';
-import { evaluateCondition, type ConditionEvaluation } from '../src/expression-run.mjs';
-import { observeOccurrences } from '../src/expression-run-dag.mjs';
+import { evaluateCondition, evaluationThreshold, type ConditionEvaluation } from '../src/expression-run.mjs';
+import { atOccurrence, attach, observationRecording, observeOccurrences, recordComparison, replay } from '../src/expression-run-dag.mjs';
 import { analyzeBoundaries, parseFeature } from '../src/index.mjs';
 import { comparedAt, createSimulator } from '../src/trace.mjs';
 import type { Spec } from '../src/model.mjs';
@@ -194,6 +194,57 @@ test('Симуляция одинаково сообщает предел дин
     assert.equal(trace.observationLimit, undefined);
   });
   assert.equal(visits, 100 * 2 ** 10);
+});
+
+test('После превышения предела журнал освобождает накопленные ветви и продолжает считать сравнения', () => {
+  const recording = observationRecording(2);
+  const root = atOccurrence('$', recording), child = atOccurrence('$.and[0]', recording);
+  const comparison = gt('arg.value', 0);
+  recordComparison(child, comparison, 1, 0);
+  attach(root, child, '.and[0]', false);
+  attach(root, child, '.and[1]', false);
+  let count = 0;
+  replay(root, () => { count++; });
+  assert.equal(count, 2);
+  attach(root, child, '.and[2]', false);
+  recordComparison(child, comparison, 1, 0);
+  attach(root, child, '.and[3]', false);
+  assert.equal(root.journal.count, 5);
+  assert.equal(recording.get(child.journal), undefined);
+  assert.equal(recording.get(root.journal), undefined);
+});
+
+test('Длинный текст с повторными сравнениями исчерпывает отдельный бюджет наблюдений', () => {
+  const input = path('arg.value');
+  const condition = { and: [
+    { eq: [{ length: { fromCodePoints: input } }, { count: input }] },
+    { forAll: [input, repeated(gt('item', 0), 5)] },
+  ] };
+  restoreConditionDag(condition);
+  const trace: ConditionEvaluation = {};
+  const observer = observeOccurrences({ add() {} }, () => assert.fail('Выдано частичное наблюдение'));
+  assert.equal(evaluateCondition(condition, { arg: { value: Array<number>(9000).fill(65) } }, observer, trace), null);
+  assert.deepEqual(trace.limits, ['evaluation-observations']);
+  assert.equal(trace.observationLimit, 262_144);
+});
+
+test('Глубокие ветви исчерпывают журнал раньше лимита сравнений', () => {
+  const input = path('arg.value');
+  let body: unknown = gt('item', 0);
+  for (let i = 0; i < 32; i++) body = { not: body };
+  const condition = { and: [
+    { eq: [{ length: { fromCodePoints: input } }, { count: input }] },
+    { forAll: [input, body] },
+  ] };
+  restoreConditionDag(condition);
+  const context = { arg: { value: Array<number>(16_384).fill(65) } };
+  const trace: ConditionEvaluation = {};
+  const observer = observeOccurrences({ add() {} }, () => assert.fail('Выдано частичное наблюдение'));
+  assert.equal(evaluateCondition(condition, context, observer, trace), null);
+  assert.deepEqual(trace.limits, ['evaluation-journal']);
+  assert.equal(evaluationThreshold('evaluation-journal', trace), 524_288);
+  assert.equal(evaluateCondition(condition, context, undefined, trace), true);
+  assert.equal(trace.limits, undefined);
 });
 
 test('Позиции сравнений count под let сохраняют доказательства и короткое замыкание', () => {

@@ -106,6 +106,7 @@ export interface Inspection {
   info: ExpressionInfo;
   diagnostics: (Diagnostic & { path: string })[];
   paths: string[];
+  usesSequences?: true;
 }
 
 export interface OperationVisit {

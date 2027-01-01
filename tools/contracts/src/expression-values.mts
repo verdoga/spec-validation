@@ -48,12 +48,17 @@ export function read(obj: unknown, path: string, root = true): unknown {
 }
 
 // Один счётчик на всю проверку, в том числе на функции, ключи и вложенные обходы.
-export type ValueBudgetLimit = 'work' | 'value-depth' | 'value-string-length' | 'value-expanded-size';
-export const valueBudgetCaps = { work: 100_000, depth: 64, string: 65_536, expandedSize: 100_000 } as const;
+export type ValueBudgetLimit = 'work' | 'value-depth' | 'value-string-length' | 'value-expanded-size' | 'value-key-units';
+export const valueBudgetCaps = { work: 100_000, depth: 64, string: 65_536, expandedSize: 100_000, keyUnits: 8_388_608 } as const;
 
 export function budget(work: number = valueBudgetCaps.work, observe?: (limit: ValueBudgetLimit) => void) {
-  let left = work, skipped = false;
+  let left = work, threshold = work, skipped = false, keyUnits = 0;
   const spend = (n = 1) => (left -= n) >= 0;
+  const fitsItems = (length: number) => {
+    if (length < valueBudgetCaps.expandedSize) return true;
+    observe?.('value-expanded-size');
+    return false;
+  };
   const text = (s: string) => {
     if (s.length <= valueBudgetCaps.string) return spend(Math.floor(s.length / 64));
     observe?.('value-string-length');
@@ -113,10 +118,23 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
   type KeyOptions = { preserveOrder: boolean; checkedExpression?: boolean };
   type KeyIndex = { shapes: Map<string, string>; marked: WeakMap<object, string> };
   function key(x: unknown, options?: KeyOptions, index?: KeyIndex): string | typeof unknown {
+    if (threshold > work && !options?.checkedExpression && (Array.isArray(x) || record(x)) && !size(x)) return unknown;
     const tokens: string[] = [];
     // Проверенный AST уже прошёл свой предел глубины. Длину его строк
     // учитываем в общем бюджете, ограничивая место под сохранённые ключи.
     const keyText = options?.checkedExpression ? (s: string) => spend(Math.floor(s.length / 8)) : text;
+    function emit(output: string[], first: string, second?: string) {
+      // Ключи могут остаться в Set или Map. Считаем экранированный текст,
+      // включая знаки JSON, даже если расширенный бюджет включится позже.
+      keyUnits += first.length + (second?.length ?? 0);
+      if (threshold > work && keyUnits > valueBudgetCaps.keyUnits) {
+        observe?.('value-key-units');
+        return false;
+      }
+      if (second === undefined) output.push(first);
+      else output.push(first, second);
+      return true;
+    }
     function append(v: unknown, depth: number, output: string[]): boolean {
       if (!spend()) return false;
       if (!options?.checkedExpression && depth > valueBudgetCaps.depth) { observe?.('value-depth'); return false; }
@@ -126,18 +144,17 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
         // Потерянные разряды JS-целого нельзя восстановить даже для
         // сравнения с точным значением внутри массива или объекта.
         if (n === undefined || n.startsWith('unsafe:') || !keyText(n)) return false;
-        output.push('n', n);
+        return emit(output, 'n', n);
       } else if (isOpaque(v)) {
         const type = fixtureType(v)!; // Конструктор Opaque всегда регистрирует тип.
         if (!keyText(v.$opaque) || !keyText(type)) return false;
-        output.push('o', JSON.stringify([type, v.$opaque]));
+        return emit(output, 'o', JSON.stringify([type, v.$opaque]));
       } else if (typeof v === 'string') {
         if (!keyText(v)) return false;
-        output.push(JSON.stringify(v));
-      } else if (v === null || typeof v === 'boolean') output.push(String(v));
+        return emit(output, JSON.stringify(v));
+      } else if (v === null || typeof v === 'boolean') return emit(output, String(v));
       else if (Array.isArray(v) || record(v)) return appendContainer(v, depth, output);
-      else return false;
-      return true;
+      return false;
     }
     function appendContainer(v: unknown[] | Record<string, unknown>, depth: number, output: string[]): boolean {
       const graph = index && conditionDag(v);
@@ -148,18 +165,16 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
             observe?.('value-depth');
             return false;
           }
-          output.push(previous);
-          return true;
+          return emit(output, previous);
         }
       }
       const parts = index ? [] : output;
       if (Array.isArray(v)) {
-        parts.push('[');
+        if (!emit(parts, '[')) return false;
         for (let i = 0; i < v.length; i++) {
-          if (!Object.hasOwn(v, i) || !append(v[i], depth + 1, parts)) return false;
-          parts.push(',');
+          if (!Object.hasOwn(v, i) || !append(v[i], depth + 1, parts) || !emit(parts, ',')) return false;
         }
-        parts.push(']');
+        if (!emit(parts, ']')) return false;
       } else {
         const fields = Object.keys(v);
         if (fields.length > left) {
@@ -168,20 +183,18 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
           return false;
         }
         if (!fields.every(keyText)) return false;
-        parts.push('{');
+        if (!emit(parts, '{')) return false;
         for (const field of options?.preserveOrder ? fields : fields.sort()) {
-          parts.push(JSON.stringify(field), ':');
-          if (!append(v[field], depth + 1, parts)) return false;
-          parts.push(',');
+          if (!emit(parts, JSON.stringify(field), ':') || !append(v[field], depth + 1, parts) || !emit(parts, ',')) return false;
         }
-        parts.push('}');
+        if (!emit(parts, '}')) return false;
       }
       if (index) {
         const shape = parts.join('');
         let id = index.shapes.get(shape);
         if (id === undefined) index.shapes.set(shape, id = '#' + index.shapes.size);
         if (graph) index.marked.set(v, id);
-        output.push(id);
+        return emit(output, id);
       }
       return true;
     }
@@ -197,6 +210,9 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
   }
   function equal(a: unknown, b: unknown): Truth {
     if (unavailable(a) || unavailable(b)) return unknown;
+    if (typeof a === 'string' && typeof b === 'string') {
+      return spend() && text(a) && spend() && text(b) ? a === b : unknown;
+    }
     if (isNumeric(a) && isNumeric(b)) {
       const order = compareNumbers(a, b);
       return order === undefined ? unknown : order === 0;
@@ -205,8 +221,14 @@ export function budget(work: number = valueBudgetCaps.work, observe?: (limit: Va
     return x === unknown || y === unknown ? unknown : x === y;
   }
   const fits = (x: unknown): x is FixtureValue => !!size(x);
-  return { unknown, missing, blocked, spend,
+  return { unknown, missing, blocked, spend, fitsItems,
     key: (x: unknown, options?: KeyOptions): string | typeof unknown => key(x, options),
     orderedExpressionKeys, equal, fits, exhausted: () => left < 0,
-    limited: () => skipped || left < 0, used: () => skipped || left < 0 ? work : work - left } as const;
+    limited: () => skipped || left < 0, used: () => skipped || left < 0 ? threshold : threshold - left,
+    extendWork(next: number) {
+      if (next <= threshold || left < 0) return;
+      left += next - threshold;
+      threshold = next;
+    },
+  } as const;
 }

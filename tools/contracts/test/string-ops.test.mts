@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { evaluateCondition as ev, validateCondition } from '../src/conditions.mjs';
+import { defaultLimits, withComputeLimits } from '../src/compute-limits.mjs';
+import type { ConditionEvaluation } from '../src/expression-run.mjs';
 import { stringOps } from '../src/string-ops.mjs';
 
 const x = { path: 'arg.x' };
@@ -92,6 +94,84 @@ test('Ограничены вход, рост строк, массивы и ра
   let left = 5;
   const context = { unknown, spend: (cost = 1) => (left -= cost) >= 0 };
   assert.equal(stringOps.replaceMapped.run(['aaaaa', 'a', 'b'], context), unknown);
+});
+
+test('fromCodePoints проверяет все точки и ограничивает результат в единицах UTF-16', () => {
+  const term = { fromCodePoints: x }, trace: ConditionEvaluation = {};
+  const verify = (codes: number[], expected: string) => ev({ eq: [term, expected] }, { arg: { x: codes } }, undefined, trace);
+  const ascii = Array<number>(65_536).fill(65);
+  assert.equal(verify(ascii, 'A'.repeat(ascii.length)), true);
+  assert.equal(trace.limits, undefined);
+  const astral = Array<number>(32_768).fill(0x1f600);
+  assert.equal(verify(astral, '😀'.repeat(astral.length)), true);
+  assert.equal(verify([...astral, 65], ''), null);
+  assert.deepEqual(trace.limits, ['string-units']);
+  assert.equal(verify([...ascii, 65], ''), null);
+  assert.deepEqual(trace.limits, ['string-units']);
+  ascii[ascii.length - 1] = 0xdfff;
+  assert.equal(verify(ascii, ''), null);
+  assert.equal(trace.limits, undefined);
+});
+
+test('Длинный текст проверяется целиком, даже если условие сравнивает только первую строку', () => {
+  const path = (name: string) => ({ path: name });
+  const text = path('text');
+  const firstLine = { substring: [text, 0, { indexOf: [text, '\n'] }] };
+  const points = { map: [{ range: [0, { count: x }] }, 'i', { at: [x, path('i')] }] };
+  const condition = { let: ['text', { fromCodePoints: points }, { and: [
+    { forAll: [x, { or: [{ eq: [path('item'), 10] }, { and: [
+      { ge: [path('item'), 32] }, { le: [path('item'), 126] },
+    ] }] }] },
+    { eq: [firstLine, path('result')] },
+  ] }] };
+  const line = 'a'.repeat(16_385), codes = [...Array<number>(line.length).fill(97), 10, 98];
+  const trace: ConditionEvaluation = {};
+  const verify = (result: string) => ev(condition, { arg: { x: codes }, result }, undefined, trace);
+  assert.equal(verify(line), true);
+  assert.equal(verify(line + 'a'), false);
+  codes[codes.length - 1] = 255;
+  assert.equal(verify(line), false);
+  assert.equal(trace.limits, undefined);
+});
+
+test('Обычный и увеличенный бюджеты вычисления ограничены отдельно от condition-work', () => {
+  const trace: ConditionEvaluation = {};
+  const range = { eq: [{ count: { range: [0, 75_000] } }, 75_000] };
+  const limits = { ...defaultLimits, 'condition-work': 200_000 };
+  assert.equal(withComputeLimits(limits, () => ev(range, {}, undefined, trace)), null);
+  assert.deepEqual(trace.limits, ['work']);
+
+  const nested = { forAll: [x, 'outer', { forAll: [x, 'inner', { eq: [{ path: 'inner' }, { path: 'outer' }] }] }] };
+  const condition = { and: [{ eq: [{ fromCodePoints: x }, 'A'.repeat(1024)] }, nested] };
+  assert.equal(ev(condition, { arg: { x: Array<number>(1024).fill(65) } }, undefined, trace), null);
+  assert.deepEqual(trace.limits, ['text-work']);
+});
+
+test('Увеличенный бюджет учитывает экранированный размер ключей коллекции', () => {
+  const key = [{ path: 'text' }, { path: 'item' }];
+  const condition = { let: ['text', { fromCodePoints: x }, { uniqueBy: [{ range: [0, 1800] }, key] }] };
+  const trace: ConditionEvaluation = {};
+  assert.equal(ev(condition, { arg: { x: Array<number>(512).fill(65) } }, undefined, trace), true);
+  assert.equal(ev(condition, { arg: { x: Array<number>(65_536).fill(0) } }, undefined, trace), null);
+  assert.deepEqual(trace.limits, ['value-key-units']);
+});
+
+test('Позиции переводов строк укладываются в предел длинного текста', () => {
+  const condition = { eq: [{ count: { positions: [{ fromCodePoints: x }, '\n'] } }, { count: x }] };
+  assert.equal(ev(condition, { arg: { x: Array<number>(16_385).fill(10) } }), true);
+});
+
+test('Срезы повторных длинных чтений проверяют весь общий префикс', () => {
+  const left = { path: 'initial' }, right = x, width = { path: 'width' };
+  const samePrefix = { let: ['width', { min: [{ count: left }, { count: right }] },
+    { eq: [{ slice: [left, 0, width] }, { slice: [right, 0, width] }] }] };
+  const condition = { let: ['initial', x, { always: samePrefix }] };
+  const x0 = Array<number>(17_000).fill(65), x1 = [...x0];
+  const args = [{ arg: { x: x0 } }, { arg: { x: x1 } }];
+  const context = { ...args[0], trace: args };
+  assert.equal(ev(condition, context), true);
+  x1[x1.length - 1] = 66;
+  assert.equal(ev(condition, context), false);
 });
 
 test('Линейный поиск совпадает с перебором коротких строк и шаблонов', () => {

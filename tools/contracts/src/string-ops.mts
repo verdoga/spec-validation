@@ -3,6 +3,7 @@ import type { OperatorContext } from './value-operators.mjs';
 
 export const stringOperatorCaps = { units: 65_536, items: 16_384 } as const;
 const { units: maxUnits, items: maxItems } = stringOperatorCaps;
+const codePointChunkSize = 1024;
 const cost = (units: number) => Math.ceil(units / 64);
 function valid(value: unknown, { spend, hitLimit }: OperatorContext): value is string {
   if (typeof value !== 'string') return false;
@@ -38,29 +39,39 @@ function codePoints(text: string, { spend, hitLimit }: OperatorContext) {
   return result;
 }
 
-function character(value: unknown) {
+function codePoint(value: unknown) {
   const n = safeInteger(value);
-  if (n !== undefined && n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff)) return String.fromCodePoint(n);
+  if (n !== undefined && n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff)) return n;
 }
 
 function fromCodePoints(values: unknown, { spend, hitLimit }: OperatorContext) {
   if (!Array.isArray(values)) return;
-  if (values.length > maxItems) { hitLimit?.('string-items'); return; }
+  // Каждая кодовая точка занимает хотя бы одну единицу UTF-16.
+  if (values.length > maxUnits) { hitLimit?.('string-units'); return; }
   if (!spend(values.length)) return;
-  const result = [];
-  for (const value of values) {
-    const point = character(value);
+  const chunks: string[] = [], points: number[] = [];
+  let units = 0;
+  for (let i = 0; i < values.length; i++) {
+    const point = Object.hasOwn(values, i) ? codePoint(values[i]) : undefined;
     if (point === undefined) return;
-    result.push(point);
+    units += point > 0xffff ? 2 : 1;
+    if (units > maxUnits) { hitLimit?.('string-units'); return; }
+    points.push(point);
+    if (points.length === codePointChunkSize) {
+      chunks.push(String.fromCodePoint(...points));
+      points.length = 0;
+    }
   }
-  return result.join('');
+  if (points.length) chunks.push(String.fromCodePoint(...points));
+  return chunks.join('');
 }
 
 const categories = new Map([
   ['L', /\p{L}/u], ['Nd', /\p{Nd}/u], ['P', /\p{P}/u], ['M', /\p{M}/u], ['White_Space', /\p{White_Space}/u],
 ]);
 function unicodeClass(value: unknown, name: string) {
-  const point = typeof value === 'string' ? value : character(value);
+  const n = codePoint(value);
+  const point = typeof value === 'string' ? value : n === undefined ? undefined : String.fromCodePoint(n);
   if (point && point.length <= 2 && point.isWellFormed() && length(point) === 1) {
     return categories.get(name)?.test(point);
   }
@@ -124,11 +135,12 @@ function indexOf(text: string, pattern: string) {
   if (pattern) return matches(text, pattern, true).next().value?.start ?? -1;
 }
 
-function positions(text: string, pattern: string, { spend, hitLimit }: OperatorContext) {
+function positions(text: string, pattern: string, { spend, hitLimit, textWork }: OperatorContext) {
   if (!pattern) return;
   const result = [];
   for (const { start } of matches(text, pattern, true)) {
-    if (result.length >= maxItems) { hitLimit?.('string-items'); return; }
+    // Непустой образец даёт не более одного вхождения на кодовую точку.
+    if (!textWork && result.length >= maxItems) { hitLimit?.('string-items'); return; }
     if (!spend()) return;
     result.push(start);
   }
