@@ -1,5 +1,5 @@
 import { predicate } from './coverage.mjs';
-import { acceptsOutcome } from './call-outcomes.mjs';
+import { acceptsFlowOutcomes, flowOutcomeIndex, flowSelector } from './flow-outcomes.mjs';
 import { validateCondition } from './conditions.mjs';
 import { replayChange } from './trace-relations.mjs';
 import { collectionSources, repeating, sequencePath, type CallOptions } from './iterations.mjs';
@@ -146,15 +146,20 @@ function dependencies(group: Rule[]): Dependencies {
   return { calls, allows, sites, byOperation };
 }
 
-function substitute(rule: Rule, { calls, allows, sites, byOperation }: Dependencies, ops: Operations): Modification {
-  const [before, result, to, , via] = rule.args;
-  const consumer = sites.get(to)?.args[2];
+type FlowOutcomeIndex = ReturnType<typeof flowOutcomeIndex>;
+
+function substitute(rule: Rule, { calls, allows, sites, byOperation }: Dependencies, ops: Operations,
+    selectionOf: FlowOutcomeIndex): Modification {
+  const [before, , to, , via] = rule.args;
+  const consumer = sites.get(to);
   const derived = rule.kind === 'derive';
   const mappers = byOperation.get(via) ?? [];
   // Выбор только по спецификации. Два набора примеров проверяют один и тот же вариант.
   for (const { args: [site, operation] } of calls) {
-    if (site === before || site === to || !ops.get(operation)?.returns.includes(result)) continue;
-    if (consumer?.after === site && consumer.on !== undefined && !acceptsOutcome(consumer.on, result)) continue;
+    if (site === before || site === to) continue;
+    const producer = ops.get(operation);
+    const selection = producer && selectionOf(rule, producer);
+    if (!selection || !acceptsFlowOutcomes(flowSelector(site, consumer), selection.outcomes)) continue;
     if (derived) {
       if (!mappers.some(mapper => mapper !== site && mapper !== to &&
           allows(rule, [[site, mapper], [mapper, to]]))) continue;
@@ -224,7 +229,7 @@ function target(rule: Rule, alternatives: Alternatives): Modification {
 }
 
 function change(kind: MutationKind, rule: Rule, ops: Operations, alternatives: Alternatives,
-    order: () => Dependencies): (Modification & { metric: MutationMetric }) | undefined {
+    order: () => Dependencies, flowSelection: FlowOutcomeIndex): (Modification & { metric: MutationMetric }) | undefined {
   switch (kind) {
     case 'transitionTarget':
       if (rule.kind === 'transition') return { metric: 'transitions', ...target(rule, alternatives) };
@@ -237,7 +242,7 @@ function change(kind: MutationKind, rule: Rule, ops: Operations, alternatives: A
     case 'replaceSource':
       if (parentFlow(rule.kind)) return { metric: 'flows', ...substituteParent(rule, order(), ops) };
       if (rule.kind === 'flow' || rule.kind === 'derive') {
-        return { metric: 'flows', ...substitute(rule, order(), ops) };
+        return { metric: 'flows', ...substitute(rule, order(), ops, flowSelection) };
       }
       break;
     default: {
@@ -266,6 +271,7 @@ function change(kind: MutationKind, rule: Rule, ops: Operations, alternatives: A
 export function* plans(ir: Spec, kinds: readonly MutationKind[]): Generator<MutationPlan> {
   const ops = new Map(ir.operations?.map(op => [op.id, op]));
   const alternatives = transitionAlternatives(ir);
+  const flowSelection = flowOutcomeIndex(ir);
   const groups = Map.groupBy(ir.rules, rule => rule.owner);
   const orders = new Map<string, Dependencies>();
   // Группы нужны только для индекса зависимостей. Порядок выдачи остаётся исходным.
@@ -277,7 +283,7 @@ export function* plans(ir: Spec, kinds: readonly MutationKind[]): Generator<Muta
     };
     for (const kind of mutationKinds) {
       if (!kinds.includes(kind)) continue;
-      const modification = change(kind, rule, ops, alternatives, order);
+      const modification = change(kind, rule, ops, alternatives, order, flowSelection);
       if (!modification) continue;
       const { metric, before, after, args, skip } = modification;
       const replacement = { ...rule, args: args ?? rule.args, [replayChange]: kind };

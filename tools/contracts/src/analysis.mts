@@ -20,6 +20,7 @@ import { checkParentFlow, dynamicReturnIndex, parentFlow } from './parent-flow.m
 import { checkTiming, timingPolicy } from './timing.mjs';
 import { behavioralRule } from './formalization.mjs';
 import { acceptsOutcome } from './call-outcomes.mjs';
+import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import { planFocus, type AnalysisFocus, type FocusReport } from './analysis-focus.mjs';
 import { ruleSignatures } from './analysis-signatures.mjs';
 import { currentLimits, measureComputation, withRule, type ComputeLimits, type ComputeUsage } from './compute-limits.mjs';
@@ -94,10 +95,12 @@ function list<T>(index: Map<string, T[]>, id: string, value: T) {
   if (rows) rows.push(value);
   else index.set(id, [value]);
 }
-function connect(graph: MultiDirectedGraph, x: string, kind: string, y: string, rule?: Rule, details: Attributes = {}) {
+function connect(graph: MultiDirectedGraph, x: string, kind: string, y: string, rule?: Rule, details: Attributes = {}, outcome?: string) {
   const edge = { kind, ...details };
   if (rule) Object.assign(edge, { rule: rule.id, owner: rule.owner, source: rule.source });
-  graph.mergeDirectedEdgeWithKey(JSON.stringify([x, kind, y, rule?.id]), x, y, edge);
+  const key = [x, kind, y, rule?.id];
+  if (outcome !== undefined) key.push(outcome);
+  graph.mergeDirectedEdgeWithKey(JSON.stringify(key), x, y, edge);
 }
 
 /** Итеративный обход Коса́райю. Параллельные дуги учитываются в степени и ранге. */
@@ -877,6 +880,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   // После регистрации всех шагов и порядка проверяем происхождение и направление данных.
   const flowProgress = progressGroup('проверка происхождения данных', 'правил просмотрено', rulesToCheck.length);
   let flowProcessed = 0;
+  const flowReturns = new Map<Operation, ReadonlySet<string>>();
   for (const r of rulesToCheck) {
     flowProgress?.(flowProcessed++, ops.has(r.owner) ? r.owner : undefined, undefined, r.id);
     const { owner, kind, args } = r;
@@ -894,7 +898,9 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       continue;
     }
     const sourceOp = ops.get(producer.args[1]), targetOp = ops.get(consumer.args[1]);
-    if (!sourceOp?.returns.includes(result) || result === 'void') {
+    if (sourceOp && !flowReturns.has(sourceOp)) flowReturns.set(sourceOp, new Set(sourceOp.returns));
+    const selection = sourceOp && flowOutcomes(index, r, flowReturns.get(sourceOp)!);
+    if (!sourceOp || !selection) {
       report(r, 'flow.result', 'Шаг ' + from + ' не возвращает значение ' + result);
       continue;
     }
@@ -903,11 +909,12 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       report(r, 'flow.parameter', 'Параметр ' + target + ' не принадлежит операции ' + consumer.args[1]);
       continue;
     }
-    if (consumer.args[2]?.after === from && consumer.args[2]?.on !== undefined &&
-        !acceptsOutcome(consumer.args[2].on, result)) {
+    const on = flowSelector(from, consumer);
+    const wrongOutcome = !acceptsFlowOutcomes(on, selection.outcomes);
+    if (wrongOutcome) {
       report(r, 'flow.outcome', 'Исход потока не соответствует условию запуска ' + to);
     }
-    orderEdge(r, from, to, 'flow.order');
+    if (!selection.grouped) orderEdge(r, from, to, 'flow.order');
     const provided = flowTypes(result, field);
     if (!provided) {
       report(r, 'flow.field', 'Неизвестный или необязательный путь результата ' + result + '.' + field);
@@ -928,10 +935,18 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       }
     } else if (!provided.every(id => accepts(param.type, id))) {
       report(r, 'flow.type', 'Нельзя передать ' + provided.join(' | ') + ' в ' + target + ' типа ' + param.type);
+      if (selection.grouped) continue;
     }
-    const origin = sourceOp.id + '::result:' + result;
-    connect(data, origin, 'produces', key(owner, from), r);
-    connect(data, key(owner, from), kind, key(owner, to), r, { origin, result, target, via, field });
+    if (selection.grouped) {
+      if (wrongOutcome) continue;
+      orderEdge(r, from, to, 'flow.order');
+    }
+    for (const outcome of selection.outcomes) {
+      const origin = sourceOp.id + '::result:' + outcome;
+      connect(data, origin, 'produces', key(owner, from), r);
+      const details = { origin, result: outcome, target, via, field, ...(selection.grouped && { conditional: true }) };
+      connect(data, key(owner, from), kind, key(owner, to), r, details, selection.grouped ? outcome : undefined);
+    }
     connect(data, key(owner, to), 'supplies', target, r);
     if (via) {
       connect(data, key(owner, from), 'transform', via, r);

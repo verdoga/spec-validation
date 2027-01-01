@@ -211,6 +211,44 @@ test('совпадающие поля двух результатов сохра
   assert.equal(full.results.find(r => r.kind === 'reverseOrder').reason, 'order-conflict');
 });
 
+test('подмена источника группы проверяет доступный исход и сохраняет весь набор вариантов', async t => {
+  const ir = await fixture(t, `
+    enum Site { source, partial, mirror, save }
+    model Busy { revision: int32; }
+    model Denied { revision: int32; }
+    model Missing { }
+    alias Failures = Busy | Denied;
+    op read(): Failures | Missing;
+    op readOne(): Busy;
+    op save(revision: int32): void;
+    @call(Site.source, read)
+    @call(Site.partial, readOne)
+    @call(Site.mirror, read)
+    @call(Site.save, save, {after: Site.source})
+    @flow(Site.source, Failures, Site.save, save::parameters.revision, {field: "revision"})
+    op submit(): void;`);
+  const start = `When I call App.submit() as p
+    And I call App.read() as source at p.App.Site.source
+    Then source is App.Busy = {"revision":1}
+    When I call App.readOne() as only at p.App.Site.partial
+    Then only is App.Busy = {"revision":1}
+    When I call App.read() as mirror at p.App.Site.mirror`;
+  const save = 'When I call App.save(revision=$source.revision) as saved at p.App.Site.save';
+  const denied = 'Then mirror is App.Denied = {"revision":1}';
+  const end = 'Then p is void';
+  const check = (...steps: string[]) => scores(ir, [example(ir, [start, ...steps, end].join('\n'))], 'replaceSource').results[0];
+  const observed = check(denied, save);
+  assert.equal(observed.after, 'App.Site.mirror');
+  diagnostic(observed, 'FLOW_ORIGIN');
+  for (const unobserved of [check(save, denied), check('Then mirror is App.Missing', save)]) {
+    assert.equal(unobserved.after, observed.after);
+    assert.equal(unobserved.reason, 'alternative-unobserved');
+  }
+  const withoutMirror = { ...ir, rules: ir.rules.filter(rule =>
+    rule.kind !== 'call' || rule.args[0] !== 'App.Site.mirror') };
+  assert.equal(scores(withoutMirror, [], 'replaceSource').results[0].reason, 'no-alternative');
+});
+
 test('источник @derive должен быть доступен до вызова преобразователя', async t => {
   const ir = await fixture(t, `
     enum Site { approved, other, parse, save }

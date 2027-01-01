@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { analyzeSpec, compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+import { analyzeDataFlow } from '../src/dataflow.mjs';
 
 async function fixture(t: TestContext, declarations: string) {
   const root = await mkdtemp(join(tmpdir(), 'flow-unions-'));
@@ -32,6 +33,133 @@ const direct = `
   @call(Site.write, write, {after: Site.read, on: Receipt})
   @flow(Site.read, Receipt, Site.write, write::parameters.name, {field: "place.label"})
   op send(): void;`;
+
+test('один @flow связывает два отказа и подтверждает фактический исход источника', async t => {
+  const root = await fixture(t, `
+    enum Extra { mirror }
+    model Ready { label: string; }
+    model Busy { label: string; }
+    model Denied { label: string; }
+    op read(): Ready | Busy | Denied;
+    op write(name: string): void;
+    @call(Site.read, read)
+    @call(Extra.mirror, read)
+    @call(Site.write, write, {after: Site.read})
+    @flow(Site.read, Busy | Denied, Site.write, write::parameters.name, {field: "label"})
+    op send(): void;`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  const { data, diagnostics } = analyzeSpec(ir);
+  assert.deepEqual(diagnostics, []);
+  const flow = ir.rules.find(rule => rule.kind === 'flow')!;
+  const edges = data.filterEdges((_, attrs) => attrs.kind === 'flow').map(id => data.getEdgeAttributes(id));
+  assert.deepEqual(edges.map(attrs => [attrs.rule, attrs.result, attrs.origin, attrs.conditional]), [
+    [flow.id, 'Mail.Busy', 'Mail.read::result:Mail.Busy', true],
+    [flow.id, 'Mail.Denied', 'Mail.read::result:Mail.Denied', true],
+  ]);
+  const body = (type: string, reference = '$r.label', mirror = 'Mail.Denied') => `When I call Mail.send() as p
+    And I call Mail.read() as r at p.Mail.Site.read
+    Then r is Mail.${type} = {"label":"same"}
+    When I call Mail.read() as m at p.Mail.Extra.mirror
+    Then m is ${mirror} = {"label":"same"}
+    When I call Mail.write(name=${reference}) as w at p.Mail.Site.write
+    Then p is void`;
+  for (const type of ['Busy', 'Denied']) {
+    const feature = parseFeature('Feature: Route\nScenario: Transfer\n' + body(type));
+    assert.deepEqual(feature.diagnostics, []);
+    const { graph, scenario, diagnostics: errors } = simulate(ir, feature.scenarios[0]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(scenario.hits.flows, [flow.id]);
+    const link = graph.findEdge((_, attrs) => attrs.kind === 'dataFlow')!;
+    assert.equal(graph.getEdgeAttribute(link, 'result'), 'Mail.' + type);
+    const audit = analyzeDataFlow(ir, { graph, scenarios: [scenario] });
+    assert.equal(audit.results.linked, 2);
+    assert.equal(audit.inputs.linked, 1);
+    assert.equal(audit.transfers.linked, 1);
+  }
+  run(ir, body('Busy', '$m.label'), 'FLOW_ORIGIN');
+  run(ir, body('Busy', '$m.label', 'Mail.Ready'), 'FLOW_ORIGIN');
+  run(ir, body('Denied', '"same"'), 'FLOW_ORIGIN');
+  assert.deepEqual(run(ir, body('Ready')).hits.flows, []);
+  const late = body('Busy').replace('    Then r is Mail.Busy = {"label":"same"}\n', '')
+    .replace('    Then p is void', '    Then r is Mail.Busy = {"label":"same"}\n    And p is void');
+  run(ir, late, 'FLOW_ORIGIN');
+  const withoutRead = { ...ir, rules: ir.rules.map(rule => {
+    if (rule.kind !== 'call' || rule.args[0] === 'Mail.Extra.mirror') return rule;
+    return { ...rule, args: [...rule.args.slice(0, 2), { when: rule.args[0] !== 'Mail.Site.read' }] };
+  }) };
+  const omitted = body('Busy', '$m.label').replace(/    And I call Mail\.read\(\) as r[^\n]*\n    Then r[^\n]*\n/, '');
+  run(withoutRead, omitted, 'FLOW_ORIGIN');
+});
+
+test('в повторных вызовах группа сохраняет номера источников и засчитывает вариант один раз', async t => {
+  const root = await fixture(t, `
+    op read(): "ok" | "busy" | "denied";
+    op write(name: string): void;
+    union Retriable { "busy" }
+    union Failed { "busy", Retriable, "denied" }
+    @call(Site.read, read, {count: 2})
+    @call(Site.write, write, {after: Site.read, count: 2})
+    @flow(Site.read, Failed, Site.write, write::parameters.name)
+    op send(): void;`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const flow = ir.rules.find(rule => rule.kind === 'flow')!;
+  const body = (first: string, argument: string, second = '$b') => `When I call Mail.send() as p
+    And I call Mail.read() as a at p.Mail.Site.read
+    Then a is "${first}"
+    When I call Mail.read() as b at p.Mail.Site.read
+    Then b is "denied"
+    When I call Mail.write(name=${argument}) as x at p.Mail.Site.write
+    And I call Mail.write(name=${second}) as y at p.Mail.Site.write
+    Then p is void`;
+  assert.deepEqual(run(ir, body('busy', '$a')).hits.flows, [flow.id, flow.id]);
+  assert.deepEqual(run(ir, body('ok', '$a')).hits.flows, [flow.id]);
+  run(ir, body('busy', '$b', '$a'), 'FLOW_ORIGIN');
+  run(ir, body('ok', '$b'), 'FLOW_ORIGIN');
+  const exact = ['"busy"', '"denied"'].map(type => ({...flow, id: flow.id + type,
+    args: [flow.args[0], type, ...flow.args.slice(2)]}));
+  run({ ...ir, rules: [...ir.rules.filter(rule => rule !== flow), ...exact] }, body('busy', '$a'), 'FLOW_ORIGIN');
+});
+
+test('группа с неверным вариантом не создаёт графовых рёбер и обязательств', async t => {
+  const transfer = (name: string, outcomes: string, field = 'label', on?: string, target = 'write') => `
+    @call(Site.read, read)
+    @call(Site.write, ${target}${on ? ', {after: Site.read, on: ' + on + '}' : ''})
+    @flow(Site.read, ${outcomes}, Site.write, ${target}::parameters.name${field ? ', {field: "' + field + '"}' : ''})
+    op ${name}(): void;`;
+  const root = await fixture(t, `
+    model Busy { label: string; }
+    model Denied { label: string; }
+    model Foreign { label: string; }
+    model NoLabel { position: string; }
+    model BadLabel { label: int32; }
+    model OptionalLabel { label?: string; }
+    union Empty { }
+    op read(): Busy | Denied | NoLabel | BadLabel | OptionalLabel | void;
+    op write(name: string): void;
+    op acceptBusy(name: Busy): void;
+    ${transfer('foreign', 'Busy | Foreign')}
+    ${transfer('voidMember', 'Busy | void')}
+    ${transfer('empty', 'Busy | Empty')}
+    ${transfer('missing', 'Busy | NoLabel')}
+    ${transfer('incompatible', 'Busy | BadLabel')}
+    ${transfer('narrow', 'Busy | Denied', '', undefined, 'acceptBusy')}
+    ${transfer('optional', 'Busy | OptionalLabel')}
+    ${transfer('filtered', 'Busy | Denied', 'label', 'Busy')}`);
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  assert.deepEqual(ir.diagnostics, []);
+  const { data, diagnostics } = analyzeSpec(ir);
+  const expected = [['foreign', 'flow.result'], ['voidMember', 'flow.result'], ['empty', 'flow.result'],
+    ['missing', 'flow.field'], ['incompatible', 'flow.type'], ['narrow', 'flow.type'], ['optional', 'flow.field'],
+    ['filtered', 'flow.outcome']];
+  assert.deepEqual(diagnostics.map(d => [d.owner, d.code]), expected.map(([owner, code]) => ['Mail.' + owner, code]));
+  assert.deepEqual(data.filterEdges((_, attrs) => attrs.kind === 'flow'), []);
+  const audit = analyzeDataFlow(ir);
+  assert.equal(audit.inputs.linked, 0);
+  assert.equal(audit.results.linked, 0);
+});
 
 test('общая ссылка работает с известной ветвью, при совпадении форм и без фикстуры', async t => {
   const root = await fixture(t, `

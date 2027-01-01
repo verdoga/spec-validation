@@ -1,3 +1,4 @@
+import { flowOutcomeIndex } from './flow-outcomes.mjs';
 import type { Diagnostic, Operation, Rule, SourceLocation, Spec } from './model.mjs';
 
 export interface ResourceEvent {
@@ -111,7 +112,7 @@ export function resourceIndex(ir: Spec) {
     if (result) return result.get(outcome) ?? { kind: 'inactive' };
     return inputs.get(rule.args[0]) ?? { kind: 'unknown' };
   }
-  return { operations, rules, effects, binding };
+  return { operations, rules, effects, binding, flowOutcomes: flowOutcomeIndex(ir) };
 }
 
 export type ResourceIndex = ReturnType<typeof resourceIndex>;

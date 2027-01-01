@@ -193,6 +193,12 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
   }
   const order = ordered(sites);
   if (order.length !== sites.size) return finding('resource.unknown', 'Не определён порядок зависимых шагов');
+  const flows = new Map<Rule, NonNullable<ReturnType<ResourceIndex['flowOutcomes']>>>();
+  for (const rule of related) if (rule.kind === 'flow') {
+    const source = sites.get(rule.args[0]);
+    const selection = source && index.flowOutcomes(rule, source.op);
+    if (selection) flows.set(rule, selection);
+  }
 
   // Если подробный перебор заведомо не помещается, соседние варианты
   // обычного шага в цепочке after равнозначны только тогда, когда сам
@@ -222,6 +228,10 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
       const [a, b, c, d, opts] = rule.args;
       if (rule.kind === 'returnFlow' && c !== outcome ||
           rule.kind === 'inputFlow' && !active.has(b) || rule.kind === 'flow' && !active.has(c)) continue;
+      const selection = flows.get(rule), source = outcomeType(active.get(a));
+      // При исходе за пределами группы это правило не связывает вход
+      // и не мешает потоку, который действует в текущей ветви.
+      if (selection?.grouped && source !== undefined && !selection.outcomes.has(source)) continue;
       const applies = predicate(rule) === undefined || enabled(rule, ctx ??= context(parent, outcome, active));
       if (applies === null) return finding('resource.unknown', 'Не определено условие ' + rule.id,
         example, outcome, undefined, [], rule);
@@ -237,7 +247,7 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
         const input = rule.kind === 'inputFlow';
         const target = (input ? b : c) + '::' + parameterName(input ? c : d);
         const origin = input ? '::' + parameterName(a) + projection(d)
-          : outcomeType(active.get(a)) === b ? a + projection(opts) : undefined;
+          : source !== undefined && selection?.outcomes.has(source) ? a + projection(opts) : undefined;
         inputs.set(target, inputs.has(target) && inputs.get(target) !== origin ? undefined : origin);
         refs.set(target, rule);
       }

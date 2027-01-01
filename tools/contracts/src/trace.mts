@@ -341,8 +341,10 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
       const [origin, ...field] = ref.split('.');
       const [source, argument] = origin.split('::');
       const ruleIds = confirmed && flowRules.get(name);
+      const result = confirmed ? call.flowResults?.get(name) : undefined;
       edge(key(source), 'dataFlow', id, { ...(argument && { argument: field.shift() }), ...plan,
         field: field.join('.'), parameter: name,
+        ...(result !== undefined && { result }),
         ...(ruleIds && { rule: ruleIds[0], rules: ruleIds }) });
     }
     for (const [name, rule] of protocols) {

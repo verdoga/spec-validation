@@ -4,6 +4,7 @@ import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
 import { dynamicReturnIndex, parameterName } from './parent-flow.mjs';
 import { checkStateFlows, type StateFlowLink } from './state-flow-analysis.mjs';
+import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import { validateCondition } from './conditions.mjs';
 import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import type { Diagnostic, Operation, ReportRule, Rule, Spec } from './model.mjs';
@@ -13,6 +14,7 @@ interface Signature {
   parameters: Map<string, string>;
   inputs: Set<string>;
   results: Set<string>;
+  outcomes: Set<string>;
 }
 interface Link { conditional: boolean; valueOnly: boolean }
 export interface Site {
@@ -35,7 +37,7 @@ export type DataFlowIndex = ReturnType<typeof indexDataFlow>;
 function signature(op: Operation): Signature {
   return { op, parameters: new Map(op.parameters.map(p => [op.id + '::parameters.' + p.name, p.type])),
     inputs: new Set(op.parameters.filter(p => !p.optional).map(p => p.name)),
-    results: new Set(op.returns.filter(type => type !== 'void')) };
+    results: new Set(op.returns.filter(type => type !== 'void')), outcomes: new Set(op.returns) };
 }
 
 function connect(site: Site, kind: 'inputs' | 'results', name: string, conditional: boolean, valueOnly = false) {
@@ -48,6 +50,7 @@ function connect(site: Site, kind: 'inputs' | 'results', name: string, condition
 export function indexDataFlow(ir: Spec) {
   const scopes = new Map<string, Scope>(), signatures = new Map<string, Signature>();
   const rules = new Map<string, Rule>(), snapshots = new Map<string, Rule>();
+  const flowGroups = new Map<string, ReadonlySet<string>>();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
   function get(name: string) {
     const op = ops.get(name);
@@ -130,9 +133,18 @@ export function indexDataFlow(ir: Spec) {
     } else if (kind === 'flow' || kind === 'derive') {
       const source = sites.get(a), target = sites.get(c);
       const expected = target?.signature.parameters.get(d);
-      if (!source?.signature.results.has(b) || !target || !expected) continue;
-      const when = conditional || source.conditional || target.conditional;
-      connect(source, 'results', b, when);
+      if (!source || !target || !expected) continue;
+      const selection = flowOutcomes(index(), rule, source.signature.outcomes);
+      if (!selection) continue;
+      if (selection.grouped) {
+        if (source === target) continue;
+        const provided = index().flowTypes(b, via?.field);
+        if (!provided?.every(type => accepts(expected, type)) ||
+            !acceptsFlowOutcomes(flowSelector(a, target.rule), selection.outcomes)) continue;
+        flowGroups.set(rule.id, selection.outcomes);
+      }
+      const when = conditional || source.conditional || target.conditional || selection.partial;
+      for (const outcome of selection.outcomes) connect(source, 'results', outcome, when);
       connect(target, 'inputs', parameterName(d), when);
       if (kind === 'derive') {
         // В правиле указана операция, а не место преобразования. Из
@@ -200,5 +212,5 @@ export function indexDataFlow(ir: Spec) {
       scope.connected = true;
     },
   });
-  return { scopes, rules, accepts, limited, diagnostics, stateFlows };
+  return { scopes, rules, accepts, limited, diagnostics, stateFlows, flowGroups };
 }

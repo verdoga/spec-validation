@@ -194,6 +194,32 @@ And w is void`);
   assert.equal(report.contracts.released, 1);
 });
 
+test('происхождение ключа ресурса определяется по фактическому исходу группы', async t => {
+  const ir = await fixture(t, `scalar Ticket;
+    enum S { take, drop }
+    model Ready { ticket: Ticket; }
+    model Resumed { ticket: Ticket; }
+    model Queued { ticket: Ticket; }
+    model Retried { ticket: Ticket; }
+    model Empty { }
+    union Immediate { Ready, Resumed }
+    union Deferred { Queued, Retried }
+    @acquires(Ticket) op open(): Immediate | Deferred | Empty;
+    @releases(Ticket) op close(ticket: Ticket): void;
+    @call(S.take, open)
+    @call(S.drop, close, {after: S.take, when: {not: {eq: [{path: "steps.App.S.take.type"}, "App.Empty"]}}})
+    @flow(S.take, Immediate, S.drop, close::parameters.ticket, {field: "ticket"})
+    @flow(S.take, Deferred, S.drop, close::parameters.ticket, {field: "ticket"})
+    op run(): void;`);
+  const report = analyzeResources(ir);
+  assert.deepEqual(report.diagnostics, []);
+  assert.deepEqual(report.contracts, { paths: 5, acquired: 4, released: 4, delegated: 0, leaks: 0 });
+  const missing = analyzeResources({ ...ir, rules: ir.rules.filter(rule =>
+    rule.kind !== 'flow' || rule.args[1] !== 'App.Deferred') });
+  assert.deepEqual(missing.findings.map(item => [item.code, item.count]), [['resource.unknown', 2]]);
+  assert.equal(missing.contracts.released, 2);
+});
+
 test('в статике учитываются все исходы, пропуск очистки, @finally и отсутствие @flow', async t => {
   function chain(owner: string, condition: string, final = '', flow = true) {
     return `

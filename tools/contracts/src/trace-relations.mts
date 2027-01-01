@@ -7,6 +7,7 @@ import { checkInput, checkReturn } from './trace-parent-flow.mjs';
 import { suppliedReference } from './trace-references.mjs';
 import { parameterName, projection } from './parent-flow.mjs';
 import { acceptsOutcome, matchesOutcome } from './call-outcomes.mjs';
+import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import type { CallOptions } from './iterations.mjs';
 import type { Parameter, Rule } from './model.mjs';
 import type { MutationKind } from './mutation-operators.mjs';
@@ -62,22 +63,46 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
   const options: { field?: string } | undefined = rule.args[derive ? 5 : 4];
   const suffix = projection(options);
   const sites = call.sites!, site = sites.get(source)!, destination = sites.get(target)!;
-  const origins = site.outcomes.get(type) ?? [];
+  const first = destination.all[0];
+  if (!first) return;
+  const invalid = (consumer: Call) =>
+    stop('FLOW_ORIGIN', 'Неверный источник аргумента ' + param + ' для ' + target, consumer.step, rule);
+  const selection = flowOutcomes(index, rule, site.all[0]?.signature.outcomes);
+  if (!selection) return invalid(first);
+  const { grouped, outcomes } = selection;
+  const direct: CallOptions | undefined = destination.rule.args[2];
+  const directOn = flowSelector(source, destination.rule);
+  if (grouped) {
+    if (site === destination) return invalid(first);
+    const expected = first.op.parameters.find(parameter => first.op.id + '::parameters.' + parameter.name === param);
+    const provided = index.flowTypes(type, options?.field);
+    if (!expected || !provided?.every(id => index.accepts(expected.type, id)) ||
+        !acceptsFlowOutcomes(directOn, outcomes)) return invalid(first);
+  }
+  const selected = (outcome?: string): outcome is string => outcome !== undefined && outcomes.has(outcome);
+  const outside = grouped && site.all.length > 0 && !site.outcomes.has(undefined) &&
+    ![...outcomes].some(outcome => site.outcomes.has(outcome));
   const replacement = rule[replayChange] === 'replaceSource';
-  const available = (c: Call | null) => c && c.type === type && (!options?.field ||
-    !index.project({ type, value: c.result, origin: c.step.alias }, options.field.split('.')).error);
-  const returnedAt = (origin: Call) => origin.returnAt ?? origin.context.index + 1;
+  const fields = typeof options?.field === 'string' && options.field ? options.field.split('.') : undefined;
+  const available = (c: Call | null) => c && selected(c.type) && (!fields ||
+    !index.project({ type: c.type, value: c.result, origin: c.step.alias }, fields).error);
+  const returnedAt = (origin: Call) => origin.returnAt ?? (grouped ? origin.confirmedAt : undefined) ?? origin.context.index + 1;
   const earliest = new Map<boolean | undefined, Call | undefined>();
   const selector = (options?: CallOptions) => options?.after === source ? options.on : undefined;
   function alternative(direct?: CallOptions, mapper?: CallOptions) {
     const a = selector(direct), b = selector(mapper);
-    if (a !== undefined && !acceptsOutcome(a, type) || b !== undefined && !acceptsOutcome(b, type)) return;
+    if (!grouped && (a !== undefined && !acceptsOutcome(a, type) || b !== undefined && !acceptsOutcome(b, type))) return;
     if (typeof a === 'boolean' && typeof b === 'boolean' && a !== b) return;
     const value = typeof a === 'boolean' ? a : typeof b === 'boolean' ? b : undefined;
     if (!earliest.has(value)) {
       let first: Call | undefined;
-      for (const origin of origins) if ((value === undefined || matchesOutcome(value, type, origin.result)) &&
-          (!first || returnedAt(origin) < returnedAt(first)) && available(origin)) first = origin;
+      for (const outcome of outcomes) {
+        if (a !== undefined && !acceptsOutcome(a, outcome) || b !== undefined && !acceptsOutcome(b, outcome)) continue;
+        for (const origin of site.outcomes.get(outcome) ?? []) {
+          if ((value === undefined || matchesOutcome(value, outcome, origin.result)) &&
+              (!first || returnedAt(origin) < returnedAt(first)) && available(origin)) first = origin;
+        }
+      }
       earliest.set(value, first);
     }
     return earliest.get(value);
@@ -93,13 +118,18 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
     const expectedMapper = mapper && pairedProducer(mapper, consumer, sites);
     // При отборе по исходу на шаге преобразования его номер уже
     // относится к отфильтрованной последовательности источников.
-    const direct: CallOptions | undefined = destination.rule.args[2];
     const mapperOptions: CallOptions | undefined = mapper?.rule.args[2];
     let expected = pairedProducer(site, consumer, sites);
     if (mapper && receiver && !(direct?.after === source && direct.on !== undefined)) {
       const viaSource = pairedProducer(site, receiver, sites);
       if (viaSource !== undefined) expected = viaSource;
     }
+    const input = receiver?.signature.required[0];
+    const ref = derive ? (receiver && input && suppliedReference(receiver, input.name)) : actual;
+    const producer = ref && call.aliases?.get(ref.split('.', 1)[0]);
+    if (outside && expected === undefined) continue;
+    if (grouped && expected?.type !== undefined && !selected(expected.type) &&
+        !(producer && producer.step.site === source && selected(producer.type))) continue;
     if (replacement) {
       // Для мутации альтернативный источник должен быть доступен
       // к моменту передачи. В @derive это сам преобразователь.
@@ -107,16 +137,13 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
       if (!origin || !receiver || returnedAt(origin) > receiver.context.index ||
           !allows(origin, direct) || !allows(origin, mapperOptions)) continue;
     }
-    const input = receiver?.signature.required[0];
-    const ref = derive ? (receiver && input && suppliedReference(receiver, input.name)) : actual;
-    const producer = ref && call.aliases?.get(ref.split('.', 1)[0]);
-    const matches = producer && receiver && producer.step.site === source && producer.type === type &&
+    const matches = producer && receiver && producer.step.site === source && selected(producer.type) &&
       allows(producer, direct) && allows(producer, mapperOptions) &&
       (expected === undefined || producer === expected) && ref === producer.step.alias + suffix &&
-      producer.context.index < receiver.context.index && (!derive ||
+      producer.context.index < receiver.context.index && (!grouped || returnedAt(producer) <= receiver.context.index) && (!derive ||
         (receiver.op.id === rule.args[4] && receiver.step.site !== source && receiver.step.site !== target &&
           receiver.context.index < consumer.context.index && (expectedMapper === undefined || receiver === expectedMapper)));
-    if (!matches) stop('FLOW_ORIGIN', 'Неверный источник аргумента ' + param + ' для ' + target, consumer.step, rule);
+    if (!matches) invalid(consumer);
     if (derive && receiver && input) {
       // Один преобразователь может снабжать несколько получателей. У его
       // входа одно ребро, проверенное тем же правилом, что и выходы.
@@ -126,6 +153,7 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
     }
     if (!consumer.flowRules.has(name)) consumer.flowRules.set(name, []);
     consumer.flowRules.get(name)!.push(rule.id);
+    if (grouped && producer && producer.type !== undefined) (consumer.flowResults ??= new Map()).set(name, producer.type);
     hit('flows', rule.id);
   }
 }

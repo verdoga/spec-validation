@@ -183,6 +183,7 @@ export interface Call extends TimingCall<CallStep> {
   protocols: Map<string, string>;
   transitions?: Map<string, TransitionGroup>;
   flowRules: Map<string, string[]>;
+  flowResults?: Map<string, string>;
   sites?: Map<string, Site>;
   aliases?: Map<string, Call>;
   byOperation?: Map<string, Call>;

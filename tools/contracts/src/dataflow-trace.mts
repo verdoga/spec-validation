@@ -81,7 +81,12 @@ function matches(index: DataFlowIndex, rule: Rule | undefined, edge: Edge, from:
   if (from.parent !== to.parent || owner !== from.site?.rule.owner || owner !== to.site?.rule.owner) return false;
   const producer = source === a && from.outcome === b;
   const consumer = target === c && d === to.operation + '::parameters.' + parameter;
-  if (kind === 'flow') return producer && consumer && field === (via?.field ?? '') && matchesGuard(to.site, from);
+  if (kind === 'flow') {
+    const group = index.flowGroups.get(rule.id);
+    const selected = group ? source === a && from.outcome !== undefined && group.has(from.outcome) &&
+      edge.result === from.outcome : producer && from.site.signature.results.has(b);
+    return selected && consumer && field === (via?.field ?? '') && matchesGuard(to.site, from);
+  }
   if (kind !== 'derive') return false;
   if (producer && target !== a && target !== c && to.operation === via) {
     return to.site.signature.inputs.has(parameter) && field === (options?.field ?? '') &&
