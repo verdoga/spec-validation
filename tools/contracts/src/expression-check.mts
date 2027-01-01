@@ -16,7 +16,7 @@ import {
 } from './expression-check-dag.mjs';
 
 import type {
-  EqualityTest, ExpressionInfo, ExpressionOptions, Inspection, PathGuard, PresencePath, PresenceTest, ResolvePath,
+  EqualityTest, ExpressionInfo, ExpressionOptions, Inspection, PathGuard, PresenceFact, PresenceTest, ResolvePath,
   TypeBranches, Visitor,
 } from './expression-model.mjs';
 import type { Fact } from './expression-types.mjs';
@@ -46,7 +46,7 @@ interface Scope {
   event?: string;
   guards?: Guard[];
   facts?: Fact[];
-  presence?: readonly PresencePath[];
+  presence?: readonly PresenceFact[];
   unreachable?: Guard[];
   inactive?: boolean;
 }
@@ -68,8 +68,8 @@ function presenceTest(op: string, args: unknown[], inputs: ExpressionInfo[]): Pr
   }
 }
 
-function branchPresence(test: PresenceTest | undefined, yes: boolean) {
-  const paths: PresencePath[] = [];
+function branchPresence(test: PresenceTest | undefined, yes: boolean, withAbsence = false) {
+  const paths: PresenceFact[] = [];
   if (!test) return paths;
   const pending = [{ test, yes }];
   let left = proofLimit;
@@ -77,6 +77,7 @@ function branchPresence(test: PresenceTest | undefined, yes: boolean) {
     const { test, yes } = pending.pop()!;
     if ('field' in test) {
       if (yes === (test.op === 'exists')) paths.push(test.field);
+      else if (withAbsence) paths.push({ ...test.field, absent: true });
     } else if (test.op === 'not' || yes === (test.op === 'and')) {
       if (test.parts.length > left - pending.length) break;
       for (const part of test.parts) pending.push({ test: part, yes: test.op === 'not' ? !yes : yes });
@@ -567,7 +568,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       }
       const suffix = '.' + op + (unary ? '' : '[' + index + ']');
       if (op === 'if' && i > 0 && options.resolvePresence && !binding.inactive) {
-        const facts = branchPresence(inputs[0].presenceTest, i === 1);
+        const facts = branchPresence(inputs[0].presenceTest, i === 1, true);
         if (!scope.position && options.additionalPresence) {
           observe();
           facts.push(...options.additionalPresence(args[0], i === 1));

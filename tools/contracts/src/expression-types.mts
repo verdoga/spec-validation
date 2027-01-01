@@ -1,7 +1,7 @@
 import { blocked, own, validPath } from './expression-values.mjs';
 import type {
   ElementGuard, EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, MembershipTest, PathGuard, PathMode,
-  PresencePath, ResolvePath, TypeBranches,
+  PresenceFact, PresencePath, ResolvePath, TypeBranches,
 } from './expression-model.mjs';
 import type { SpecType } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
@@ -20,7 +20,7 @@ export const array = (element: ExpressionInfo | undefined, items?: ExpressionInf
 // от метаданных конкретной фикстуры и её подтипа.
 const families = new Set(['array', 'object', 'number', 'string', 'boolean', 'null']);
 const stringLiteral = /^"(?:[^"\\]|\\.)*"$/;
-const branchGuard = (guard: PathGuard) => guard.discriminator || guard.present;
+const branchGuard = (guard: PathGuard) => guard.discriminator || guard.present || guard.absent;
 
 // current — множество вариантов на одной позиции пути. Дополняем его
 // только подтипами из объединённых источников. Сходства полей недостаточно.
@@ -86,7 +86,7 @@ function discriminatorGuards(selector: string, binding: object | undefined, fact
   return guards;
 }
 
-function presenceGuards(selector: string, binding: object | undefined, facts: readonly PresencePath[]) {
+function presenceGuards({ selector, binding, schemaDepth = 0 }: PresencePath, facts: readonly PresenceFact[]) {
   const guards: PathGuard[] = [];
   const parts = selector.split('.');
   const related = facts.filter(fact => fact.binding === binding);
@@ -95,8 +95,18 @@ function presenceGuards(selector: string, binding: object | undefined, facts: re
   // поля применимо только доказательство на общем префиксе.
   for (let i = 1; i < parts.length; i++) {
     prefix += '.' + parts[i];
-    if (related.some(fact => fact.selector === prefix || fact.selector.startsWith(prefix + '.'))) {
+    if (related.some(fact => !fact.absent && (fact.selector === prefix || fact.selector.startsWith(prefix + '.')))) {
       guards.push({ tail: parts.length - 1 - i, present: true });
+    }
+  }
+  for (const fact of related) {
+    if (!fact.absent) continue;
+    const missing = fact.selector.split('.');
+    const first = Math.max(0, parts.length - 1 - schemaDepth, missing.length - 1 - (fact.schemaDepth ?? 0));
+    // Только общий объект в схеме. Поля созданного выражением объекта
+    // или позиции созданного кортежа могут брать значения из разных мест.
+    for (let i = 0; i < parts.length && i < missing.length - 1 && parts[i] === missing[i]; i++) {
+      if (i >= first) guards.push({ tail: parts.length - 1 - i, absent: { parts: missing, start: i + 1 } });
     }
   }
   return guards;
@@ -272,6 +282,7 @@ export function common(types: ExpressionInfo[], limit = { left: 2048 }, depth = 
     first.binding === x.binding && first.inactivePath === x.inactivePath &&
     first.elementGuards === x.elementGuards &&
     first.presencePath?.selector === x.presencePath?.selector && first.presencePath?.binding === x.presencePath?.binding &&
+    first.presencePath?.schemaDepth === x.presencePath?.schemaDepth &&
     (first.guards === x.guards || !first.guards?.some(branchGuard) && !x.guards?.some(branchGuard)))) return first;
   if (types.some(x => x.path || x.sources)) return sourceUnion(types, first.type);
   if (first.type === 'array') {
@@ -346,13 +357,19 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     };
   }
   function project(source: ExpressionInfo, parts: string[] = [], fail?: ExpressionFailure,
-      guards?: PathGuard[], facts?: Fact[], presence?: readonly PresencePath[], access?: PresencePath): ExpressionInfo {
+      guards?: PathGuard[], facts?: Fact[], presence?: readonly PresenceFact[], access?: PresencePath): ExpressionInfo {
     // Селектор схемы может объединять разные позиции под одним '*'.
     // Для доказательства наличия сохраняем адрес обращения к значению.
     if (!access && source.presencePath) {
       access = { ...source.presencePath, selector: [source.presencePath.selector, ...parts].join('.') };
     }
-    const atAccess = (info: ExpressionInfo) => access ? { ...info, presencePath: access } : info;
+    let schemaDepth = 0;
+    if (access && source.path === access.selector) schemaDepth = access.selector.split('.').length - 1;
+    else if (access && source.presencePath && access.binding === source.presencePath.binding &&
+        access.selector === [source.presencePath.selector, ...parts].join('.')) {
+      schemaDepth = source.presencePath.schemaDepth ?? 0;
+    }
+    const atAccess = (info: ExpressionInfo) => access ? { ...info, presencePath: { ...access, schemaDepth } } : info;
     let current = source;
     for (let i = 0; i < parts.length; i++) {
       if (current.sources) {
@@ -382,6 +399,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
         return projectedType(projected, discriminatorPaths);
       }
       if (current.path) {
+        schemaDepth += parts.length - i;
         current = extend(current, parts.slice(i).join('.'), parts.length - i);
         break;
       }
@@ -414,7 +432,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       if (inferred.length) guards = [...guards ?? [], ...inferred];
     }
     if (access && presence?.length) {
-      const inferred = presenceGuards(access.selector, access.binding, presence);
+      const inferred = presenceGuards({ ...access, schemaDepth }, presence);
       if (inferred.length) guards = [...guards ?? [], ...inferred];
     }
     if (guards?.length) {
@@ -467,7 +485,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
   }
 
   function result(op: string, type: string, inputs: ExpressionInfo[], args: unknown[],
-      fail: ExpressionFailure, presence?: readonly PresencePath[]): ExpressionInfo {
+      fail: ExpressionFailure, presence?: readonly PresenceFact[]): ExpressionInfo {
     const [source, body, last] = inputs;
     if (source.type === 'array' && (numbers.has(op) || matrices.has(op) || op === 'concat')) {
       const expected = matrices.has(op) ? 'array' : op === 'concat' ? 'string' : 'number';

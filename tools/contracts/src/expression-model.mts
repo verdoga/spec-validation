@@ -15,6 +15,7 @@ export interface PathGuard {
   joined?: boolean;
   discriminator?: boolean;
   present?: true;
+  absent?: { parts: readonly string[]; start: number };
 }
 
 export interface TypeBranches {
@@ -36,7 +37,11 @@ export interface EqualityTest {
 export interface PresencePath {
   selector: string;
   binding?: object;
+  // Число шагов вверх по пути, которые относятся к той же исходной схеме.
+  schemaDepth?: number;
 }
+
+export type PresenceFact = PresencePath & { absent?: true };
 
 export interface MembershipTest {
   access: PresencePath;

@@ -563,6 +563,118 @@ test('forEach читает необязательное поле внутри м
   check([mode], undefined, 'call.collection');
 });
 
+test('forEach по отсутствию поля исключает вариант с обязательным полем у того же элемента', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Envelope { printed?: boolean; }
+    model Printed extends Envelope { reference: int32; }
+    model Shipping { reference: string; }
+    model Direct { stamp: string; envelope?: Envelope; id: string; }
+    model Indirect { envelope?: Shipping; id: string; }
+    model Other { id: string; }
+    alias Row = Direct | Indirect | Other;
+    op save(id: string): void;
+    const stamp = #{path: "row.stamp"};
+    const reference = #{path: "row.envelope.reference"};
+    const prepared = #{\`if\`: #[#{exists: reference}, #{eq: #[reference, "x"]}, false]};
+    const selected = #{filter: #[#{path: "arg.rows"}, "row",
+      #{\`if\`: #[#{exists: stamp}, #{eq: #[stamp, "x"]}, prepared]}]};
+    const ids = #{map: #[selected, #{path: "item.id"}]};
+    @call(S.save, save, {forEach: typeof ids, parameter: save::parameters.id})
+    op send(rows: Row[]): void;`);
+  const rows = [
+    { $type: 'App.Direct', stamp: 'x', envelope: { $type: 'App.Printed', reference: 7 }, id: 'first' },
+    { $type: 'App.Indirect', envelope: { reference: 'x' }, id: 'second' },
+    { $type: 'App.Indirect', envelope: { reference: 'y' }, id: 'third' },
+    { $type: 'App.Other', id: 'fourth' },
+  ];
+  const calls = ['first', 'second'].map(id => `And I call App.save(id="${id}") as ${id} at p.App.S.save`);
+  const start = 'When I call App.send(rows=' + JSON.stringify(rows) + ') as p';
+  assert.equal(run(ir, [start, ...calls].join('\n')).scenario.hits.calls.length, 2);
+  run(ir, [start, calls[0]].join('\n'), 'CALL_COUNT');
+
+  const rule = ir.rules.find(r => r.kind === 'call')!;
+  const filter = rule.args[2].forEach.map[0].filter;
+  const [exists, direct, indirect] = filter[2].if;
+  const path = (path: string) => ({ path });
+  for (const predicate of [
+    indirect,
+    { if: [exists, indirect, false] },
+    { if: [{ exists: path('arg.rows.0.stamp') }, false, indirect] },
+    { if: [exists, direct, { anyOf: [path('arg.rows'), 'row', indirect] }] },
+  ]) {
+    filter[2] = predicate;
+    const { diagnostics } = analyzeSpec(ir);
+    assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), [['call.collection', rule.id, rule.source]]);
+    assert.match(diagnostics[0].message, /недоступен путь arg\.rows\.0\.envelope\.reference$/);
+  }
+});
+
+test('forEach исключает вариант только при обязательности всего вложенного пути', async t => {
+  const declarations = `
+    enum S { save }
+    model Marker { code: string; }
+    model BackupMarker { code: int32; }
+    model OptionalMarker { code?: string; }
+    model NoMarker {}
+    model Matched { header: Marker | BackupMarker; id: int32; }
+    model Pending { header: NoMarker; id: string; }
+    model OptionalHeader { header?: Marker; id: int32; }
+    model OptionalCode { header: OptionalMarker; id: int32; }
+    model Mixed { header: Marker | NoMarker; id: int32; }
+    op save(id: string): void;
+    const code = #{path: "row.header.code"};
+    const id = #{path: "row.id"};
+    const chosen = #{flatMap: #[#{path: "arg.rows"}, "row", #{\`if\`: #[#{exists: code}, #[], #[id]]}]};`;
+  const call = '@call(S.save, save, {forEach: typeof chosen, parameter: save::parameters.id})';
+  const ir = await fixture(t, declarations + `
+    ${call} op run(rows: (Matched | Pending)[]): void;`);
+  const rows = [
+    { $type: 'App.Matched', header: { $type: 'App.Marker', code: 'x' }, id: 1 },
+    { $type: 'App.Pending', header: {}, id: 'use' },
+  ];
+  const start = 'When I call App.run(rows=' + JSON.stringify(rows) + ') as p';
+  const callSave = 'And I call App.save(id="use") as saved at p.App.S.save';
+  assert.equal(run(ir, [start, callSave].join('\n')).scenario.hits.calls.length, 1);
+
+  const rule = ir.rules.find(r => r.kind === 'call')!;
+  const branches = rule.args[2].forEach.flatMap[2];
+  const [test, empty, value] = branches.if;
+  for (const [condition, onTrue, onFalse, code] of [
+    [{ absent: test.exists }, value, empty],
+    [{ not: test }, value, empty],
+    [{ or: [false, test] }, empty, value],
+    [{ and: [test, { eq: [{ path: 'row.id' }, 'x'] }] }, empty, value, 'call.element'],
+  ]) {
+    branches.if = [condition, onTrue, onFalse];
+    const { diagnostics } = analyzeSpec(ir);
+    assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), code ? [[code, rule.id, rule.source]] : []);
+  }
+
+  await fixture(t, declarations + `
+    ${call} op optionalHeader(rows: (OptionalHeader | Pending)[]): void;
+    ${call} op optionalCode(rows: (OptionalCode | Pending)[]): void;
+    ${call} op mixedHeader(rows: (Mixed | Pending)[]): void;`, {
+    'App.optionalHeader': 'call.element', 'App.optionalCode': 'call.element', 'App.mixedHeader': 'call.element',
+  });
+});
+
+test('forEach проверяет длинный путь без повторного сужения единственного варианта', async t => {
+  const depth = 340, path = 'arg.root' + '.x'.repeat(depth);
+  const layers = Array.from({ length: depth }, (_, offset) => {
+    const i = depth - 1 - offset;
+    return `model Layer${i} { x: Layer${i + 1}; }`;
+  });
+  await fixture(t, `
+    enum S { save }
+    model Layer${depth} { flag?: boolean; id: string; }
+    ${layers.join('\n')}
+    op save(id: string): void;
+    const selected = #{\`if\`: #[#{exists: #{path: "${path}.flag"}}, #[], #[#{path: "${path}.id"}]]};
+    @call(S.save, save, {forEach: typeof selected, parameter: save::parameters.id})
+    op send(root: Layer0): void;`);
+});
+
 test('forEach проецирует необязательный массив до или после подстановки пустого массива', async t => {
   const declarations = `
     enum S { save }

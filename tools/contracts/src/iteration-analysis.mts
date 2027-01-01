@@ -23,7 +23,7 @@ interface Context extends Pick<TypeIndex, 'types' | 'properties' | 'accepts' | '
 
 interface Schema { type: string; ids?: string[] }
 type Parents = Map<string, string[]>;
-interface Position { unions: Parents; fields?: Parents; fallback?: true }
+interface Position { unions: Parents; fields?: Parents; fallback?: true; excluded?: true }
 const descendants = new WeakMap<TypeIndex['types'], { children: Parents; fields: Map<string, Map<string, boolean>> }>();
 
 function remember(index: Parents, key: string, value: string) {
@@ -76,11 +76,37 @@ export function checkIteration(rule: Rule, context: Context) {
     return false;
   }
 
+  // Отсутствие исключает вариант, только если весь путь обязателен.
+  // Если вложенное объединение допускает пропуск, вариант остаётся.
+  function requiredPath(id: string, { parts, start }: NonNullable<PathGuard['absent']>) {
+    let current = [id];
+    for (let i = start; i < parts.length; i++) {
+      const part = parts[i], next = new Set<string>();
+      for (const id of current) {
+        if (--work < 0) return false;
+        const type = types.get(id);
+        if (type?.kind === 'Tuple' && index(part) && Number(part) < type.elements.length) {
+          next.add(type.elements[Number(part)]);
+          continue;
+        }
+        const field = properties(id).get(part);
+        if (!field || field.optional) return false;
+        next.add(field.type);
+      }
+      if (i === parts.length - 1) return true;
+      const variants = alternatives(next);
+      if (!variants) return false;
+      current = variants;
+    }
+    return false;
+  }
+
   // Раскрываем объединения один раз на позицию пути, включая последнюю.
   // У общей ветви и у обратной ссылки повторного обхода не будет.
   function alternatives(ids: Iterable<string>, guards?: PathGuard[], position?: Position) {
     const pending = new Set(ids), leaves: string[] = [], fallback: string[] = [];
-    const other = guards?.some(g => g.discriminator) ? guards.filter(g => !g.discriminator) : undefined;
+    const other = guards?.some(g => g.discriminator || g.absent)
+      ? guards.filter(g => !g.discriminator && !g.absent) : undefined;
     for (const id of pending) {
       if (--work < 0) return;
       const type = types.get(id);
@@ -90,12 +116,30 @@ export function checkIteration(rule: Rule, context: Context) {
           pending.add(variant);
           if (position) remember(position.unions, variant, id);
         }
-      } else if (!guards?.length || restrictVariants(pending, id, type, undefined, guards, projection)) leaves.push(id);
-      else if (other && restrictVariants(pending, id, type, undefined, other, projection)) fallback.push(id);
+      } else {
+        const allowed = !guards?.length || restrictVariants(pending, id, type, undefined, guards, projection);
+        if (allowed) leaves.push(id);
+        else if (other && restrictVariants(pending, id, type, undefined, other, projection)) fallback.push(id);
+      }
     }
-    // Если сравнение исключило все варианты, всё равно проверяем адрес и
+    // При единственном варианте отсутствие не изменит схему даже в
+    // исключённой ветви. Не проверяем заново весь остаток пути.
+    if (leaves.length) {
+      if (leaves.length === 1 && !fallback.length) return leaves;
+      const absences = guards?.flatMap(guard => guard.absent ? [guard.absent] : []);
+      if (!absences?.length) return leaves;
+      const remaining: string[] = [];
+      for (const id of leaves) {
+        if (absences.some(absence => requiredPath(id, absence))) fallback.push(id);
+        else remaining.push(id);
+      }
+      if (remaining.length) {
+        if (position && remaining.length < leaves.length) position.excluded = true;
+        return remaining;
+      }
+    }
+    // Если охрана исключила все варианты, всё равно проверяем адрес и
     // схему в ветви по исходным типам на этой позиции пути.
-    if (leaves.length) return leaves;
     if (fallback.length) {
       if (position) position.fallback = true;
       return fallback;
@@ -196,17 +240,18 @@ export function checkIteration(rule: Rule, context: Context) {
       } else return;
     }
     const at = (tail: number) => guards?.filter(guard => guard.tail === tail);
-    const track = results && ids.length > 1 && (presence || guards?.some(guard => guard.present));
+    const track = results && ids.length > 1 && (presence || guards?.some(guard => guard.present || guard.absent));
     const positions: Position[] | undefined = track ? [{ unions: new Map() }] : undefined;
     let current = alternatives(ids, at(parts.length), positions?.[0]), omitted = false;
     for (const [i, part] of parts.entries()) {
       if (!current) return;
       const rest = parts.length - i - 1, present = presentAt(rest), numeric = index(part);
       const next = new Set<string>();
-      const position = positions && { unions: new Map<string, string[]>(), fields: new Map<string, string[]>() };
+      const position: Position | undefined = positions &&
+        { unions: new Map<string, string[]>(), fields: new Map<string, string[]>() };
       const add = (type: string, parent: string) => {
         next.add(type);
-        if (position) remember(position.fields, type, parent);
+        if (position?.fields) remember(position.fields, type, parent);
       };
       for (const id of current) {
         const t = types.get(id);
@@ -236,7 +281,7 @@ export function checkIteration(rule: Rule, context: Context) {
     if (!current) return;
     // Проверка пути создаёт зависимость от шага. Источниками значения
     // считаются только исходы, в которых этот путь может существовать.
-    if (results && omitted && positions) {
+    if (results && positions && (omitted || positions.some(position => position.excluded))) {
       const matched = resultOrigins(current, positions);
       for (const id of ids) if (matched?.has(id)) results.add(id);
     } else if (results) for (const id of ids) results.add(id);
