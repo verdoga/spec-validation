@@ -42,7 +42,8 @@ function chain(flows: ImpactFlow[], resultGroup?: string): Chain {
   const route = {rule:first.rule, producer:first.producer,
     origin:resultGroup === undefined ? first.origin : first.producer + "::result:" + resultGroup,
     sites:[first.fromSite, first.toSite] as [string, string], via:first.via,
-    parameter:first.target, consumer:first.consumer, caller:first.owner};
+    parameter:first.target, ...(first.targetField && {targetField:first.targetField}),
+    consumer:first.consumer, caller:first.owner};
   if (flows.length === 1) return {...route, observations:first.observations.map(t => t.scenario)};
   // Несколько рёбер одного правила возникают у @flow с вариантами результата.
   const scenarios = new Set<string>();

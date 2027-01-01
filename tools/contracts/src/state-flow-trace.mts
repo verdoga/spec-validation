@@ -132,11 +132,17 @@ export function stateFlowEdges(receipts: readonly Receipt[] | undefined, edge: A
     if (close) {
       const loaded = key(close.owner.step.alias) + ':old';
       const rules = [store.rule.id, close.rule.id];
-      const { parameter } = close.access;
-      const reference = parameter === undefined ? undefined : suppliedReference(close.target, parameter);
+      const { parameter, fields } = close.access;
+      let targetField = fields.join('.');
+      let reference = parameter === undefined ? undefined : suppliedReference(close.target, parameter, targetField);
+      while (parameter !== undefined && reference === undefined && targetField) {
+        targetField = targetField.slice(0, Math.max(0, targetField.lastIndexOf('.')));
+        reference = suppliedReference(close.target, parameter, targetField);
+      }
       edge(stored, 'stateFlowCarry', loaded, { rule: close.rule.id, rules, slot: store.slot, field: store.field });
       edge(loaded, 'stateFlowClose', key(close.target.step.alias),
-        { rule: close.rule.id, rules, slot: store.slot, field: store.field, parameter, reference });
+        { rule: close.rule.id, rules, slot: store.slot, field: store.field, parameter, reference,
+          ...(targetField && { targetField }) });
     } else {
       const [alias, ...field] = store.origin.split('.');
       edge(key(alias), 'stateFlowStore', stored, { rule: store.rule.id, slot: store.slot, field: field.join('.') });

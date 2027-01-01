@@ -1,20 +1,38 @@
 import { isDeepStrictEqual } from 'node:util';
 import { fieldTemplate } from './field-bindings.mjs';
 import { transferOrigin } from './trace-origin.mjs';
-import type { AddEdge, Call, ExpectedResult, NodeKey, ResultStep, Scenario, Step, Stop, Unavailable, Values, VerifyValue } from './scenario-model.mjs';
+import type { Rule } from './model.mjs';
+import type { AddEdge, Argument, Call, ExpectedResult, NodeKey, ResultStep, Scenario, Step, Stop, Unavailable, Values, VerifyValue } from './scenario-model.mjs';
 import type { Binding, TypeIndex } from './trace-types.mjs';
 
-// В нескольких @flow одного получателя обращаемся к параметрам по имени.
-export function suppliedReference(call: Call, name: string) {
-  call.references ??= new Map(call.step.parameters.map(p => [p.name, p.ref]));
-  return call.references.get(name);
+export const argumentPort = (name: string, field = '') => JSON.stringify([name, field]);
+
+export function suppliedReference(call: Call, name: string, field?: string) {
+  if (!call.references) {
+    const references = call.references = new Map();
+    for (const parameter of call.step.parameters) {
+      for (const { ref, targetField } of argumentReferences(parameter)) {
+        references.set(argumentPort(parameter.name, targetField), ref);
+      }
+    }
+  }
+  return call.references.get(argumentPort(name, field));
+}
+
+export function confirmArgumentFlow(call: Call, rule: Rule, name: string, field: string | undefined, stop: Stop) {
+  const key = argumentPort(name, field), rules = call.flowRules.get(key);
+  if (field && rules?.length) stop('FLOW_ORIGIN', 'Несколько источников для ' + name + '.' + field, call.step, rule);
+  if (rules) rules.push(rule.id);
+  else call.flowRules.set(key, [rule.id]);
 }
 
 export const hasReturnReferences = (expected?: ExpectedResult) => Boolean(expected?.ref || expected?.bindings?.length);
 
-export function resultReferences(expected?: ExpectedResult) {
-  return expected?.ref ? [{ ref: expected.ref, targetField: '' }] : expected?.bindings ?? [];
+function references(observation?: Pick<Argument, 'ref' | 'bindings'>) {
+  return observation?.ref ? [{ ref: observation.ref, targetField: '' }] : observation?.bindings ?? [];
 }
+export const resultReferences = (expected?: ExpectedResult) => references(expected);
+export const argumentReferences = (parameter: Argument) => references(parameter);
 
 interface Node { start: number; end: number; children: Node[] }
 const node = (): Node => ({ start: -1, end: -1, children: [] });
@@ -128,6 +146,7 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
 
   return {
     parents,
+    awaitingResult: (name: string) => waiting.has(name),
     add(call: Call) { pending.set(call.step.alias, call); },
     // Позиция vars фиксируется при вызове. Позднее подтверждение ответа
     // не меняет ни его значения, ни доступности метаданных на старом шаге.

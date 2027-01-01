@@ -3,8 +3,8 @@ import type { AddEdge, ScenarioGraph } from './scenario-model.mjs';
 type Attributes = NonNullable<Parameters<AddEdge>[3]> & { kind: string };
 interface Edge { source: string; target: string; attrs: Attributes }
 
-export const stateReference = (target: string, parameter: string | undefined, reference: string) =>
-  JSON.stringify([target, parameter, reference]);
+export const stateReference = (target: string, parameter: string | undefined, reference: string, targetField?: string) =>
+  JSON.stringify([target, parameter, reference, targetField]);
 
 function evidence(graph: ScenarioGraph) {
   const incoming = new Map<string, Edge[]>(), outgoing = new Map<string, Edge[]>();
@@ -21,7 +21,7 @@ function evidence(graph: ScenarioGraph) {
       const alias = source.slice(source.lastIndexOf('/') + 1);
       const reference = alias + (attrs.argument === undefined ? '' : '::arg.' + attrs.argument) +
         (attrs.field ? '.' + attrs.field : '');
-      const key = stateReference(target, attrs.parameter, reference);
+      const key = stateReference(target, attrs.parameter, reference, attrs.targetField);
       references.set(key, (references.get(key) ?? 0) + 1);
     } else if (kind === 'step') {
       if (!steps.has(target)) steps.set(target, []);
@@ -60,8 +60,8 @@ export function auditStateFlows(expectedGraph: ScenarioGraph, actualGraph: Scena
   const expected = evidence(expectedGraph), actual = expectedGraph === actualGraph ? expected : evidence(actualGraph);
   function matches(one: Edge | undefined, two: Edge | undefined) {
     if (!one || !two || one.source !== two.source || one.target !== two.target) return false;
-    const facts = ({ kind, rule, rules, slot, field, parameter, reference }: Attributes) =>
-      JSON.stringify([kind, rule, rules, slot, field, parameter, reference]);
+    const facts = ({ kind, rule, rules, slot, field, parameter, reference, targetField }: Attributes) =>
+      JSON.stringify([kind, rule, rules, slot, field, parameter, reference, targetField]);
     return facts(one.attrs) === facts(two.attrs) && [one.source, one.target].every(id => {
       const node = expected.node(id);
       return node !== undefined && node === actual.node(id);
@@ -69,12 +69,12 @@ export function auditStateFlows(expectedGraph: ScenarioGraph, actualGraph: Scena
   }
   const transfers = new Map<string, { rule: string; verified: boolean }>();
   for (const close of expected.closes) {
-    const { rule, rules, parameter, reference } = close.attrs;
+    const { rule, rules, parameter, reference, targetField } = close.attrs;
     if (!rule || !parameter || !reference) continue;
     const [storeRule] = rules ?? [];
     const carry = expected.incoming('stateFlowCarry', close.source, rule);
     const store = carry && expected.incoming('stateFlowStore', carry.source, storeRule);
-    const key = stateReference(close.target, parameter, reference);
+    const key = stateReference(close.target, parameter, reference, targetField);
     const verified = actual.references.get(key) === 1 &&
       matches(close, actual.outgoing('stateFlowClose', close.source, rule)) &&
       matches(carry, actual.incoming('stateFlowCarry', close.source, rule)) &&

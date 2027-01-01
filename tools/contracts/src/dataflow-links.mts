@@ -2,7 +2,8 @@ import { pathAnalysis } from './analysis-paths.mjs';
 import { predicate } from './coverage.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
-import { availableOutcomeIndex, checkParentFlow, dynamicReturnIndex, parameterName, returnDestinations } from './parent-flow.mjs';
+import { argumentDestinations, availableOutcomeIndex, checkParentFlow, destinationTypes,
+  dynamicReturnIndex, parameterName, returnDestinations } from './parent-flow.mjs';
 import { checkStateFlows, type StateFlowLink } from './state-flow-analysis.mjs';
 import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import { validateCondition } from './conditions.mjs';
@@ -51,6 +52,7 @@ export function indexDataFlow(ir: Spec) {
   const scopes = new Map<string, Scope>(), signatures = new Map<string, Signature>();
   const rules = new Map<string, Rule>(), snapshots = new Map<string, Rule>();
   const flows = new Map<string, NonNullable<ReturnType<typeof flowOutcomes>>>();
+  const inputFlows = new Set<string>();
   const returnFlows = new Set<string>();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
   function get(name: string) {
@@ -84,6 +86,7 @@ export function indexDataFlow(ir: Spec) {
     ...details, code, severity, owner: r.owner, rule: r.id, source: r.source, message: r.owner + ' — ' + message,
   });
   const returnDestination = returnDestinations(report);
+  const argumentDestination = argumentDestinations(report);
   // Преобразователь с множеством исходов и вычисляемый обход могут
   // повторно раскрывать широкие типы. Не выдаём усечение за доказательство.
   let remaining = 250_000, limited = false;
@@ -125,8 +128,17 @@ export function indexDataFlow(ir: Spec) {
     const conditional = predicate(rule) !== undefined;
     if (kind === 'inputFlow') {
       const child = sites.get(b);
-      if (!child?.signature.parameters.has(c) || !get(owner)?.parameters.has(a)) continue;
-      connect(child, 'inputs', parameterName(c), conditional);
+      if (!child) continue;
+      checkParentFlow(rule, { ...index(), ops, lookup: name => sites.get(name)?.rule, report,
+        link(name, details) {
+          argumentDestination.add(rule, name, details.target, details.targetField, () => {
+            inputFlows.add(rule.id);
+            if (details.targetField === undefined) connect(child, 'inputs', parameterName(c), conditional);
+            scope.connected = true;
+          });
+        },
+      });
+      continue;
     } else if (kind === 'returnFlow') {
       if (d?.targetField === undefined && !availableOutcomeIndex(d?.index)) {
         const child = sites.get(a), parent = get(owner);
@@ -156,37 +168,52 @@ export function indexDataFlow(ir: Spec) {
       if (!source || !target || source === target || !expected) continue;
       const selection = flowOutcomes(index(), rule, source.signature.outcomes);
       if (!selection || !acceptsFlowOutcomes(flowSelector(a, target.rule), selection.outcomes)) continue;
+      const targetField = kind === 'flow' ? via?.targetField : undefined;
       if (kind === 'flow') {
         const provided = index().flowTypes(b, via?.field);
-        if (!provided?.every(type => accepts(expected, type))) continue;
+        const targets = destinationTypes(index().targetTypes, expected, targetField);
+        if (!targets?.length) {
+          report(rule, 'flow.target-field', 'Неизвестный путь назначения ' + String(targetField) + ' в ' + expected);
+          continue;
+        }
+        if (!provided?.every(type => targets.every(target => accepts(target, type)))) {
+          if (targetField !== undefined) report(rule, provided ? 'flow.type' : 'flow.field',
+            'Нельзя передать ' + (provided?.join(' | ') ?? b) + ' в ' + expected + '.' + targetField);
+          continue;
+        }
       }
-      flows.set(rule.id, selection);
-      const when = conditional || source.conditional || target.conditional || selection.partial;
-      for (const outcome of selection.outcomes) connect(source, 'results', outcome, when);
-      connect(target, 'inputs', parameterName(d), when);
-      if (kind === 'derive') {
-        // В правиле указана операция, а не место преобразования. Из
-        // кандидатов могут исключаться лишь два конца этого же правила.
-        const candidates = scope.byOperation.get(via) ?? [];
-        const count = candidates.length - Number(source.signature.op.id === via) - Number(target.signature.op.id === via);
-        if (count === 1) {
-          const mapper = candidates.find(site => site !== source && site !== target)!;
-          const { inputs, results } = mapper.signature;
-          if (inputs.size === 1) connect(mapper, 'inputs', inputs.values().next().value!, when);
-          if (!mapped.has(mapper)) mapped.set(mapper, new Map());
-          const seen = mapped.get(mapper)!;
-          if (!seen.has(expected) || seen.get(expected) && !when) {
-            seen.set(expected, when);
-            for (const outcome of results) {
-              if (--remaining < 0) { limited = true; break; }
-              if (accepts(expected, outcome)) connect(mapper, 'results', outcome, when);
+      argumentDestination.add(rule, c, d, targetField, () => {
+        flows.set(rule.id, selection);
+        const when = conditional || source.conditional || target.conditional || selection.partial;
+        if (targetField === undefined || via?.field === undefined) {
+          for (const outcome of selection.outcomes) connect(source, 'results', outcome, when);
+        }
+        if (targetField === undefined) connect(target, 'inputs', parameterName(d), when);
+        if (kind === 'derive') {
+          // В правиле указана операция, а не место преобразования. Из
+          // кандидатов могут исключаться лишь два конца этого же правила.
+          const candidates = scope.byOperation.get(via) ?? [];
+          const count = candidates.length - Number(source.signature.op.id === via) - Number(target.signature.op.id === via);
+          if (count === 1) {
+            const mapper = candidates.find(site => site !== source && site !== target)!;
+            const { inputs, results } = mapper.signature;
+            if (inputs.size === 1) connect(mapper, 'inputs', inputs.values().next().value!, when);
+            if (!mapped.has(mapper)) mapped.set(mapper, new Map());
+            const seen = mapped.get(mapper)!;
+            if (!seen.has(expected) || seen.get(expected) && !when) {
+              seen.set(expected, when);
+              for (const outcome of results) {
+                if (--remaining < 0) { limited = true; break; }
+                if (accepts(expected, outcome)) connect(mapper, 'results', outcome, when);
+              }
             }
           }
         }
-      }
-    } else continue;
-    scope.connected = true;
+        scope.connected = true;
+      }, selection.grouped ? { source: a, outcomes: selection.outcomes } : undefined);
+    }
   }
+  argumentDestination.finish(ir.rules);
   // Тот же анализ группы, что при построении графа. Один источник
   // плана обслуживает разные ключи. В трассе ключу отвечает свой @call.
   const outcomes = new Map<string[], Set<string>>();
@@ -230,5 +257,5 @@ export function indexDataFlow(ir: Spec) {
       scope.connected = true;
     },
   });
-  return { scopes, rules, accepts, limited, diagnostics, stateFlows, flows, returnFlows };
+  return { scopes, rules, accepts, limited, diagnostics, stateFlows, flows, inputFlows, returnFlows };
 }

@@ -4,8 +4,8 @@ import { predicate } from './coverage.mjs';
 import { budget, unknown } from './expression-values.mjs';
 import { checkAtomic } from './trace-snapshots.mjs';
 import { checkInput, checkReturn } from './trace-parent-flow.mjs';
-import { suppliedReference } from './trace-references.mjs';
-import { parameterName, projection } from './parent-flow.mjs';
+import { argumentPort, confirmArgumentFlow, suppliedReference } from './trace-references.mjs';
+import { destinationTypes, parameterName, projection } from './parent-flow.mjs';
 import { acceptsOutcome, matchesOutcome } from './call-outcomes.mjs';
 import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import type { CallOptions } from './iterations.mjs';
@@ -60,7 +60,8 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
   const [source, type, target, param]: string[] = rule.args;
   const name = parameterName(param);
   const derive = rule.kind === 'derive';
-  const options: { field?: string } | undefined = rule.args[derive ? 5 : 4];
+  const options: { field?: string; targetField?: string } | undefined = rule.args[derive ? 5 : 4];
+  const targetField = derive ? undefined : options?.targetField;
   const suffix = projection(options);
   const sites = call.sites!, site = sites.get(source)!, destination = sites.get(target)!;
   const first = destination.all[0];
@@ -76,7 +77,8 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
     if (site === destination) return invalid(first);
     const expected = first.op.parameters.find(parameter => first.op.id + '::parameters.' + parameter.name === param);
     const provided = index.flowTypes(type, options?.field);
-    if (!expected || !provided?.every(id => index.accepts(expected.type, id)) ||
+    const targets = expected && destinationTypes(index.targetTypes, expected.type, targetField);
+    if (!targets?.length || !provided?.every(id => targets.every(type => index.accepts(type, id))) ||
         !acceptsFlowOutcomes(directOn, outcomes)) return invalid(first);
   }
   const selected = (outcome?: string): outcome is string => outcome !== undefined && outcomes.has(outcome);
@@ -86,7 +88,9 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
   const fields = typeof options?.field === 'string' && options.field ? options.field.split('.') : undefined;
   const available = (c: Call | null) => c && selected(c.type) && (!fields ||
     !index.project({ type: c.type, value: c.result, origin: c.step.alias }, fields).error);
-  const returnedAt = (origin: Call) => origin.returnAt ?? (grouped ? origin.confirmedAt : undefined) ?? origin.context.index + 1;
+  const requireConfirmation = grouped || targetField !== undefined;
+  const returnedAt = (origin: Call) =>
+    origin.returnAt ?? (requireConfirmation ? origin.confirmedAt : undefined) ?? origin.context.index + 1;
   const earliest = new Map<boolean | undefined, Call | undefined>();
   const selector = (options?: CallOptions) => options?.after === source ? options.on : undefined;
   function alternative(direct?: CallOptions, mapper?: CallOptions) {
@@ -112,7 +116,7 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
     return on === undefined || matchesOutcome(on, producer.type, producer.result);
   };
   for (const consumer of destination.all) {
-    const actual = suppliedReference(consumer, name);
+    const actual = suppliedReference(consumer, name, targetField);
     const receiver = derive ? (actual === undefined ? undefined : call.aliases?.get(actual)) : consumer;
     const mapper = derive && receiver ? sites.get(receiver.step.site!) : undefined;
     const expectedMapper = mapper && pairedProducer(mapper, consumer, sites);
@@ -140,20 +144,21 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
     const matches = producer && receiver && producer.step.site === source && selected(producer.type) &&
       allows(producer, direct) && allows(producer, mapperOptions) &&
       (expected === undefined || producer === expected) && ref === producer.step.alias + suffix &&
-      producer.context.index < receiver.context.index && (!grouped || returnedAt(producer) <= receiver.context.index) && (!derive ||
+      producer.context.index < receiver.context.index && (!requireConfirmation || returnedAt(producer) <= receiver.context.index) && (!derive ||
         (receiver.op.id === rule.args[4] && receiver.step.site !== source && receiver.step.site !== target &&
           receiver.context.index < consumer.context.index && (expectedMapper === undefined || receiver === expectedMapper)));
     if (!matches) invalid(consumer);
     if (derive && receiver && input) {
       // Один преобразователь может снабжать несколько получателей. У его
       // входа одно ребро, проверенное тем же правилом, что и выходы.
-      const rules = receiver.flowRules.get(input.name);
-      if (!rules) receiver.flowRules.set(input.name, [rule.id]);
+      const port = argumentPort(input.name), rules = receiver.flowRules.get(port);
+      if (!rules) receiver.flowRules.set(port, [rule.id]);
       else if (rules.at(-1) !== rule.id) rules.push(rule.id);
     }
-    if (!consumer.flowRules.has(name)) consumer.flowRules.set(name, []);
-    consumer.flowRules.get(name)!.push(rule.id);
-    if (grouped && producer && producer.type !== undefined) (consumer.flowResults ??= new Map()).set(name, producer.type);
+    confirmArgumentFlow(consumer, rule, name, targetField, stop);
+    if (grouped && producer && producer.type !== undefined) {
+      (consumer.flowResults ??= new Map()).set(argumentPort(name, targetField), producer.type);
+    }
     hit('flows', rule.id);
   }
 }

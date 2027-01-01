@@ -16,7 +16,7 @@ import { checkSequences } from './sequence-analysis.mjs';
 import { checkRecoveryPlans, type RecoveryPlanResult } from './recovery-analysis.mjs';
 import { pathAnalysis } from './analysis-paths.mjs';
 import { checkStateFlows } from './state-flow-analysis.mjs';
-import { checkParentFlow, dynamicReturnIndex, parentFlow, returnDestinations } from './parent-flow.mjs';
+import { argumentDestinations, checkParentFlow, destinationTypes, dynamicReturnIndex, parentFlow, returnDestinations } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
 import { behavioralRule } from './formalization.mjs';
 import { acceptsOutcome } from './call-outcomes.mjs';
@@ -81,8 +81,8 @@ const optionSchema = new Map<string, [number, ...string[]]>([
   ['stateFlow', [0, 'mode', 'state', 'value', 'key', 'when']],
   ['call', [2, 'after', 'on', 'count', 'always', 'when', 'forEach', 'parameter',
     'sequence', 'key', 'stopOn', 'pauseOn', 'observed']],
-  ['inputFlow', [3, 'field', 'each', 'when']], ['returnFlow', [3, 'field', 'targetField', 'index', 'when']],
-  ['flow', [4, 'field', 'when']], ['derive', [5, 'field', 'when']],
+  ['inputFlow', [3, 'field', 'targetField', 'each', 'when']], ['returnFlow', [3, 'field', 'targetField', 'index', 'when']],
+  ['flow', [4, 'field', 'targetField', 'when']], ['derive', [5, 'field', 'when']],
 ]);
 const flags = new Set(['async', 'cancellable', 'idempotent']);
 const effect = new Set(['reads', 'writes', 'creates', 'invalidates', 'consumes', 'emits', 'handles', 'trigger']);
@@ -273,6 +273,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   };
   const missingOwners = new Map<Rule, SkipPath>();
   const returnDestination = returnDestinations(report);
+  const argumentDestination = argumentDestinations(report);
   function unknownOwner(rule: Rule, message: string) {
     const id = 'rule.owner:' + (missingOwners.size + 1), uncheckedPaths: UncheckedPath[] = [];
     report(rule, 'rule.owner', message, 'error', { id, uncheckedPaths });
@@ -788,14 +789,18 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
         ops, lookup: name => calls.get(key(owner, name)), flowTypes, targetTypes: index.targetTypes, accepts, report,
         link(name, details) {
           const site = key(owner, name), input = kind === 'inputFlow';
-          if (!input && !returnDestination(r, details.targetField)) return;
-          const fromSite = input ? owner : site, toSite = input ? site : owner;
-          connect(behavior, fromSite, kind, toSite, r, { ...(details.targetField !== undefined && { targetField: details.targetField }),
-            ...(dynamicReturnIndex(details.index) && { index: details.index }) });
-          if (input) connect(data, site, 'supplies', details.target, r);
-          else connect(data, details.origin, 'produces', site, r);
-          connect(data, input ? details.origin : site, kind, input ? site : details.target, r,
-            { ...details, fromSite, toSite });
+          const attach = () => {
+            const fromSite = input ? owner : site, toSite = input ? site : owner;
+            connect(behavior, fromSite, kind, toSite, r, { ...(details.targetField !== undefined && { targetField: details.targetField }),
+              ...(dynamicReturnIndex(details.index) && { index: details.index }) });
+            if (input) connect(data, site, 'supplies', details.target, r,
+              { ...(details.targetField !== undefined && { targetField: details.targetField }) });
+            else connect(data, details.origin, 'produces', site, r);
+            connect(data, input ? details.origin : site, kind, input ? site : details.target, r,
+              { ...details, fromSite, toSite });
+          };
+          if (input) argumentDestination.add(r, name, details.target, details.targetField, attach);
+          else if (returnDestination(r, details.targetField)) attach();
         },
       });
       continue;
@@ -892,6 +897,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     const [from, result, to, target] = args;
     const via = kind === 'derive' ? args[4] : undefined;
     const { field } = args[via ? 5 : 4] ?? {};
+    const targetField = kind === 'flow' ? args[4]?.targetField : undefined;
     if (field !== undefined && typeof field !== 'string') {
       report(r, 'flow.field', 'В field нужен путь в виде строки');
       continue;
@@ -923,19 +929,22 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       report(r, 'flow.field', 'Неизвестный или необязательный путь результата ' + result + '.' + field);
       continue;
     }
-    if (!via && !provided.every(id => accepts(param.type, id))) {
-      report(r, 'flow.type', 'Нельзя передать ' + provided.join(' | ') + ' в ' + target + ' типа ' + param.type);
+    const targets = destinationTypes(index.targetTypes, param.type, targetField);
+    if (!targets?.length) {
+      report(r, 'flow.target-field', 'Неизвестный путь назначения ' + String(targetField) + ' в ' + param.type);
       continue;
     }
-    if (!wrongOutcome) orderEdge(r, from, to, 'flow.order');
+    if (!via && !provided.every(id => targets.every(type => accepts(type, id)))) {
+      report(r, 'flow.type', 'Нельзя передать ' + provided.join(' | ') + ' в ' + target +
+        (targetField === undefined ? ' типа ' + param.type : '.' + targetField + ' типа ' + targets.join(' | ')));
+      continue;
+    }
+    let singleMapper: string | undefined;
     if (via) {
       const mapper = ops.get(via);
       const sites = mappers(owner, via, from, to), first = sites.next();
       if (first.done) report(r, 'flow.mapper', 'Нет отдельного шага для преобразования ' + via);
-      else if (!wrongOutcome && sites.next().done) {
-        orderEdge(r, from, first.value, 'flow.order');
-        orderEdge(r, first.value, to, 'flow.order');
-      }
+      else if (sites.next().done) singleMapper = first.value;
       const required = mapper?.parameters.filter(p => !p.optional);
       if (!mapper || required?.length !== 1 || !provided.every(id => accepts(required[0].type, id)) ||
           !mapper.returns.some(t => t !== 'void' && accepts(param.type, t))) {
@@ -943,19 +952,28 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       }
     }
     if (wrongOutcome) continue;
-    for (const outcome of selection.outcomes) {
-      const origin = sourceOp.id + '::result:' + outcome;
-      connect(data, origin, 'produces', key(owner, from), r);
-      const details = { origin, result: outcome, target, via, field, ...(selection.grouped && { conditional: true }) };
-      connect(data, key(owner, from), kind, key(owner, to), r, details, selection.grouped ? outcome : undefined);
-    }
-    connect(data, key(owner, to), 'supplies', target, r);
-    if (via) {
-      connect(data, key(owner, from), 'transform', via, r);
-      connect(data, via, 'transformed', key(owner, to), r);
-    }
+    argumentDestination.add(r, to, target, targetField, () => {
+      orderEdge(r, from, to, 'flow.order');
+      if (singleMapper !== undefined) {
+        orderEdge(r, from, singleMapper, 'flow.order');
+        orderEdge(r, singleMapper, to, 'flow.order');
+      }
+      for (const outcome of selection.outcomes) {
+        const origin = sourceOp.id + '::result:' + outcome;
+        connect(data, origin, 'produces', key(owner, from), r);
+        const details = { origin, result: outcome, target, via, field, ...(targetField !== undefined && { targetField }),
+          ...(selection.grouped && { conditional: true }) };
+        connect(data, key(owner, from), kind, key(owner, to), r, details, selection.grouped ? outcome : undefined);
+      }
+      connect(data, key(owner, to), 'supplies', target, r, { ...(targetField !== undefined && { targetField }) });
+      if (via) {
+        connect(data, key(owner, from), 'transform', via, r);
+        connect(data, via, 'transformed', key(owner, to), r);
+      }
+    }, selection.grouped ? { source: from, outcomes: selection.outcomes } : undefined);
   }
 
+  argumentDestination.finish(rulesToCheck);
   checkOrder();
   const precedenceProgress = progressGroup('проверка последовательностей', 'групп', rulesByOwner.size);
   let precedenceProcessed = 0;

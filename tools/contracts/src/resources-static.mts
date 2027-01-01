@@ -220,11 +220,10 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
   // если активны оба места и результат производителя совпал с объявленным.
   function check(outcome: string) {
     let ctx: EvaluationContext | undefined;
-    const inputs = new Map<string, string | undefined>(), effects: Action[] = [];
+    const inputs = new Map<string, { origin?: string; rule: Rule }>(), effects: Action[] = [];
     const returns = new Map<string, { field: string; target: string }[]>();
     const invoked = new Set(Array.from(active.keys(), name => sites.get(name)!.op.id));
     const missing: Rule[] = [];
-    const refs = new Map<string, Rule>();
     for (const rule of related) {
       const [a, b, c, d, opts] = rule.args;
       if (rule.kind === 'returnFlow' && c !== outcome ||
@@ -247,11 +246,13 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
         if (invoked.has(a)) return;
       } else {
         const input = rule.kind === 'inputFlow';
-        const target = (input ? b : c) + '::' + parameterName(input ? c : d);
+        const targetField = (input ? d : opts)?.targetField;
+        const target = (input ? b : c) + '::' + parameterName(input ? c : d) +
+          projection({ field: targetField });
         const origin = input ? '::' + parameterName(a) + projection(d)
           : source !== undefined && selection?.outcomes.has(source) ? a + projection(opts) : undefined;
-        inputs.set(target, inputs.has(target) && inputs.get(target) !== origin ? undefined : origin);
-        refs.set(target, rule);
+        const previous = inputs.get(target);
+        inputs.set(target, { origin: previous && (targetField !== undefined || previous.origin !== origin) ? undefined : origin, rule });
       }
     }
     for (const [name, observed] of active) {
@@ -275,13 +276,20 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
     report.contracts.paths++;
     const exported: Effect[] = [];
     const groups = new Map<string, Action[]>();
+    const links = new Map<Action, Rule>();
     for (const action of effects) {
       const { site, rule, input, suffix } = action;
       if (suffix !== undefined) action.origin = site.name + suffix;
       if (input !== undefined) {
-        const [name] = input.split('.');
-        const source = inputs.get(site.name + '::' + name);
-        if (source !== undefined) action.origin = source + input.slice(name.length);
+        let path = input, binding = inputs.get(site.name + '::' + path);
+        while (!binding && path.includes('.')) {
+          path = path.slice(0, path.lastIndexOf('.'));
+          binding = inputs.get(site.name + '::' + path);
+        }
+        if (binding) {
+          links.set(action, binding.rule);
+          if (binding.origin !== undefined) action.origin = binding.origin + input.slice(path.length);
+        }
       }
       const resource: string = rule.args[0];
       if (!groups.has(resource)) groups.set(resource, []);
@@ -303,7 +311,7 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
       for (const action of group) {
         if (action.rule.kind !== 'releases') continue;
         const origin = action.origin!, from = held.get(origin);
-        const rule = refs.get(action.site.name + '::' + action.input?.split('.')[0]);
+        const rule = links.get(action);
         const evidence = [action.site.call.id, ...(rule ? [rule.id] : [])];
         if (closed.has(origin)) {
           finding('resource.double-release', 'Повторное освобождение ' + resource + ' из ' + origin,

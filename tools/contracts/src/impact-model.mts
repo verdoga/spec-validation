@@ -60,6 +60,7 @@ export interface Chain {
   sites: [string, string];
   via?: string;
   parameter: string;
+  targetField?: string;
   consumer: string;
   caller: string;
   observations: string[];

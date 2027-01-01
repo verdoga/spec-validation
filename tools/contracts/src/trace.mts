@@ -5,7 +5,8 @@ import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import { invariantIndex, valueInvariants } from './value-invariants.mjs';
 import { verifyRelations } from './trace-relations.mjs';
 import { registerCall, variables } from './trace-children.mjs';
-import { argumentReference, hasReturnReferences, returnEdges, returnReferences } from './trace-references.mjs';
+import { argumentPort, argumentReference, argumentReferences, hasReturnReferences, returnEdges, returnReferences } from './trace-references.mjs';
+import { fieldTemplate } from './field-bindings.mjs';
 import { transferOrigin } from './trace-origin.mjs';
 import { protocolIndex, traceState } from './trace-state.mjs';
 import { snapshotEdges, violationTarget } from './trace-snapshots.mjs';
@@ -34,6 +35,7 @@ interface Inputs {
   values: Values;
   index: TypeIndex;
   unavailable: Unavailable;
+  awaitingResult: (name: string) => boolean;
   cache: WeakMap<object, Copies>;
 }
 
@@ -86,15 +88,17 @@ const rejectable = new Set([
 ]);
 const isLiteral = (type: string) => /^(?:true|false|null|-?\d+(?:\.\d+)?|".*")$/.test(type);
 
-function params(step: CallStep, { fields, required }: Signature, { values, index, unavailable, cache }: Inputs,
+function params(step: CallStep, { fields, required }: Signature, { values, index, unavailable, awaitingResult, cache }: Inputs,
     stop: Fail, parent?: Call) {
   const arg: Record<string, unknown> = Object.create(null), metadata: Metadata = Object.create(null);
   for (const item of step.parameters) {
+    if (Object.hasOwn(arg, item.name)) stop('INVALID_REFERENCE', 'Повтор аргумента ' + item.name);
     const field = fields.get(item.name);
     if (!field) stop('UNKNOWN_PARAMETER', 'Неизвестный параметр ' + item.name);
     const key = `arg.${item.name}` as const;
     let value = item.value, type = field.type;
     if (item.ref) {
+      if (item.bindings?.length) stop('INVALID_REFERENCE', 'У аргумента одновременно прямая и вложенные ссылки');
       const record = argumentReference(item.ref, parent, values, index, stop, unavailable);
       if (record.error !== undefined) stop('INVALID_REFERENCE', record.error);
       const actual = index.referenceType(field.type, record);
@@ -104,6 +108,12 @@ function params(step: CallStep, { fields, required }: Signature, { values, index
       type = actual;
       value = record.value;
       metadata[key] = { type, ...transferOrigin(record) };
+    } else if (item.bindings?.length) {
+      const expanded = fieldTemplate(value, item.bindings, type, index,
+        ref => argumentReference(ref, parent, values, index, stop,
+          (name, parent) => awaitingResult(name) || unavailable(name, parent)), stop);
+      value = expanded.value;
+      metadata[key] = { type, origins: expanded.origins };
     } else metadata[key] = { type };
     if (value !== undefined) {
       // Повторные ссылки на одни данные в рамках сценария. Ограничения
@@ -209,7 +219,8 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
   const owner = change?.rule.kind === 'transition' ? undefined : change?.rule.owner;
   let modified: Rule[] | undefined;
   const returns = returnReferences(item, calls, names, values, index, checkValue, stop);
-  const inputs: Inputs = { values, index, unavailable: returns.unavailable, cache: new WeakMap() };
+  const inputs: Inputs = { values, index, unavailable: returns.unavailable,
+    awaitingResult: returns.awaitingResult, cache: new WeakMap() };
   let time: number | undefined, latest: number | undefined;
   for (const step of item.steps) {
     const fail: Fail = (code, message) => stop(code, message, step);
@@ -343,15 +354,18 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
         ...(confirmed && callRule && { rule: callRule }) });
     if (previous) edge(previous, 'before', id);
     previous = id;
-    for (const { name, ref } of step.parameters) if (ref) {
-      const [origin, ...field] = ref.split('.');
-      const [source, argument] = origin.split('::');
-      const ruleIds = confirmed && flowRules.get(name);
-      const result = confirmed ? call.flowResults?.get(name) : undefined;
-      edge(key(source), 'dataFlow', id, { ...(argument && { argument: field.shift() }), ...plan,
-        field: field.join('.'), parameter: name,
-        ...(result !== undefined && { result }),
-        ...(ruleIds && { rule: ruleIds[0], rules: ruleIds }) });
+    for (const parameter of step.parameters) {
+      for (const { ref, targetField } of argumentReferences(parameter)) {
+        const [origin, ...field] = ref.split('.');
+        const [source, argument] = origin.split('::');
+        const port = argumentPort(parameter.name, targetField);
+        const ruleIds = confirmed && flowRules.get(port);
+        const result = confirmed ? call.flowResults?.get(port) : undefined;
+        edge(key(source), 'dataFlow', id, { ...(argument && { argument: field.shift() }), ...plan,
+          field: field.join('.'), parameter: parameter.name, ...(targetField && { targetField }),
+          ...(result !== undefined && { result }),
+          ...(ruleIds && { rule: ruleIds[0], rules: ruleIds }) });
+      }
     }
     for (const [name, rule] of protocols) {
       const state = (snapshot: Record<string, unknown>) => {

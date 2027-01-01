@@ -53,7 +53,7 @@ export interface WitnessStep {
   alias?: string;
   parent?: string;
   site?: string;
-  links?: { parameter: string; reference: string }[];
+  links?: { parameter: string; reference: string; targetField?: string }[];
   failed?: string;
   state?: string;
 }

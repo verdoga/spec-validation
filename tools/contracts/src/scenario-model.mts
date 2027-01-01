@@ -15,13 +15,13 @@ import type { CheckValue } from './value-invariants.mjs';
 /** Через API можно передать шаги без файла и без отдельного Then. */
 interface Located { source?: SourceLocation }
 interface Observation { value?: unknown; ref?: string }
-export interface Argument extends Observation { name: string }
-export interface ExpectedResult extends Located, Observation {
+interface StructuredObservation extends Observation { bindings?: FieldBinding[] }
+export interface Argument extends StructuredObservation { name: string }
+export interface ExpectedResult extends Located, StructuredObservation {
   // Для операции с единственным исходом тип можно вывести из сигнатуры.
   type?: string;
   action?: 'result';
   alias?: string;
-  bindings?: FieldBinding[];
 }
 export interface ResultStep extends ExpectedResult { action: 'result'; alias: string; type: string }
 export interface CallStep extends Located {
@@ -194,7 +194,7 @@ export interface Call extends TimingCall<CallStep> {
   aliases?: Map<string, Call>;
   byOperation?: Map<string, Call>;
   entry?: Entry;
-  references?: Map<string, string | undefined>;
+  references?: Map<string, string>;
   returnAt?: number;
   confirmedAt?: number;
   outcomeOrder?: number;

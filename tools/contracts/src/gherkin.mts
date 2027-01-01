@@ -8,6 +8,7 @@ import { createSimulator } from './trace.mjs';
 import { violationTarget } from './trace-snapshots.mjs';
 import { validTiming } from './timing.mjs';
 import { validFieldPath, type FieldBinding } from './field-bindings.mjs';
+import { argumentReferences, resultReferences } from './trace-references.mjs';
 import type { Diagnostic, SourceLocation, Spec } from './model.mjs';
 import type {
   Argument, CallStep, GivenStep, ParsedScenario, Scenario, ScenarioGraph, SnapshotStep, Step,
@@ -123,8 +124,7 @@ function parameters(text: string) {
       if (!pair || forbidden.has(pair[1])) throw Error('Ожидается имя=значение');
       if (names.has(pair[1])) throw Error('Повтор аргумента ' + pair[1]);
       names.add(pair[1]);
-      const ref = match(pair[2], '\\$(' + argument + ')');
-      values.push({ name: pair[1], ...(ref ? { ref: ref[1] } : { value: json(pair[2]) }) });
+      values.push({ name: pair[1], ...structuredObservation(pair[2], argument) });
       start = i + 1;
     }
   }
@@ -263,12 +263,13 @@ function parseScenario(pickle: Pickle, file: string, locations: Map<string, Loca
         if (action.parent && bindings.get(action.parent)?.action !== 'call') {
           error('UNKNOWN_PARENT', 'Не найден вызывающий шаг ' + action.parent);
         }
-        for (const { ref } of action.parameters) {
-          if (!ref) continue;
-          const name = ref.split(/[.:]/, 1)[0];
-          if (!bindings.has(name)) error('UNKNOWN_ALIAS', 'Нет значения ' + ref);
-          else if (ref.includes('::arg.') && name !== action.parent) {
-            error('FLOW_ORIGIN', 'Нужен аргумент непосредственного родителя ' + ref);
+        for (const parameter of action.parameters) {
+          for (const { ref } of argumentReferences(parameter)) {
+            const name = ref.split(/[.:]/, 1)[0];
+            if (!bindings.has(name)) error('UNKNOWN_ALIAS', 'Нет значения ' + ref);
+            else if (ref.includes('::arg.') && name !== action.parent) {
+              error('FLOW_ORIGIN', 'Нужен аргумент непосредственного родителя ' + ref);
+            }
           }
         }
       }
@@ -278,7 +279,7 @@ function parseScenario(pickle: Pickle, file: string, locations: Map<string, Loca
       if (owner?.action !== 'call') error('UNKNOWN_CALL', 'Не найден вызов ' + action.alias);
       else if (owner.expected) error('DUPLICATE_RESULT', 'Повтор проверки ' + action.alias);
       else {
-        for (const ref of action.ref ? [action.ref] : action.bindings?.map(binding => binding.ref) ?? []) {
+        for (const { ref } of resultReferences(action)) {
           const child = bindings.get(ref.split('.', 1)[0]);
           if (!child) error('UNKNOWN_ALIAS', 'Нет результата ' + ref);
           else if (child.action !== 'call' || child.parent !== owner.alias) error('FLOW_ORIGIN', 'Нужен результат дочернего шага ' + ref);

@@ -1,7 +1,7 @@
-import { availableOutcomeIndex, dynamicReturnIndex, inputElements, parameterName, projection, returnPosition,
+import { availableOutcomeIndex, checkParentFlow, dynamicReturnIndex, inputElements, parameterName, projection, returnPosition,
   type ReturnIndex } from './parent-flow.mjs';
 import { firstStop, positions } from './trace-iterations.mjs';
-import { resultReferences, suppliedReference } from './trace-references.mjs';
+import { confirmArgumentFlow, resultReferences, suppliedReference } from './trace-references.mjs';
 
 import type { Rule } from './model.mjs';
 import type { Call, Hit, Site, Stop } from './scenario-model.mjs';
@@ -9,8 +9,16 @@ import type { TypeIndex } from './trace-types.mjs';
 
 export function checkInput(rule: Rule, call: Call, hit: Hit, stop: Stop, index: TypeIndex, replace: boolean) {
   const [source, target, param]: string[] = rule.args;
-  const options: { field?: string } | undefined = rule.args[3];
+  const options: { field?: string; targetField?: string } | undefined = rule.args[3];
+  const targetField = options?.targetField;
   const site = call.sites!.get(target)!, name = parameterName(param), key = parameterName(source);
+  if (targetField !== undefined && site.all.length) {
+    const first = site.all[0];
+    checkParentFlow(rule, { ...index, ops: new Map([[call.op.id, call.op], [first.op.id, first.op]]),
+      lookup: () => site.rule, link() {},
+      report: (_, __, message) => stop('FLOW_ORIGIN', message, first.step, rule),
+    });
+  }
   const items = inputElements(rule, site.rule);
   const indices = items ? positions(call.sites!, site) : undefined;
   const base = call.step.alias + '::arg.' + key;
@@ -21,10 +29,9 @@ export function checkInput(rule: Rule, call: Call, hit: Hit, stop: Stop, index: 
       if (!field || index.project({ type: field.type, value: call.context.arg[key], origin: base },
         path ? path.slice(1).split('.') : []).error) continue;
     }
-    const actual = suppliedReference(child, name);
+    const actual = suppliedReference(child, name, targetField);
     if (actual !== base + path) stop('FLOW_ORIGIN', 'Нужна ссылка $' + base + path, child.step, rule);
-    if (!child.flowRules.has(name)) child.flowRules.set(name, []);
-    child.flowRules.get(name)!.push(rule.id);
+    confirmArgumentFlow(child, rule, name, targetField, stop);
     hit('flows', rule.id);
   }
 }

@@ -1,6 +1,7 @@
 import { missing, read, record, unavailable, unknown } from './expression-values.mjs';
 import { sequencePath, type CallOptions } from './iterations.mjs';
 import { firstStop, sameElement } from './trace-iterations.mjs';
+import { confirmArgumentFlow } from './trace-references.mjs';
 import type { Rule } from './model.mjs';
 import type { Call, ExpectedResult, Step, Stop } from './scenario-model.mjs';
 
@@ -36,7 +37,7 @@ function compare(value: unknown, expected: unknown, code: string, message: strin
 }
 
 function checkArguments(child: Call, args: Record<string, unknown>, path: string, rule: Rule, stop: Stop) {
-  const { step, context, flowRules } = child;
+  const { step, context } = child;
   const names = Object.keys(args);
   if (names.length !== step.parameters.length || names.some(name => !Object.hasOwn(context.arg, name))) {
     stop('CALL_ELEMENT', 'Неверный набор аргументов для ' + path, step, rule);
@@ -44,8 +45,7 @@ function checkArguments(child: Call, args: Record<string, unknown>, path: string
   for (const { name, ref, value } of step.parameters) {
     const expected = path + '.' + name;
     if (ref !== expected || value !== undefined) stop('FLOW_ORIGIN', 'Нужна ссылка $' + expected, step, rule);
-    if (!flowRules.has(name)) flowRules.set(name, []);
-    flowRules.get(name)!.push(rule.id);
+    confirmArgumentFlow(child, rule, name, undefined, stop);
   }
   compare(context.arg, args, 'CALL_ELEMENT', 'Аргументы отличаются от ' + path, step, rule, stop);
 }

@@ -1,5 +1,6 @@
 import { analyzeBoundaries } from './boundaries.mjs';
 import { createSimulator } from './trace.mjs';
+import { argumentReferences } from './trace-references.mjs';
 import { topology, terminationReport, protocolOf, type ProtocolTopology, type TerminationReport } from './termination.mjs';
 import { inputs, visitOperators } from './exploration-values.mjs';
 import { extend, pathRecord, witnesses } from './counterexamples.mjs';
@@ -157,7 +158,8 @@ function description(call: Trace, rules: Map<string, Rule>, scenario?: Map<strin
     return { rule: id, source, from: args[0], to: args[1] };
   });
   const step = scenario?.get(call.alias);
-  const links = step?.parameters.filter(p => p.ref).map(p => ({ parameter: p.name, reference: p.ref! }));
+  const links = step?.parameters.flatMap(parameter => argumentReferences(parameter).map(({ ref, targetField }) =>
+    ({ parameter: parameter.name, reference: ref, ...(targetField && { targetField }) })));
   return { operation: call.operation, source: call.source, arguments: { ...call.arg }, outcome: call.type,
     ...(call.result !== undefined && { result: call.result }), transitions,
     ...(step && { alias: call.alias }), ...(call.parent && { parent: call.parent, site: call.site }),
