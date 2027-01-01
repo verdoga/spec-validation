@@ -169,6 +169,7 @@ function projection(ir: Spec, analysis: StaticAnalysis, blockers: readonly Diagn
     types: selectedTypes,
     rules: selectedRules,
     operationAliases: Object.fromEntries(Object.entries(ir.operationAliases).filter(([, target]) => ops.allowed.has(target))),
+    ...(ir.typeAliases && {typeAliases:ir.typeAliases}),
     formalizationExceptions: ir.formalizationExceptions.filter(exception => accepted(context.known(exception.owner))),
     diagnostics: ir.diagnostics,
     // Правила ссылаются на стабильные индексы общей таблицы происхождения.

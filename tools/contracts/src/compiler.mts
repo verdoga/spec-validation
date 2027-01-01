@@ -8,6 +8,7 @@ import { restoreConditionDag } from "./condition-dag.mjs";
 import { contractGraph } from "./contract-graph.mjs";
 import { extractRules } from "./extractor-rules.mjs";
 import { constraintReader, location, parameterModelReader, TypeLimit, typeName, typeNames, unix } from "./extractor-typespec.mjs";
+import { maxTypeId } from "./type-ids.mjs";
 import type { CompiledSpec, Diagnostic, Operation, Parameter, SpecType, StructuralNode, TypeDescription } from "./model.mjs";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -32,6 +33,36 @@ export function contractHost(root: string, host: tsp.CompilerHost = tsp.NodeHost
 
 type Declaration = tsp.TemplatedType | tsp.Enum;
 type Description = Generator<tsp.Type | [tsp.Type, Node | undefined], string, string>;
+
+// В TypeSpec 1.19 привязка объявления доступна как node.symbol в binder.js.
+// У blockless namespace синтаксическим родителем alias остаётся файл.
+interface BoundSymbol {
+  name: string;
+  declarations: readonly Node[];
+  parent?: BoundSymbol;
+}
+
+function aliasNames() {
+  const namespaces = new Map<BoundSymbol, string>();
+  return (node: AliasStatementNode) => {
+    const symbol = (node as AliasStatementNode & {symbol?: BoundSymbol}).symbol;
+    if (!symbol) return;
+    const path: string[] = [];
+    let parent = symbol.parent;
+    while (parent?.declarations[0]?.kind === SyntaxKind.NamespaceStatement && !namespaces.has(parent)) {
+      path.push(tsp.printIdentifier(parent.name));
+      parent = parent.parent;
+    }
+    const prefix = parent && namespaces.get(parent);
+    if (prefix) path.push(prefix);
+    const namespace = path.reverse().join(".");
+    if (symbol.parent && !namespaces.has(symbol.parent)) {
+      namespaces.set(symbol.parent, namespace);
+    }
+    const name = (namespace ? namespace + "." : "") + tsp.printIdentifier(symbol.name);
+    if (name.length <= maxTypeId) return name;
+  };
+}
 
 function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
   const graph = ir.structural;
@@ -312,6 +343,7 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
         break;
       }
       case "Union": {
+        if (!type.name) item.anonymous = true;
         item.variants = [];
         for (const v of type.variants.values()) item.variants.push(yield [v.type, v.node]);
         for (const variant of item.variants) edge(id, "hasVariant", variant);
@@ -397,14 +429,38 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
     }
     if (op.sourceOperation) edge(id, "specializes", visit(op.sourceOperation));
   }
+  const qualifiedAlias = aliasNames(), typeAliases = new Map<string, string | undefined>();
   for (const {id, node: n, symbol} of aliases) {
     node(id, "Alias", {name: n.id.sv, source: source(n)});
-    edge(id, "references", visit(symbol, n));
+    const canonical = visit(symbol, n);
+    edge(id, "references", canonical);
     reach(symbol);
+    if (["Interface", "Namespace", "Operation"].includes(symbol.kind)) continue;
+    const name = qualifiedAlias(n);
+    if (name !== undefined) {
+      typeAliases.set(name, !typeAliases.has(name) || typeAliases.get(name) === canonical ? canonical : undefined);
+    }
   }
 
   extractRules(program, ir, {owners, reach, opNames, parameterTypes, propertyType, source, visit, reference, typeArguments, edge});
   ir.types = [...descriptions.values()];
+  const canonicalNames = new Set<string>();
+  if (typeAliases.size) {
+    for (const type of ir.types) if (type.kind === "Enum") for (const id of type.members) {
+      if (typeAliases.has(id)) canonicalNames.add(id);
+    }
+    for (const op of ir.operations) for (const id of op.returns) {
+      if (typeAliases.has(id)) canonicalNames.add(id);
+    }
+  }
+  const equivalent: [string, string][] = [];
+  for (const [name, id] of typeAliases) {
+    // В seen есть параметры шаблонов, которые не обозначают тип сценария.
+    if (id !== undefined && (name === id || !descriptions.has(name) && !canonicalNames.has(name))) {
+      equivalent.push([name, id]);
+    }
+  }
+  if (equivalent.length) ir.typeAliases = Object.fromEntries(equivalent);
 }
 
 export interface CompileOptions {

@@ -63,7 +63,10 @@ const dates = new Set(['plainDate', 'plainTime', 'utcDateTime', 'offsetDateTime'
 const builtins = new Set([...integer, ...numerics, ...dates, 'string', 'boolean', 'unknown', 'null', 'void']);
 const literal = (name: string) => /^(?:true|false|null|-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*")$/.test(name);
 const baseName = (name: string) => name.replace(/^TypeSpec\./, '');
-export const arrayType = (name: string) => name.endsWith('[]') ? name.slice(0, -2) : /^Array<(.+)>$/.exec(name)?.[1];
+export function arrayType(name: string) {
+  if (name.startsWith('(') && name.endsWith(')[]')) return name.slice(1, -3);
+  return name.endsWith('[]') ? name.slice(0, -2) : /^Array<(.+)>$/.exec(name)?.[1];
+}
 const enumType = (name: string) => name.slice(0, name.lastIndexOf('.'));
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value) && !isNumeric(value) && !isOpaque(value);

@@ -86,7 +86,7 @@ export interface PreparedData {
 type PreparedSource = PreparedData | { ir: CompiledSpec };
 
 const magic = "@spec-validation/contracts/prepared";
-const version = 5;
+const version = 6;
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const compiler = fileURLToPath(import.meta.resolve("@typespec/compiler/package.json"));
@@ -290,6 +290,7 @@ function* irRecords(ir: CompiledSpec, inputs: ImportRecord[], limits: ComputeLim
   yield* inputs;
   yield ["structural", ir.structural.order, ir.structural.size, limits];
   yield* dictionaryRecords("operationAliases", ir.operationAliases);
+  yield* dictionaryRecords("typeAliases", ir.typeAliases ?? {});
   yield* listRecords("conditionSources", ir.conditionSources ?? []);
   for (const name of irLists) {
     if (name === "rules") yield* ruleRecords(ir.rules, conditionRules);
@@ -554,6 +555,7 @@ async function restoreIr(next: ReadRow) {
     requireValid(Object.keys(storedLimits).length === Object.keys(limits).length);
   }
   const operationAliases = await dictionary(next, "operationAliases", string);
+  const typeAliases = await dictionary(next, "typeAliases", string);
   const sources: ConditionSource[] = [];
   let highestReference = -1;
   const reference = (v: unknown): v is number => {
@@ -576,6 +578,7 @@ async function restoreIr(next: ReadRow) {
   const conditionRules = new Map<string, Rule>();
   const ir: Spec = {
     operationAliases,
+    ...(Object.keys(typeAliases).length && {typeAliases}),
     ...(sources.length && {conditionSources: sources}),
     operations: await list(next, "operations", (v): v is Operation =>
       object(v) && string(v.id) && Array.isArray(v.parameters) && Array.isArray(v.returns)),

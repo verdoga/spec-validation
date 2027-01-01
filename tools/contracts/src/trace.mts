@@ -2,6 +2,7 @@ import { contractGraph, prepareGraph } from './contract-graph.mjs';
 import { evaluateCondition } from './conditions.mjs';
 import { branchId, byMetric, hasBranches, outcomeId, predicate, type Hits } from './coverage.mjs';
 import { typeIndex, type TypeIndex } from './trace-types.mjs';
+import { canonicalScenarioTypes, scenarioTypeResolver } from './scenario-type-aliases.mjs';
 import { invariantIndex, valueInvariants } from './value-invariants.mjs';
 import { verifyRelations } from './trace-relations.mjs';
 import { registerCall, variables } from './trace-children.mjs';
@@ -171,11 +172,13 @@ function buildRuntime(ir: Spec) {
 // протоколов и индексы событий независимы даже при повторе того же сценария.
 export function createSimulator(ir: Spec) {
   const runtime = buildRuntime(ir);
+  const resolveType = scenarioTypeResolver(ir, runtime.index.types);
+  const canonical = (item: Scenario) => ir.typeAliases ? canonicalScenarioTypes(item, resolveType) : item;
   function run(item: Scenario): ScenarioResult<undefined>;
   function run<G extends ScenarioGraph | undefined>(item: Scenario, graph: G, observations?: Trace[],
     change?: Replay): ScenarioResult<G>;
   function run(item: Scenario, graph?: ScenarioGraph, observations?: Trace[], change?: Replay) {
-    return execute(runtime, item, graph, observations, change);
+    return execute(runtime, canonical(item), graph, observations, change);
   }
   function calls(item: Scenario, diagnostics?: Diagnostic[]) {
     const observations: Trace[] = [];
@@ -190,11 +193,11 @@ export function createSimulator(ir: Spec) {
   // Обычная симуляция не выдаёт наблюдений по ошибочной трассе.
   function probe(item: Scenario) {
     const observations: Trace[] = [];
-    const { scenario, diagnostics } = execute(runtime, item, undefined, observations, undefined, true);
+    const { scenario, diagnostics } = execute(runtime, canonical(item), undefined, observations, undefined, true);
     return { scenario, diagnostics, observations };
   }
   function observeResources(item: Scenario, resource: (rule: Rule, call: Call) => void) {
-    return execute(runtime, item, undefined, undefined, undefined, false, resource);
+    return execute(runtime, canonical(item), undefined, undefined, undefined, false, resource);
   }
   return { run, calls, probe, observeResources, index: runtime.index };
 }

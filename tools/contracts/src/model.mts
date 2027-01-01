@@ -193,6 +193,8 @@ export type StructuralGraph = MultiDirectedGraph<StructuralNode, { kind: string 
 export interface Spec {
   operations: Operation[];
   operationAliases: Record<string, string>;
+  /** Полные имена конкретных alias TypeSpec и идентификаторы их типов. */
+  typeAliases?: Record<string, string>;
   types: SpecType[];
   rules: Rule[];
   formalizationExceptions: FormalizationException[];

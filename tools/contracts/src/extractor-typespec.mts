@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
 import { relative, sep } from "node:path";
 import * as tsp from "@typespec/compiler";
 import { SyntaxKind, type IdentifierNode, type MemberExpressionNode, type Node,
   type TemplateParameterDeclarationNode } from "@typespec/compiler/ast";
 import { parseInteger } from "./exact.mjs";
+import { arrayTypeDelimiters, hashedTypeId, maxTypeId } from "./type-ids.mjs";
 import type { Constraints, Diagnostic, SourceLocation, ValueBound } from "./model.mjs";
 
 export const unix = (path: string) => path.split(sep).join("/");
@@ -161,7 +161,6 @@ export function constraintReader(program: tsp.Program, source: SourceOf, diagnos
   };
 }
 
-const maxName = 65_536;
 export class TypeLimit extends Error {
   node?: Node;
   constructor(message: string, type: tsp.Type, fallback?: Node) {
@@ -219,7 +218,7 @@ export function typeNames(program: tsp.Program, source: SourceOf, parameterTypes
     pendingNames.add(type);
     try {
       const name = buildName(type);
-      if (name.length > maxName) throw new TypeLimit("Слишком длинный идентификатор типа", type, fallback);
+      if (name.length > maxTypeId) throw new TypeLimit("Слишком длинный идентификатор типа", type, fallback);
       names.set(type, name);
       return name;
     } finally {
@@ -230,17 +229,12 @@ export function typeNames(program: tsp.Program, source: SourceOf, parameterTypes
   function joined(type: tsp.Type, parts: string[], sep: string, prefix = "", suffix = "") {
     let size = prefix.length + suffix.length + Math.max(0, parts.length - 1) * sep.length;
     for (const part of parts) size += part.length;
-    if (size <= maxName) return prefix + parts.join(sep) + suffix;
+    if (size <= maxTypeId) return prefix + parts.join(sep) + suffix;
     if (!includesUnion.has(type)) throw new TypeLimit("Слишком длинный идентификатор типа", type);
 
-    // Не разворачиваем общие поддеревья. Границы частей важны даже
-    // при наличии разделителя внутри строки или вложенного объединения.
+    // Не разворачиваем общие поддеревья.
     shortened.add(type);
-    const hash = createHash("sha256");
-    const add = (part: string) => hash.update(part.length + ":").update(part, "utf16le");
-    for (const part of [type.kind, prefix, sep, suffix]) add(part);
-    for (const part of parts) add(part);
-    return (type.kind === "Union" && !type.name ? "union:" : "type:") + hash.digest("hex");
+    return hashedTypeId(type.kind, parts, sep, prefix, suffix, type.kind === "Union" && !type.name);
   }
 
   // В старых адресах методов TypeSpec печатает анонимные аргументы
@@ -254,7 +248,7 @@ export function typeNames(program: tsp.Program, source: SourceOf, parameterTypes
       const id = reference(type);
       if (shortened.has(type)) continue;
       const original = typeName(type);
-      if (original.length > maxName) continue;
+      if (original.length > maxTypeId) continue;
       const known = candidates.get(original);
       candidates.set(original, known === undefined || known === id ? id : null);
     }
@@ -303,8 +297,8 @@ export function typeNames(program: tsp.Program, source: SourceOf, parameterTypes
         type.namespace && tsp.isStdNamespace(type.namespace)) {
       const element = type.indexer.value;
       const name = args[0] ?? child(element);
-      const wrap = element.kind === "Union" && !element.name;
-      return joined(type, [name], "", wrap ? "(" : "", wrap ? ")[]" : "[]");
+      const [prefix, suffix] = arrayTypeDelimiters(element.kind === "Union" && !element.name);
+      return joined(type, [name], "", prefix, suffix);
     }
     if (args.length && type.name) {
       // Не раскрываем аргументы ещё раз внутри getTypeName.

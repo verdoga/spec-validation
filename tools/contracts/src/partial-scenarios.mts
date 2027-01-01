@@ -2,6 +2,7 @@ import { measure } from './coverage.mjs';
 import { explicitType, fixtureType } from './fixture-values.mjs';
 import { runScenarios } from './gherkin.mjs';
 import { receiverRules } from './receiver.mjs';
+import { scenarioTypeResolver } from './scenario-type-aliases.mjs';
 import { protocolOf } from './termination.mjs';
 import { typeIndex } from './trace-types.mjs';
 import type { Spec } from './model.mjs';
@@ -9,7 +10,8 @@ import type { PartialValidationPlan } from './partial-validation.mjs';
 import type { ParsedScenario } from './scenario-model.mjs';
 import type { PartialAnalysisSection } from './validation-report.mjs';
 
-function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf']) {
+function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
+    resolveType: ReturnType<typeof scenarioTypeResolver>) {
   const parameters = new Map(source.operations.map(op => [op.id, new Map(op.parameters.map(p => [p.name, p.type]))]));
   const snapshots = new Map<string, string>(), scopes = new Map<string, string>(), receivers = receiverRules(source.rules);
   for (const rule of source.rules) {
@@ -48,7 +50,7 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf']) 
       calls.set(step.alias, source.operationAliases[step.op] ?? step.op);
     }
     for (const step of scenario.steps) {
-      if (step.action === 'given' || step.action === 'result') inspect(step.value, step.type);
+      if (step.action === 'given' || step.action === 'result') inspect(step.value, resolveType(step.type));
       else if (step.action === 'snapshot') inspect(step.value, snapshots.get(calls.get(step.alias) ?? ''));
       else if (step.action === 'state') inspect(step.value, scopes.get(protocolOf(step.state)));
       else if (step.action === 'call') {
@@ -69,12 +71,13 @@ export async function runPartialScenarios(source: Spec, plan: PartialValidationP
   const {spec, causeOf} = plan;
   const blockedScenarios: NonNullable<PartialAnalysisSection['blockedScenarios']> = [];
   const model = plan.report.status === 'blocked' ? null : plan.replaySpec;
-  const checkFixtures = fixtureCauses(source, causeOf);
+  const resolveType = scenarioTypeResolver(source);
+  const checkFixtures = fixtureCauses(source, causeOf, resolveType);
   const run = await runScenarios(model, {...options, measureCoverage:false}, item => {
     const causes = new Set<number>();
     for (const step of item.steps) {
       const cause = step.action === 'call' ? causeOf(step.op) :
-        step.action === 'given' || step.action === 'result' ? causeOf(step.type, 'type') :
+        step.action === 'given' || step.action === 'result' ? causeOf(resolveType(step.type), 'type') :
         step.action === 'state' ? causeOf(step.state, 'protocol') : undefined;
       if (cause !== undefined) causes.add(cause);
     }

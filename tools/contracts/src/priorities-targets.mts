@@ -3,6 +3,7 @@ import { changesReadyOperations } from './changes.mjs';
 import { defaultLimits } from './compute-limits.mjs';
 import { feasibilityRulesByOperation, feasibilityTargetCount } from './feasibility.mjs';
 import { predicate } from './rule-predicate.mjs';
+import { scenarioTypeResolver } from './scenario-type-aliases.mjs';
 import { typeIndex } from './trace-types.mjs';
 import { selectedSections } from './validation-omissions.mjs';
 import type { Constraints, Operation, Parameter, Spec } from './model.mjs';
@@ -156,11 +157,12 @@ export function* priorityTargets(ir: Spec, report: ValidationReport, partial: Pa
   if (scenarios) {
     const byId = new Map(report.scenarios.map(scenario => [scenario.id, scenario]));
     const opName = (id: string) => Object.hasOwn(ir.operationAliases, id) ? ir.operationAliases[id] : id;
+    const resolveType = scenarioTypeResolver(ir, index?.types);
     for (const {id, causes} of partial.blockedScenarios ?? []) {
       const scenario = byId.get(id);
       if (scenario?.status !== 'parsed' || scenario.steps.some(step =>
         step.action === 'call' && !operations.has(opName(step.op)) ||
-        (step.action === 'given' || step.action === 'result') && !types().known(step.type) ||
+        (step.action === 'given' || step.action === 'result') && !types().known(resolveType(step.type)) ||
         step.action === 'state' && !states.has(step.state))) continue;
       yield {section:'scenarios', target:id, causes};
     }
