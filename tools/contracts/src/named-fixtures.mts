@@ -50,6 +50,28 @@ export function fixtureLabel({ name, file }: FixtureSource) {
   return 'Фикстура ' + JSON.stringify(name) + (file === undefined ? '' : ' (' + JSON.stringify(file) + ')');
 }
 
+function* objectValues(value: Record<string, unknown>) {
+  for (const key in value) if (Object.hasOwn(value, key)) yield value[key];
+}
+
+export function freezeFixtureValue(value: unknown): unknown {
+  // Для исходного JSON без общих ссылок достаточно стека открытых контейнеров.
+  // Итератор массива не собирает все его элементы в очередь.
+  const stack: Iterator<unknown>[] = [[value].values()];
+  while (stack.length) {
+    const next = stack.at(-1)!.next();
+    if (next.done) {
+      stack.pop();
+      continue;
+    }
+    const item = next.value;
+    if (!item || typeof item !== 'object') continue;
+    Object.freeze(item);
+    stack.push(Array.isArray(item) ? item.values() : objectValues(item as Record<string, unknown>));
+  }
+  return value;
+}
+
 async function readFixture(file: string): Promise<unknown> {
   const before = await lstat(file, { bigint: true });
   if (!before.isFile()) throw Error('Ожидается обычный файл .json');
@@ -75,7 +97,7 @@ async function readFixture(file: string): Promise<unknown> {
     await handle.close();
   }
   try {
-    return json(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer));
+    return freezeFixtureValue(json(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer)));
   } catch (error) {
     if (error instanceof StepJsonError) throw error;
     throw new StepJsonError(messageOf(error), '$');
@@ -109,8 +131,7 @@ export function fixtureResolver(root: string, { fixtures, fixtureRoot }: Fixture
     try {
       let reading = paths.get(file);
       if (!reading) paths.set(file, reading = read(file));
-      // Значение кеша не покидает загрузчик. Каждая привязка владеет своей копией данных.
-      step.value = structuredClone(await reading);
+      step.value = await reading;
       step.fixture = fixture;
     } catch (error) {
       if (error instanceof StepJsonError) return fail('FIXTURE_JSON', error.path, error.message);

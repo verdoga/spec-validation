@@ -68,18 +68,91 @@ test('Один файл читается один раз на запуск, а �
   const ir = await compileSpec({ root, entries: ['main.tsp'] });
   const options = { root, fixtureRoot, fixtures: { batch: 'data.json', Ещё: 'alias.json' }, features: ['a.feature', 'b.feature'] };
   const run = await runScenarios(ir, options, item => {
-    if (item.source.file === 'a.feature') writeFileSync(file, 'invalid');
+    if (item.source.file === 'a.feature') {
+      const step = item.steps[0];
+      assert.equal(step.action, 'given');
+      const value = step.value as { items: { count: number }[] };
+      assert.equal(Reflect.set(value, 'items', []), false);
+      assert.throws(() => value.items.pop(), TypeError);
+      assert.equal(Reflect.set(value.items[0], 'count', 0), false);
+      writeFileSync(file, 'invalid');
+    }
     return true;
   });
   assert.deepEqual(run.diagnostics, []);
   assert.deepEqual(run.scenarios.map(s => s.status), ['passed', 'passed']);
   const [first, second] = run.scenarios;
-  assert.deepEqual(first.steps[0].value, second.steps[0].value);
-  assert.notEqual(first.steps[0].value.items, second.steps[0].value.items);
+  assert.notEqual(first.steps[0], second.steps[0]);
+  assert.equal(first.steps[0].value, second.steps[0].value);
+  assert.deepEqual(first.steps[0].fixture, { name: 'batch', file: 'data.json' });
+  assert.deepEqual(second.steps[0].fixture, { name: 'Ещё', file: 'alias.json' });
   const edges = run.graph.edges().filter(edge => run.graph.getEdgeAttribute(edge, 'kind') === 'dataFlow');
   assert.deepEqual(edges.map(edge => run.graph.source(edge)).sort(), ['a.feature:2/input', 'b.feature:2/second']);
   assert.equal(traceCalls(ir, second)[0].arg.count, 2);
   assert.equal((await runScenarios(ir, options)).diagnostics[0].code, 'FIXTURE_JSON');
+});
+
+test('Большой массив хранится один раз для 70 шагов, подмена шага действует локально', async t => {
+  const root = await folder(t);
+  const count = 70, length = 100_000;
+  const body = Array.from({ length: count }, (_, i) => `  Scenario: Batch ${i}
+    Given a int32[] from fixture batch as input${i}
+    When I call process(count=$input${i}.2) as result
+    Then result is void
+`).join('');
+  await writeFile(join(root, 'large.feature'), 'Feature: Batches\n' + body);
+  await writeFile(join(root, 'data.json'), JSON.stringify(Array.from({ length }, (_, i) => i)));
+  const replacement: number[] = [];
+  let original: unknown;
+  const run = await runScenarios(null, { root, features: ['large.feature'], fixtures: { batch: 'data.json' } }, item => {
+    if (item.name === 'Batch 0') {
+      const step = item.steps[0];
+      assert.ok(step.action === 'given' && step.fixture);
+      original = step.value;
+      step.value = replacement;
+      step.fixture.name = 'changed';
+    }
+    return true;
+  });
+  assert.deepEqual(run.diagnostics, []);
+  const steps = run.scenarios.map(item => item.steps[0]);
+  assert.equal(new Set(steps).size, count);
+  assert.ok(Array.isArray(original) && Object.isFrozen(original));
+  assert.equal(original.length, length);
+  assert.equal(original.at(-1), length - 1);
+  for (const [i, step] of steps.entries()) {
+    assert.ok(step.action === 'given' && step.fixture);
+    assert.equal(step.alias, `input${i}`);
+    assert.ok(step.value === (i === 0 ? replacement : original));
+    assert.equal(step.fixture.name, i === 0 ? 'changed' : 'batch');
+  }
+});
+
+test('Два псевдонима из общего файла имеют разное происхождение даже при передаче равных объектов', async t => {
+  const root = await folder(t, `import "@spec-validation/contracts";
+using Spec;
+@requires(#{sameOrigin: #[#{path:"arg.source"}, #{path:"arg.value"}]})
+op verify(source: unknown, value: unknown): void;
+`);
+  await writeFile(join(root, 'data.json'), fixture);
+  await symlink('data.json', join(root, 'alias.json'));
+  const scenario = (name: string, fixtureName: string, value: string) => `  Scenario: ${name}
+    Given a unknown from fixture batch as first
+    And a unknown from fixture ${fixtureName} as second
+    When I call verify(source=$first,value=$${value}) as result
+    Then result is void
+`;
+  await writeFile(join(root, 'origins.feature'), 'Feature: Origins\n' +
+    scenario('Same alias', 'batch', 'first') + scenario('Other alias', 'batch', 'second') +
+    scenario('Other fixture name', 'alias', 'second'));
+  const ir = await compileSpec({ root, entries: ['main.tsp'] });
+  const run = await runScenarios(ir, { root, features: ['origins.feature'], fixtures: { batch: 'data.json', alias: 'alias.json' } });
+  assert.deepEqual(run.scenarios.map(s => s.status), ['passed', 'invalid', 'invalid']);
+  for (const item of run.scenarios) assert.equal(item.steps[0].value, item.steps[1].value);
+  assert.deepEqual(run.diagnostics.map(d => [d.code, d.scenario, d.source?.line]), [
+    ['PRECONDITION_FAILED', run.scenarios[1].id, 10],
+    ['PRECONDITION_FAILED', run.scenarios[2].id, 15],
+  ]);
 });
 
 test('Проверяются JSON, размер в байтах и граница каталога, диагностика относится к шагу', async t => {
@@ -222,13 +295,19 @@ test('Повтор и мутационный анализ получают за�
   const root = await folder(t);
   const file = join(root, 'data.json'), cache = join(root, 'model.cache');
   const options = { root, fixtures: { batch: 'data.json' } };
-  await writeFile(join(root, 'processing.feature'), feature());
+  await writeFile(join(root, 'processing.feature'), feature(given + '\n' + given.replace('as input', 'as copy')));
   await writeFile(file, fixture);
   const prepared = await runValidation({ ...options, prepare: cache });
   assert.equal(prepared.ok, true);
   assert.equal(prepared.cache?.status, 'created');
-  const report = await runValidation({ ...options, prepared: cache, stage: 'mutations', mutationKinds: ['invertCondition'] });
+  const report = await runValidation({ ...options, prepared: cache, stage: 'mutations', mutationKinds: ['invertCondition'],
+    timeouts: { scenarios: 30 } });
   assert.equal(report.scenarios[0].status, 'passed');
+  const [first, second] = report.scenarios[0].steps;
+  assert.ok(first.action === 'given' && second.action === 'given');
+  assert.equal(first.value, second.value);
+  const value = first.value as { items: { count: number }[] };
+  assert.ok(Object.isFrozen(value) && Object.isFrozen(value.items) && Object.isFrozen(value.items[0]));
   assert.equal(report.mutations.status, 'evaluated');
   assert.ok(report.mutations.detected > 0);
   await writeFile(file, fixture.replace('"count":2', '"count":1'));

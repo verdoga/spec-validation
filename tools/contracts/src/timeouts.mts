@@ -4,6 +4,7 @@ import { analysisSettings, cacheOptions, copyValidationOptions, InputError, type
 import { createTemporary, discardTemporary, type TemporaryFile } from "./prepared-cache.mjs";
 import { graphPlan, timeoutAliases, timeoutPhaseNames } from "./stages.mjs";
 import { restoreTypes } from "./report-transfer.mjs";
+import { freezeFixtureValue } from "./named-fixtures.mjs";
 import { restoreBoundaryRecords } from "./boundary-records.mjs";
 import { skipNames, validationMode } from "./skip-plan.mjs";
 import { recordSkips, type RenderedReport, type ReportFormat, type ValidationReport } from "./validation-report.mjs";
@@ -206,9 +207,16 @@ export function runTimed(input: ValidationOptions, limits: Limits = {}, format?:
         } else {
           if (message.types) {
             restoreTypes(message.types);
-            const { boundaries } = message.report;
+            const { boundaries, scenarios } = message.report;
             if (message.boundaryArchives && boundaries && "points" in boundaries) {
               restoreBoundaryRecords(boundaries, message.boundaryArchives);
+            }
+            // postMessage сохраняет общие ссылки на JSON и снимает заморозку.
+            const restoredFixtures = new Set<unknown>();
+            for (const scenario of scenarios) for (const step of scenario.steps) {
+              if (step.action !== "given" || step.fixture?.file === undefined || restoredFixtures.has(step.value)) continue;
+              restoredFixtures.add(step.value);
+              freezeFixtureValue(step.value);
             }
           }
           result = message.report;
