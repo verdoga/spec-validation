@@ -317,6 +317,77 @@ test('статически проверяются дубликат получа�
   }
 });
 
+test('история общих снимков учитывает родство вызовов, ключ и модель', async t => {
+  const ir = await model(t, `
+    scalar Id extends string;
+    model Data { n:int32; }
+    model Other { n:int32; }
+    enum S { bridge, first, second }
+    @snapshot(Data, Id) op write(id:Id):void;
+    @snapshot(Other, Id) op other(id:Id):void;
+    @call(S.first, write) op bridge():void;
+    @snapshot(Data, Id)
+    @call(S.bridge, bridge) @call(S.second, write) op update(id:Id):void;
+  `);
+  const before = (name: string, n: number) => 'Given snapshot before ' + name + ' = ' + JSON.stringify({ n });
+  const after = (name: string, n: number) => 'Then snapshot after ' + name + ' = ' + JSON.stringify({ n });
+  const body = [
+    before('initial', -1), 'When I call App.write(id="A") as initial', after('initial', 0),
+    before('parent', 0), before('first', 0),
+    'When I call App.update(id="A") as parent',
+    'When I call App.bridge() as bridge at parent.App.S.bridge',
+    'When I call App.write(id="A") as first at bridge.App.S.first', after('first', 1),
+    before('foreign', 8), 'When I call App.write(id="B") as foreign', after('foreign', 9),
+    before('other', 8), 'When I call App.other(id="A") as other', after('other', 9),
+    before('second', 1), 'When I call App.write(id="A") as second at parent.App.S.second', after('second', 2),
+    after('parent', 3),
+    before('next', 3), 'When I call App.write(id="A") as next', after('next', 4),
+  ].join('\n');
+  const scenario = replay(ir, body);
+  assert.deepEqual(traceCalls(ir, scenario).filter(c => ['parent', 'first', 'second', 'next'].includes(c.alias))
+    .map(c => [c.alias, c.old.data.n, c.new.data.n]), [
+    ['parent', 0, 3], ['first', 0, 1], ['second', 1, 2], ['next', 3, 4],
+  ]);
+  const { graph } = simulate(ir, scenario);
+  assert.deepEqual(graph.export().edges.filter(e => e.attributes.kind === 'continues')
+    .map(e => [e.source.split('/').at(-1), e.target.split('/').at(-1)]), [
+    ['initial:new', 'parent:old'], ['parent:old', 'first:old'],
+    ['first:new', 'second:old'], ['parent:new', 'next:old'],
+  ]);
+  for (const [alias, n] of [['parent', 0], ['first', 0], ['second', 1], ['next', 3]] as const) {
+    replay(ir, body.replace(before(alias, n), before(alias, 7)), 'SNAPSHOT_MISMATCH');
+  }
+  replay(ir, body.replace('id="B") as foreign', 'id="A") as foreign'), 'SNAPSHOT_POSITION');
+  replay(ir, body.replace('id="A") as second', 'id="B") as second'), 'SNAPSHOT_MISMATCH');
+
+  const delayed = body.replace(after('parent', 3) + '\n', '') + '\n' + after('parent', 3);
+  replay(ir, delayed);
+  const early = body.replace(after('parent', 3) + '\n', '')
+    .replace('When I call App.bridge()', after('parent', 3) + '\nWhen I call App.bridge()');
+  replay(ir, early, 'SNAPSHOT_MISMATCH');
+  const earlyResult = simulate(ir, replay(ir, early.replace(before('first', 0), before('first', 3))
+    .replace(before('next', 3), before('next', 2))));
+  assert.ok(earlyResult.graph.someEdge((_, attrs, source, target) =>
+    attrs.kind === 'continues' && source.endsWith('/parent:new') && target.endsWith('/first:old')));
+});
+
+test('вложенные снимки образуют участки истории любой глубины', async t => {
+  const ir = await model(t, `
+    model Data { n:int32; }
+    enum S { child }
+    @snapshot(Data) @call(S.child, walk, {when:{path:"arg.more"}})
+    op walk(more:boolean):void;
+  `, false);
+  const depth = 2048;
+  const before = Array.from({ length: depth }, (_, i) => 'Given snapshot before x' + i + ' = {"n":0}');
+  const calls = Array.from({ length: depth }, (_, i) => 'When I call App.walk(more=' + (i < depth - 1) + ') as x' + i +
+    (i === 0 ? '' : ' at x' + (i - 1) + '.App.S.child'));
+  const after = Array.from({ length: depth }, (_, i) => 'Then snapshot after x' + i + ' = {"n":' + (depth - i) + '}');
+  replay(ir, [...before, ...calls, ...after.slice().reverse()].join('\n'));
+  replay(ir, [...before, ...calls.slice(0, 2), after[0], ...calls.slice(2), ...after.slice(1).reverse()].join('\n'),
+    'SNAPSHOT_POSITION');
+});
+
 test('проверяем типы, инварианты, непрерывность и атомарность до зачёта результата', async () => {
   const ir = await compileSpec({ root, entries });
   const base = `Given snapshot before x = {"total":0,"unit":"m"}

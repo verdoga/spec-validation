@@ -3,7 +3,7 @@ import { protocolOf } from './termination.mjs';
 import { snapshotInputs } from './trace-snapshots.mjs';
 import type { FixtureValue } from './fixture-values.mjs';
 import type { Rule, Spec } from './model.mjs';
-import type { Call, StateStep, Stop, VerifyValue } from './scenario-model.mjs';
+import type { Call, StateStep, Step, Stop, VerifyValue } from './scenario-model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
 type Protocol = { name: string; initial: string } & (
@@ -89,17 +89,20 @@ export function traceState(ir: Spec, index: TypeIndex, stop: Stop, checkValue: V
   // Состояния создаются только у затронутых протоколов конкретного прогона.
   const instances: Instances = new Map(), tokens = new Map<Protocol, string>();
 
-  function begin(call: Call) {
-    const { context: ctx, step } = call;
+  function instanceKeys(call: Call) {
     if (scopes.size) {
       call.keys = new Map();
       for (const field of call.op.parameters) {
         if (!scopes.has(field.type) || field.type === call.receiver?.type) continue;
-        const token = budget().key(ctx.arg[field.name]);
+        const token = budget().key(call.context.arg[field.name]);
         call.keys.set(field.type, call.keys.has(field.type) || token === unknown ? undefined : token);
       }
       if (call.receiver) call.keys.set(call.receiver.type, call.receiver.key);
     }
+  }
+
+  function begin(call: Call) {
+    const { context: ctx, step } = call;
     const required = (scope: string, rule: Rule) => {
       const token = call.keys?.get(scope);
       if (token === undefined) stop('CONDITION_UNKNOWN', 'Нет однозначного значения ключа ' + scope, step, rule);
@@ -175,5 +178,10 @@ export function traceState(ir: Spec, index: TypeIndex, stop: Stop, checkValue: V
     return !step.initial && (!protocol.multiple || token === call?.keys?.get(protocol.scope));
   }
 
-  return { begin, end, current, advance, assertState, observe: inputs.observe, receiver: inputs.receiver, finish: inputs.finish };
+  function finish(names: ReadonlyMap<string, Call>, calls: readonly Call[], steps: readonly Step[]) {
+    for (const call of calls) instanceKeys(call);
+    inputs.finish(names, calls, steps);
+  }
+
+  return { begin, end, current, advance, assertState, observe: inputs.observe, receiver: inputs.receiver, finish };
 }

@@ -29,15 +29,81 @@ export function violationTarget(steps: readonly Step[]) {
 
 type Observation = SnapshotStep | StateStep;
 type Pair = { old?: SnapshotStep; new?: SnapshotStep };
-type Previous = { value: FixtureValue; alias: string };
+type Previous = { value: FixtureValue; alias: string; side: 'old' | 'new' };
+type History = { size: number; nested?: boolean; latest?: number[]; open: Scheduled[]; last?: Previous };
+type Scheduled = { call: Call; history: History; start: number; end: number; through: number };
 type InstanceKey = (scope: string, rule: Rule) => string;
 const complete = (pair?: Pair): pair is Required<Pair> => !!pair?.old && !!pair.new;
+
+// Нумеруем вызовы обходом дерева, отдельно для каждой модели и ключа.
+// Вызовы с другими ключами и без снимков сохраняют родство своих потомков.
+function scheduleSnapshots(calls: readonly Call[], names: ReadonlyMap<string, Call>, steps: readonly Step[],
+    pairs: ReadonlyMap<string, Pair>) {
+  const histories = new Map<string, Map<string | undefined, History>>();
+  const schedule = new Map<Call, Scheduled>();
+  const children: Call[][] = calls.map(() => []);
+  const stack: Call[] = [];
+  for (const call of calls) {
+    if (call.parent) children[call.parent.context.index].push(call);
+    else stack.push(call);
+    const rule = call.rules.find(r => r.kind === 'snapshot');
+    if (!rule || !complete(pairs.get(call.step.alias))) continue;
+    const [type, scope] = rule.args, token = scope ? call.keys?.get(scope) : undefined;
+    if (scope && token === undefined) continue;
+    if (!histories.has(type)) histories.set(type, new Map());
+    const instances = histories.get(type)!;
+    if (!instances.has(token)) instances.set(token, { size: 0, open: [] });
+    schedule.set(call, { call, history: instances.get(token)!, start: -1, end: -1, through: call.context.index });
+  }
+  const entered = new Set<Call>();
+  while (stack.length) {
+    const call = stack.at(-1)!, row = schedule.get(call);
+    if (entered.has(call)) {
+      if (row) {
+        row.end = row.history.size;
+        if (row.end > row.start + 1) row.history.nested = true;
+      }
+      stack.pop();
+    } else {
+      entered.add(call);
+      if (row) row.start = row.history.size++;
+      for (const child of children[call.context.index]) stack.push(child);
+    }
+  }
+  // Дерево отрезков хранит максимальный номер уже начатого вызова
+  // по номерам обхода. При AFTER спрашиваем только о потомках его владельца.
+  let position = 0;
+  for (const step of steps) {
+    if (step.action === 'call') {
+      const row = schedule.get(calls[position++]);
+      if (!row?.history.nested) continue;
+      const { history, start, call } = row;
+      const latest = history.latest ??= new Array<number>(2 * history.size).fill(-1);
+      for (let at = history.size + start; at > 0; at = Math.floor(at / 2)) {
+        latest[at] = call.context.index;
+      }
+    } else if (step.action === 'snapshot' && !step.initial) {
+      const row = schedule.get(names.get(step.alias)!);
+      const latest = row?.history.latest;
+      if (!row || !latest) continue;
+      const size = row.history.size;
+      let left = size + row.start + 1, right = size + row.end;
+      while (left < right) {
+        if (left % 2 === 1) row.through = Math.max(row.through, latest[left++]);
+        if (right % 2 === 1) row.through = Math.max(row.through, latest[--right]);
+        left = Math.floor(left / 2);
+        right = Math.floor(right / 2);
+      }
+    }
+  }
+  return schedule;
+}
 
 // До нормализации ключи и данные имеют тот же формат, что и обычные фикстуры.
 // Ссылки разрешаем сразу, пока доступны только предыдущие результаты.
 export function snapshotInputs(index: TypeIndex, stop: Stop, checkValue: VerifyValue) {
   const values = new Map<Observation, Binding>(), pairs = new Map<string, Pair>();
-  const previous = new Map<string, Map<string | undefined, Previous>>();
+  let schedule: ReturnType<typeof scheduleSnapshots>;
   // Ссылки на одну и ту же большую запись не размножают её при каждом наблюдении.
   const normalized = new WeakMap<object, Map<string, FixtureValue>>();
 
@@ -122,10 +188,21 @@ export function snapshotInputs(index: TypeIndex, stop: Stop, checkValue: VerifyV
       return;
     }
     if (!complete(pair)) stop('CONDITION_UNKNOWN', 'Нужны снимки до и после ' + step.alias, step, rule);
-    const [type, scope]: string[] = rule.args;
-    const token = scope ? key(scope, rule) : undefined;
-    if (!previous.has(type)) previous.set(type, new Map());
-    const instances = previous.get(type)!, last = instances.get(token);
+    const [type, scope] = rule.args;
+    if (scope) key(scope, rule);
+    const entry = schedule.get(call)!;
+    const { history } = entry;
+    let enclosing = history.open.at(-1);
+    while (enclosing && enclosing.through < context.index) {
+      const finished = history.open.pop()!.call;
+      history.last = { value: finished.snapshot!.next, alias: finished.step.alias, side: 'new' };
+      enclosing = history.open.at(-1);
+    }
+    if (enclosing && (entry.start <= enclosing.start || enclosing.end <= entry.start || entry.through > enclosing.through)) {
+      stop('SNAPSHOT_POSITION', 'Пересекается порядок снимков ' + enclosing.call.step.alias + ' и ' + step.alias,
+        pair.old, rule);
+    }
+    const last = history.last;
     const old = fixture(pair.old, type, 'old.data', rule), next = fixture(pair.new, type, 'new.data', rule);
     const beforeType = fixtureType(old) ?? type, afterType = fixtureType(next) ?? type;
     checkValue(old, beforeType, 'old.data', pair.old);
@@ -133,19 +210,23 @@ export function snapshotInputs(index: TypeIndex, stop: Stop, checkValue: VerifyV
     if (last) {
       const same = sameSnapshot(last.value, old, budget());
       if (same === unknown) stop('CONDITION_UNKNOWN', 'Превышен бюджет сравнения снимков', pair.old, rule);
-      if (!same) stop('SNAPSHOT_MISMATCH', 'Снимок до ' + step.alias + ' отличается от снимка после ' +
-        last.alias, pair.old, rule);
+      if (!same) {
+        const side = last.side === 'old' ? 'до ' : 'после ';
+        stop('SNAPSHOT_MISMATCH', 'Снимок до ' + step.alias + ' отличается от снимка ' + side + last.alias, pair.old, rule);
+      }
     }
     context.metadata['old.data'] = { type: beforeType };
     context.metadata['new.data'] = { type: afterType };
-    call.snapshot = { old, next, rule, pair, previous: last?.alias };
-    instances.set(token, { value: next, alias: step.alias });
+    call.snapshot = { old, next, rule, pair, ...(last && { previous: { alias: last.alias, side: last.side } }) };
+    history.open.push(entry);
+    history.last = { value: old, alias: step.alias, side: 'old' };
   }
 
-  function finish(names: ReadonlyMap<string, Call>) {
+  function finish(names: ReadonlyMap<string, Call>, calls: readonly Call[], steps: readonly Step[]) {
     for (const [alias, pair] of pairs) if (!names.has(alias)) {
       stop('UNKNOWN_CALL', 'Не найден вызов ' + alias, pair.old ?? pair.new!);
     }
+    schedule = scheduleSnapshots(calls, names, steps, pairs);
   }
   return { observe, receiver, fixture, load, finish };
 }
@@ -173,5 +254,5 @@ export function snapshotEdges(call: Call, confirmed: boolean, edge: AddEdge, key
   }
   edge(id + ':old', 'beforeData', id, attrs);
   edge(id, 'afterData', id + ':new', attrs);
-  if (previous) edge(key(previous) + ':new', 'continues', id + ':old', attrs);
+  if (previous) edge(key(previous.alias) + ':' + previous.side, 'continues', id + ':old', attrs);
 }

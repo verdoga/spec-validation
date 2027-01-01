@@ -302,7 +302,7 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
     else if (type !== undefined) values.set(step.alias, { type, value: result, origin: step.alias, position: values.size });
   }
   returns.finish();
-  states.finish(names);
+  states.finish(names, calls, item.steps);
   return calls;
 }
 

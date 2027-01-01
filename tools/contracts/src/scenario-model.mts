@@ -210,6 +210,6 @@ export interface Call extends TimingCall<CallStep> {
     next: FixtureValue;
     rule: Rule;
     pair: { old: SnapshotStep; new: SnapshotStep };
-    previous?: string;
+    previous?: { alias: string; side: 'old' | 'new' };
   };
 }
