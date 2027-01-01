@@ -184,7 +184,7 @@ interface Query {
   protocol: string;
   from: string;
   to: string;
-  outcome: string;
+  outcome?: string;
   before: Rule[];
   after: Rule[];
   guard?: Rule;
@@ -263,7 +263,7 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
       if (head === 'state') name = (post ? 'new.' : 'old.') + tail;
       if (name === 'old.' + protocol) return constant(short(from));
       if (post && name === 'new.' + protocol) return constant(short(to));
-      if (name === 'result') {
+      if (outcome !== undefined && name === 'result') {
         if (!tick(Math.floor(outcome.length / 64) + 1)) return unavailable;
         if (literal.test(outcome)) return constant(JSON.parse(outcome) as Primitive);
       }
@@ -345,7 +345,7 @@ export function checkOutcomeConditions({ protocol, from, to, outcome, before, af
         // Литеральный результат также сохраняет связь с номинальной меткой.
         const input = value[0];
         const resultPath = a.kind === 'path' && a.name === 'result' || record(input) && input.path === 'result';
-        const answer = resultPath && b.kind === 'constant' && typeof b.value === 'string'
+        const answer = outcome !== undefined && resultPath && b.kind === 'constant' && typeof b.value === 'string'
           ? testResult(outcome, b.value, op, tick) : undefined;
         if (answer === typeLimit) { limited ??= 'type-index'; return unavailable; }
         return logic(answer ?? atom(resultPath && b.kind === 'constant' && typeof b.value === 'string'

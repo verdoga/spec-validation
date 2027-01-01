@@ -255,6 +255,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   progressGroup('подготовка статического анализа')?.(0);
   const rulesToCheck = focus?.rules ?? ir.rules;
   const ruleSignature = ruleSignatures(), receivers = receiverRules(rulesToCheck);
+  const invalidReceivers = new Set<string>();
   const behavior = contractGraph(), data = contractGraph();
   const snapshots = new Map<string, Rule>(), snapshotScopes = new Map<string, string | undefined>();
   const diagnostics: Diagnostic[] = [], protocols = new Map<string, Protocol>();
@@ -431,9 +432,13 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     }
     if (!ops.has(owner)) unknownOwner(r, 'Неизвестная операция');
     if (kind === 'receiver') {
-      if (receivers.get(owner) !== r) report(r, 'receiver.duplicate', 'Допустим один получатель операции');
+      if (receivers.get(owner) !== r) {
+        report(r, 'receiver.duplicate', 'Допустим один получатель операции');
+        invalidReceivers.add(owner);
+      }
       if (args.length !== 1 || !index.scalar(a)) {
         report(r, 'receiver.type', 'Нужен скалярный тип ключа получателя');
+        invalidReceivers.add(owner);
       } else if (ops.has(owner) && receivers.get(owner) === r) {
         for (const graph of [behavior, data]) graph.setNodeAttribute(owner, 'receiverType', a);
       }
@@ -1089,10 +1094,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       cache.set(slot, answer);
     }
     return answer;
-  });
+  }, ir);
   const protocolStates = new Map([...protocols].map(([name, protocol]) => [name, protocol.graph.nodes()]));
   const groupCounts = new Map<string, number>();
-  const relevantAnnotations = new Map<string, Map<string, Rule[]>>();
+  const relevantAnnotations = new Map<string, Map<string, { outcomes: Rule[]; entries: Rule[] }>>();
   for (const { owner } of outcomeGroups.values()) groupCounts.set(owner, (groupCounts.get(owner) ?? 0) + 1);
   const outcomeProgress = progressGroup('исходы и охраны переходов', 'групп', outcomeGroups.size);
   let outcomesProcessed = 0;
@@ -1103,13 +1108,24 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     const name = parent(state), rules = transitions.get(group) ?? [];
     if (!relevantAnnotations.has(owner)) relevantAnnotations.set(owner, new Map());
     const byProtocol = relevantAnnotations.get(owner)!;
-    if (!byProtocol.has(name)) byProtocol.set(name, (annotations.get(owner) ?? []).filter(rule => {
-      const dependencies = annotationProtocols.get(rule);
-      return !dependencies || dependencies.size === 1 && dependencies.has(name);
-    }));
+    if (!byProtocol.has(name)) {
+      const outcomes: Rule[] = [], entries: Rule[] = [];
+      let requiresState = false;
+      for (const rule of annotations.get(owner) ?? []) {
+        const dependencies = annotationProtocols.get(rule);
+        if (!dependencies || dependencies.size === 1 && dependencies.has(name)) outcomes.push(rule);
+        if (rule.kind !== 'ensures') entries.push(rule);
+        requiresState ||= rule.kind === 'requires' && !!dependencies?.has(name);
+      }
+      byProtocol.set(name, { outcomes, entries: requiresState && !(snapshots.has(owner) && /^data(?:\.|$)/.test(name)) ? entries : [] });
+    }
+    const { outcomes, entries } = byProtocol.get(name)!;
+    const { rule, terminal } = protocols.get(name)!;
     const outcome = focus?.report.scope.outcome;
     const { rows, rejected } = assess({ operation, state, outcome, states: protocolStates.get(name)!, anchor, applicable,
-      declarations: outcomeDeclarations.get(group) ?? [], annotations: byProtocol.get(name)!,
+      declarations: outcomeDeclarations.get(group) ?? [], annotations: outcomes,
+      entryConditions: entries, entryProtocol: invalidReceivers.has(owner) ? undefined :
+        { rule, terminal, snapshot: snapshots.get(owner), receiver: receivers.get(owner) },
       invalid: invalidAnnotations.get(owner) ?? [], contradictory: contradictoryAnnotations.get(owner) ?? [],
       transitions: rules, declaredTransitions: declaredTransitions.get(group) ?? [], report,
       limit: operation.returns.length * groupCounts.get(owner)! > 25_000 });

@@ -160,6 +160,8 @@ function summarizeVerification(report: ValidationReport, context: SummaryContext
     add(violations, "compile", "Ошибки компиляции TypeSpec", context.blockingDiagnostics?.length ?? 0);
   }
   add(confirmed, "check", "Исключённые исходы переходов", excludedOutcomes);
+  addDiagnostics(confirmed, "Состояния с избыточными запретами исходов", found(d => d.code === "transition.outcome-redundant"),
+    "requires-excludes-state");
   addDiagnostics(violations, "Противоречия условий", contradictions);
   addDiagnostics(violations, "Противоречия об исходах переходов", outcomeConflicts);
   addDiagnostics(violations, "Пересечения охран", provenOverlaps, "common-input");

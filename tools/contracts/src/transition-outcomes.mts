@@ -1,10 +1,12 @@
 import { predicate } from './coverage.mjs';
 import { primitive, record } from './expression-values.mjs';
 import { boundedOutcomeTypeTests, checkOutcomeConditions } from './outcome-conditions.mjs';
+import { feasibilityLimitThreshold, type FeasibilityLimitCode } from './feasibility-diagnosis.mjs';
 import { currentLimits, recordOutcome } from './compute-limits.mjs';
 import { protocolOf } from './termination.mjs';
+import { entryWitness, type EntryProtocol } from './transition-entry.mjs';
 import type { TypeIndex } from './trace-types.mjs';
-import type { Operation, ReportRule, Rule } from './model.mjs';
+import type { Operation, ReportRule, Rule, Spec } from './model.mjs';
 
 export interface TransitionOutcome {
   operation: string;
@@ -15,7 +17,7 @@ export interface TransitionOutcome {
   applicable: boolean;
   status: 'forbidden' | 'allowed' | 'unknown' | 'contradiction';
   reason: 'contract-excludes-outcome' | 'declared-forbidden' | 'declared-allowed' |
-    'no-proof' | 'limit' | 'invalid-condition' | 'inconsistent-contract' | 'conflicting-outcome';
+    'requires-excludes-state' | 'no-proof' | 'limit' | 'invalid-condition' | 'inconsistent-contract' | 'conflicting-outcome';
   rules: string[];
   transition?: string;
 }
@@ -66,6 +68,8 @@ interface Context {
   applicable: boolean;
   declarations: Rule[];
   annotations: Rule[];
+  entryConditions?: Rule[];
+  entryProtocol?: EntryProtocol;
   invalid: Rule[];
   contradictory: Rule[];
   transitions: Rule[];
@@ -78,7 +82,14 @@ interface Context {
 type IsBoolean = (rule: Rule, path: string, outcome: string) => boolean;
 type Proof = ReturnType<typeof checkOutcomeConditions>;
 type LimitReason = Extract<Proof, { status: 'limit' }>['reason'];
-type OutcomeWork = { used: number; reason?: LimitReason; edge?: Rule };
+type OutcomeWork = { used: number; reason?: LimitReason; entryLimit?: FeasibilityLimitCode; edge?: Rule };
+
+const entryLimitDetails: Partial<Record<FeasibilityLimitCode, string>> = {
+  'operation-parameters': 'число параметров при поиске допустимого входа',
+  'fixture-items': 'число элементов в образце допустимого входа',
+  'candidate-combinations': 'число проверенных сочетаний при поиске допустимого входа',
+  'condition-evaluation-exact-scale': 'число дробных разрядов при вычислении условия входа',
+};
 
 function needsGuardProof(edge: Rule) {
   const guard = predicate(edge);
@@ -94,12 +105,13 @@ function needsGuardProof(edge: Rule) {
   return true;
 }
 
-export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
+export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean, spec: Pick<Spec, 'rules' | 'types'> = { rules: [], types: [] }) {
   const testResult = boundedOutcomeTypeTests(index);
+  const witness = entryWitness(index, spec);
   const signatures = new Map<Operation, Set<string>>();
 
   return function check({ operation, state, states, anchor, applicable, declarations, annotations,
-    invalid, contradictory, transitions, declaredTransitions, limit, outcome: selected, report }: Context) {
+    entryConditions = [], entryProtocol, invalid, contradictory, transitions, declaredTransitions, limit, outcome: selected, report }: Context) {
     const rows: TransitionOutcome[] = [], rejected = new Set<Rule>();
     if (!signatures.has(operation)) signatures.set(operation, new Set(operation.returns));
     const signature = signatures.get(operation)!;
@@ -134,7 +146,7 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
     const possibleTargets = new Map<string, string>();
     const usage = new Map<string, OutcomeWork>();
 
-    function solve(outcome: string, to: string, guard?: Rule): Proof {
+    function solve(outcome: string, query: Parameters<typeof checkOutcomeConditions>[0]): Proof {
       if (!usage.has(outcome)) usage.set(outcome, { used: 0 });
       const work = usage.get(outcome)!;
       if (work.reason) return { status: 'limit', reason: work.reason };
@@ -143,9 +155,10 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
         work.used += count;
         return true;
       }
-      const proof = checkOutcomeConditions({ protocol, from: state, to, outcome, before, after, guard },
-        (rule, path) => isBoolean(rule, path, outcome), testResult, spend);
-      if (proof.status === 'limit') Object.assign(work, { reason: proof.reason, edge: guard });
+      const proof = checkOutcomeConditions(query,
+        (rule, path) => (query.outcome !== undefined || !/^result(?:\.|$)/.test(path)) && isBoolean(rule, path, outcome),
+        testResult, spend);
+      if (proof.status === 'limit') Object.assign(work, { reason: proof.reason, edge: query.guard });
       return proof;
     }
 
@@ -153,7 +166,7 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
       if (!annotations.length) return { status: 'possible' };
       const rules = new Set<Rule>();
       for (const to of states) {
-        const answer = solve(outcome, to);
+        const answer = solve(outcome, { protocol, from: state, to, outcome, before, after });
         if (answer.status === 'possible') possibleTargets.set(outcome, to);
         if (answer.status !== 'impossible') return answer;
         for (const rule of answer.rules) rules.add(rule);
@@ -171,12 +184,14 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
       return [...new Set(Array.from(rules, rule => rule.id))];
     }
 
-    function reportLimit(outcome: string, { edge, reason, used }: OutcomeWork, forGroup = false) {
-      const detail = { work: 'число шагов', depth: 'глубина условий', 'type-index': 'размер индекса меток типов' }[reason!];
+    function reportLimit(outcome: string, { edge, reason, entryLimit, used }: OutcomeWork, forGroup = false) {
+      const detail = entryLimit ? (entryLimitDetails[entryLimit] ?? 'поиск допустимого входа') + ' (' + entryLimit + ')'
+        : { work: 'число шагов', depth: 'глубина условий', 'type-index': 'размер индекса меток типов' }[reason!];
+      const limit = entryLimit ? feasibilityLimitThreshold(entryLimit, currentLimits()) : reason === 'work' ? maxWork : undefined;
       report(edge ?? anchor, 'transition.outcome-limit',
         'Анализ исхода ' + outcome + ' из ' + state + ' достиг предела' +
           (forGroup ? ' при проверке всей сигнатуры' : '') + '. Ограничение — ' + detail, 'warning',
-        { ...group, value: forGroup ? selected : outcome, reason: 'limit', ...(reason === 'work' && { limit: maxWork }), checked: used });
+        { ...group, value: forGroup ? selected : outcome, reason: 'limit', ...(limit !== undefined && { limit }), checked: used });
     }
 
     function excludedSignature(): Rule[] | undefined {
@@ -200,12 +215,39 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
       return [...evidence, ...forbids];
     }
 
-    const common = contradictory.length ? contradictory : excludedSignature();
+    const excluded = contradictory.length ? contradictory : excludedSignature();
+    const declaration = forbids.find(rule => rule.args[1] === selected) ?? forbids[0];
+    function entryExclusion() {
+      if (!excluded || !canProve || !declaration || applicable || declaredTransitions.length || !entryProtocol || !entryConditions.length) return;
+      const outcome = String(declaration.args[1]);
+      const before = entryConditions.filter(rule => rule.kind === 'requires');
+      const proof = solve(outcome, { protocol, from: state, to: state, before, after: [] });
+      if (proof.status !== 'impossible') return;
+      const work = usage.get(outcome)!;
+      // Один и тот же предел поиска для операции и протокола при полном и
+      // точечном запуске. Остаток бюджета относится к доказательству запрета.
+      const allowance = Math.floor(maxWork / 2);
+      if (work.used + allowance > maxWork) { work.reason = 'work'; return; }
+      const other = witness(operation, protocol, entryProtocol, states, entryConditions, allowance);
+      work.used += other.used;
+      if (other.limit === 'work') work.reason = 'work';
+      else work.entryLimit = other.limit;
+      if (other.state && other.state !== state) return { rules: proof.rules, state: other.state };
+    }
+    const entry = entryExclusion();
+    const entryIds = entry && show(entry.rules);
+    const common = entry ? undefined : excluded;
     const commonIds = common && show(common);
     // Для общей причины строке достаточно ссылки на одно исходное правило.
     // Все причины для пропущенных переходов перечисляются в общей диагностике.
     const invalidReference = invalid.length ? [invalid[0].id] : [];
-    if (common && !contradictory.length) {
+    if (entry && declaration) {
+      const rules = show([...forbids, ...entry.rules]);
+      report(declaration, 'transition.outcome-redundant',
+        'Запрет исходов из ' + state + ' избыточен. Предусловия исключают вызов из этого состояния. ' +
+          'Допустимый вход найден из ' + entry.state,
+        'warning', { ...group, rules, reason: 'requires-excludes-state' });
+    } else if (common && !contradictory.length) {
       // Если исчезли все исходы, запрет отдельного исхода ничего не объясняет.
       report(common[0] ?? anchor, 'transition.outcome-conflict',
         'Из ' + state + ' условия и декларации исключают все исходы. Основания — ' + commonIds!.join(', '),
@@ -255,7 +297,8 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
           const to = edge.args[1], guard = predicate(edge);
           const noGuard = guard === undefined || guard === true;
           if (!annotations.length && !needsGuardProof(edge) || noGuard && possibleTargets.get(outcome) === to) continue;
-          const answer = (noGuard ? unguarded.get(to) : undefined) ?? solve(outcome, to, edge);
+          const answer = (noGuard ? unguarded.get(to) : undefined) ??
+            solve(outcome, { protocol, from: state, to, outcome, before, after, guard: edge });
           if (answer.status === 'limit') break;
           if (noGuard) unguarded.set(to, answer);
           if (answer.status === 'impossible') {
@@ -268,7 +311,9 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
       const work = usage.get(outcome);
       if (row.status === 'contradiction') row.rules = [...conflictRules];
       else {
-        if (commonIds) Object.assign(row, { status: 'contradiction', reason: 'inconsistent-contract',
+        if (entryIds) Object.assign(row, { status: 'forbidden', reason: 'requires-excludes-state',
+          rules: summarize ? entryIds.slice(0, 1) : entryIds });
+        else if (commonIds) Object.assign(row, { status: 'contradiction', reason: 'inconsistent-contract',
           rules: summarize ? [forbid?.id ?? commonIds[0]].filter(Boolean) : commonIds });
         else if (invalid.length) Object.assign(row, { reason: 'invalid-condition', rules: invalidReference });
         else if (forbid) set('forbidden', 'declared-forbidden', [forbid]);
@@ -280,7 +325,7 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
       if (transition) row.transition = transition.id;
       const isMissing = !transition && applicable && row.status !== 'forbidden';
       if (isMissing) missing.push(row);
-      if (work?.reason && (!isMissing || row.reason !== 'limit')) {
+      if ((work?.reason || work?.entryLimit) && (!isMissing || row.reason !== 'limit')) {
         reportLimit(outcome, work);
       }
       skippedCovered ||= (skippedProof || skippedGuards) && !!transition && row.reason === 'limit';
@@ -289,8 +334,9 @@ export function outcomeCheck(index: TypeIndex, isBoolean: IsBoolean) {
       if (selected !== undefined || row.reason === 'limit' || row.status !== 'unknown' || !transition || policy) rows.push(row);
     }
     for (const [outcome, work] of usage) {
-      if (work.reason && selected !== undefined && outcome !== selected) reportLimit(outcome, work, true);
-      recordOutcome({ operation: operation.id, state, outcome, used: work.used, limited: !!work.reason });
+      const limited = !!(work.reason || work.entryLimit);
+      if (limited && selected !== undefined && outcome !== selected) reportLimit(outcome, work, true);
+      recordOutcome({ operation: operation.id, state, outcome, used: work.used, limited });
     }
 
     const transitionMissing = { total: missing.length, allowed: 0, unknown: 0, limited: 0 };

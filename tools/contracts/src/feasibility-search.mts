@@ -71,7 +71,7 @@ class InvalidValue extends Error {
 
 const invariantVerdicts = { CONDITION_UNKNOWN: 'unknown', INVALID_CONDITION: 'invalid', INVARIANT_FAILED: 'false' } as const;
 
-export function valueChecker(ir: Spec, index: TypeIndex, invariants: InvariantIndex) {
+export function valueChecker(ir: Pick<Spec, 'rules'>, index: TypeIndex, invariants: InvariantIndex) {
   const check = valueInvariants(ir, index, (code, _message, _step, rule, details) => {
     throw new InvalidValue(code, rule, details);
   }, () => {}, invariants, undefined, true);
@@ -227,7 +227,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     samples: ReturnType<typeof feasibilitySamples>, choices: string[][], results: unknown[],
     index: TypeIndex, checkValue: ReturnType<typeof valueChecker>, spend: Spend,
     reportReason: (reason: FeasibilityReason) => void, observe: ObserveCondition,
-    diagnosis: ReturnType<typeof feasibilityDiagnosis>): FeasibilityWitness | undefined {
+    diagnosis: ReturnType<typeof feasibilityDiagnosis>, entry?: { remainingWork: () => number }): FeasibilityWitness | undefined {
   const { protocols, conditions, before, after, snapshot, receiver, additional } = target;
   if (protocols.some(p => !p.members.length)) return;
   const attemptLimit = caps.attempts;
@@ -279,8 +279,13 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
       reportReason('invalid-condition');
       return false;
     }
-    const answer = check.test(ctx, trial);
+    const answer = check.test(ctx, trial, entry?.remainingWork());
+    if (trial.work !== undefined && !spend(trial.work)) {
+      reportReason('limit');
+      return undefined;
+    }
     if (answer === unknown) {
+      if (entry && trial.limits?.length) reportReason('limit');
       for (const code of evaluationLimits(trial)) diagnosis.limit(code, phase,
         code === 'condition-evaluation-observations' ? trial.observationLimit : undefined);
       reportReason('condition-unknown');
@@ -343,7 +348,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     const { arg } = accepted;
     // У локального образца нет псевдонима вызова. Поле origin в самих
     // данных результата не может заменить этот источник.
-    const metadata = { ...accepted.metadata, result: { type: outcome, origin: unknown } };
+    const metadata = entry ? { ...accepted.metadata } : { ...accepted.metadata, result: { type: outcome, origin: unknown } };
     const rawResult = repair ? transfer(originalResult, rawArg, rawOld, rawNew) : originalResult;
     if (!resultCache.has(rawResult)) {
       const match = outcome === 'void' ? { value: undefined } : acceptValue(checkValue(rawResult, outcome, 'result'), 'result');

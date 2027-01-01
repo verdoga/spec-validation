@@ -85,6 +85,13 @@ const limitSettings = {
 } as const satisfies Record<string, LimitSetting>;
 
 export type FeasibilityLimitCode = keyof typeof limitSettings;
+
+export function feasibilityLimitThreshold(code: FeasibilityLimitCode, compute: ComputeLimits) {
+  const setting: LimitSetting = limitSettings[code];
+  return typeof setting === 'number' ? setting : typeof setting === 'string' ? compute[setting]
+    : setting ? Math.min(compute[setting[0]], setting[1]) : undefined;
+}
+
 export type FeasibilityLimitPhase = 'prepare' | 'outcome' | 'postcondition-proof' | 'outcome-proof' | 'state-proof' |
   'state' | 'sample-hints' | 'sample-arguments' | 'sample-result' | 'sample-snapshot-before' | 'sample-snapshot-after' |
   'search' | 'transfer' | 'argument' | 'receiver' | 'result' | 'snapshot-before' | 'snapshot-after' | 'before' | 'guard' | 'after' | 'obligation';
@@ -172,8 +179,7 @@ export function feasibilityDiagnosisOutput(compute: ComputeLimits) {
         continue;
       }
       const setting: LimitSetting = limitSettings[limit.code];
-      const threshold = typeof setting === 'number' ? setting : typeof setting === 'string' ? compute[setting]
-        : setting ? Math.min(compute[setting[0]], setting[1]) : undefined;
+      const threshold = feasibilityLimitThreshold(limit.code, compute);
       const option = typeof setting === 'string' ? setting : setting && typeof setting !== 'number' && compute[setting[0]] < setting[1]
         ? setting[0] : undefined;
       add(limit, threshold, option);

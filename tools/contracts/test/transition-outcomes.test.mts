@@ -8,6 +8,7 @@ import { compileSpec } from '../src/compiler.mjs';
 import { analyzeCompleteness } from '../src/completeness.mjs';
 import { maxLimits, measureComputation, normalizeLimits, withComputeLimits } from '../src/compute-limits.mjs';
 import { parseFeature } from '../src/gherkin.mjs';
+import { runValidation } from '../src/index.mjs';
 import type { Diagnostic, Rule } from '../src/model.mjs';
 import { boundedOutcomeTypeTests, checkOutcomeConditions } from '../src/outcome-conditions.mjs';
 import { topology } from '../src/termination.mjs';
@@ -40,7 +41,7 @@ async function check(t: TestContext, text: string) {
   await writeFile(join(root, 'main.tsp'), base + '\n' + text);
   const ir = await compileSpec({ root, entries: ['main.tsp'] });
   assert.deepEqual(ir.diagnostics, []);
-  return { ir, analysis: analyzeSpec(ir) };
+  return { root, ir, analysis: analyzeSpec(ir) };
 }
 
 test('Снимок связывает исход с прежним состоянием, а переход из другого состояния остаётся обязательным', async t => {
@@ -121,6 +122,241 @@ test('Явный запрет сверяется с переходом, трас
   assert.ok(forbidden.rule?.includes('@outcome:'));
   assert.equal(forbidden.state, 'Service.Phase.Pending');
   assert.equal(simulate(ir, scenarios[1]).scenario.status, 'passed');
+});
+
+test('Недоступный вход по ключу экземпляра делает запрет избыточным в полном и точечном отчётах', async t => {
+  const { root, ir, analysis } = await check(t, `
+    scalar DeviceId extends string;
+    @protocol(Mode.Standby, DeviceId, {instances: true, terminal: [Mode.Retired]})
+    enum Mode { Standby, Normal, Reduced, Retired }
+    @transition(Mode.Standby, Mode.Normal, void)
+    op start(key: DeviceId): void;
+    @requires(#{and: #[#{or: #[#{inState: "Service.Mode.Normal"}, #{inState: "Service.Mode.Reduced"}]},
+      #{path: "arg.enabled"}]})
+    @outcome(Mode.Standby, void, "forbidden")
+    @outcome(Mode.Standby, Blocked, "forbidden")
+    @transition(Mode.Normal, Mode.Reduced, void)
+    @transition(Mode.Reduced, Mode.Normal, void)
+    @transition(Mode.Normal, Mode.Normal, Blocked)
+    @transition(Mode.Reduced, Mode.Reduced, Blocked)
+    op adjust(key: DeviceId, enabled: boolean): void | Blocked;
+    @transition(Mode.Normal, Mode.Retired, void)
+    @transition(Mode.Reduced, Mode.Retired, void)
+    op retire(key: DeviceId): void;
+  `);
+  const operation = 'Service.adjust', state = 'Service.Mode.Standby';
+  const require = ir.rules.find(rule => rule.owner === operation && rule.kind === 'requires')!;
+  const bans = ir.rules.filter(rule => rule.owner === operation && rule.kind === 'outcome');
+  assert.equal(analysis.metrics.protocols['Service.Mode'].edges, 7);
+  assert.ok(analysis.diagnostics.every(d => d.code !== 'transition.outcome-conflict' && d.code !== 'transition.missing'));
+  for (const [selected, expected] of [[analysis, 2], [analyzeSpec(ir, { operation, state }), 2],
+    [analyzeSpec(ir, { operation, state, outcome: 'Service.Blocked' }), 1], [analyzeSpec(ir, { rule: bans[1].id }), 1]] as const) {
+    const issues = selected.diagnostics.filter(d => d.code === 'transition.outcome-redundant');
+    assert.equal(issues.length, 1);
+    const [issue] = issues;
+    assert.deepEqual([issue.severity, issue.operation, issue.state], ['warning', operation, state]);
+    assert.match(issue.message, /Допустимый вход найден из Service\.Mode\.(Normal|Reduced)/);
+    assert.deepEqual(new Set(issue.rules), new Set([require.id, ...bans.map(rule => rule.id)]));
+    assert.deepEqual(issue.source, bans.find(rule => rule.id === issue.rule)!.source);
+    const rows = selected.transitionOutcomes?.filter(row => row.state === state) ?? [];
+    assert.equal(rows.length, expected);
+    assert.ok(rows.every(row =>
+      row.status === 'forbidden' && row.reason === 'requires-excludes-state' && !row.applicable && row.rules.includes(require.id)));
+    assert.ok(selected.diagnostics.every(d => d.severity !== 'error'));
+  }
+  const report = await runValidation({ root, stage: 'check' });
+  assert.equal(report.ok, true);
+  const finding = report.summary?.verification.confirmed.find(row => row.reason === 'requires-excludes-state');
+  assert.equal(finding?.count, 1);
+  assert.deepEqual(finding?.diagnosticIndices, [report.diagnostics.findIndex(d => d.code === 'transition.outcome-redundant')]);
+
+  const { scenarios, diagnostics } = parseFeature(`Feature: Separate devices
+    Scenario: The new device is still on standby
+      When I call Service.start(key="east") as started
+      Then started is void
+      When I call Service.adjust(key="west", enabled=true) as adjusted
+      Then adjusted is void`);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(simulate(ir, scenarios[0]).diagnostics[0]?.code, 'PRECONDITION_FAILED');
+});
+
+test('Независимая ошибка сохраняет доказанный запрет в частичной проверке', async t => {
+  const { root } = await check(t, `
+    @requires(#{inState: "Service.Phase.Pending"})
+    @outcome(Phase.Ready, void, "forbidden")
+    @transition(Phase.Pending, Phase.Ready, void)
+    op release(): void;
+    @requires(#{path: "arg.missing"})
+    op broken(): void;
+  `);
+  const report = await runValidation({ root, stage: 'termination' });
+  assert.equal(report.ok, false);
+  assert.equal(report.partialAnalysis?.status, 'partial');
+  assert.deepEqual(report.partialAnalysis?.operations, ['Service.release']);
+  assert.deepEqual(report.partialAnalysis?.blockedOperations.map(row => row.id), ['Service.broken']);
+  assert.ok(report.diagnostics.some(d => d.code === 'transition.outcome-redundant' && d.operation === 'Service.release'));
+  assert.ok(report.transitionOutcomes?.some(row => row.operation === 'Service.release' && row.reason === 'requires-excludes-state'));
+});
+
+test('Допустимый вход в протокол с экземплярами использует получатель операции', async t => {
+  const { ir, analysis } = await check(t, `
+    scalar TerminalId extends string;
+    @protocol(Mode.Stopped, TerminalId, {instances: true})
+    enum Mode { Stopped, Running }
+    @receiver(TerminalId)
+    @transition(Mode.Stopped, Mode.Running, void)
+    op powerOn(): void;
+    @receiver(TerminalId)
+    @requires(#{inState: "Service.Mode.Running"})
+    @outcome(Mode.Stopped, void, "forbidden")
+    @transition(Mode.Running, Mode.Running, void)
+    op poll(): void;
+  `);
+  const operation = 'Service.poll', state = 'Service.Mode.Stopped';
+  const ban = ir.rules.find(rule => rule.owner === operation && rule.kind === 'outcome')!;
+  for (const selected of [analysis, analyzeSpec(ir, { operation, state, outcome: 'void' }), analyzeSpec(ir, { rule: ban.id })]) {
+    assert.ok(selected.diagnostics.every(d => d.severity !== 'error'));
+    const warning = selected.diagnostics.find(d => d.code === 'transition.outcome-redundant');
+    assert.equal(warning?.rule, ban.id);
+    assert.match(warning.message, /Допустимый вход найден из Service\.Mode\.Running/);
+  }
+  const { scenarios, diagnostics } = parseFeature(`Feature: Receiving terminals
+    Scenario: The terminal accepts polling after power on
+      When I call Service.powerOn() on "north" as powered
+      Then powered is void
+      When I call Service.poll() on "north" as reading
+      Then reading is void
+    Scenario: Another terminal is still stopped
+      When I call Service.powerOn() on "north" as powered
+      Then powered is void
+      When I call Service.poll() on "south" as reading
+      Then reading is void`);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(simulate(ir, scenarios[0]).scenario.status, 'passed');
+  assert.equal(simulate(ir, scenarios[1]).diagnostics[0]?.code, 'PRECONDITION_FAILED');
+});
+
+test('Возможный вход и явное обязательство исполнить операцию сохраняют конфликт', async t => {
+  const { ir, analysis } = await check(t, `
+    @protocol(Other.Awake)
+    enum Other { Awake, Asleep }
+    @requires(#{or: #[#{inState: "Service.Phase.Ready"}, #{path: "arg.override"}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op possible(override: boolean): void;
+    @requires(#{or: #[#{inState: "Service.Phase.Ready"}, #{inState: "Service.Other.Awake"}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op foreign(): void;
+    @ensures(#{inState: "Service.Phase.Ready"})
+    @outcome(Phase.Pending, void, "forbidden")
+    op postcondition(): void;
+    @requires(#{inState: "Service.Phase.Ready"})
+    @transition(Phase.Ready, Phase.Ready, void)
+    @outcome(Phase.Pending, void, "allowed")
+    @outcome(Phase.Pending, void, "forbidden")
+    op permission(): void;
+    @requires(#{inState: "Service.Phase.Ready"})
+    @transition(Phase.Ready, Phase.Ready, void)
+    @transition(Phase.Pending, Phase.Ready, Service.Blocked)
+    @outcome(Phase.Pending, void, "forbidden")
+    @outcome(Phase.Pending, Service.Blocked, "forbidden")
+    op edge(): void | Blocked;
+  `);
+  assert.ok(analysis.diagnostics.every(d => d.code !== 'transition.outcome-redundant'));
+  assert.deepEqual(new Set(analysis.diagnostics.filter(d => d.code === 'transition.outcome-conflict').map(d => d.operation)),
+    new Set(['Service.possible', 'Service.foreign', 'Service.postcondition', 'Service.permission', 'Service.edge']));
+  const ban = ir.rules.find(rule => rule.owner === 'Service.edge' && rule.kind === 'outcome' && rule.args[1] === 'void')!;
+  const focused = analyzeSpec(ir, { rule: ban.id });
+  assert.ok(focused.diagnostics.some(d => d.code === 'transition.outcome-conflict'));
+  assert.ok(focused.diagnostics.every(d => d.code !== 'transition.outcome-redundant'));
+});
+
+test('Запрет остаётся конфликтом без подтверждённого входа из другого состояния', async t => {
+  const { ir, analysis } = await check(t, `
+    @protocol(Signal.High)
+    enum Signal { High, Low }
+    @requires(#{not: #{or: #[#{inState: "Service.Phase.Pending"}, #{inState: "Service.Phase.Ready"}]}})
+    @outcome(Phase.Pending, void, "forbidden")
+    op neither(): void;
+    @requires(#{and: #[#{inState: "Service.Phase.Ready"}, #{inState: "Service.Signal.High"}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op unobserved(): void;
+    @requires(#{and: #[#{inState: "Service.Phase.Ready"}, #{path: "arg.enabled"}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op disabled(enabled: false): void;
+  `);
+  const state = 'Service.Phase.Pending';
+  for (const operation of ['Service.neither', 'Service.unobserved', 'Service.disabled']) {
+    for (const selected of [analysis, analyzeSpec(ir, { operation, state, outcome: 'void' })]) {
+      assert.ok(selected.diagnostics.some(d => d.code === 'transition.outcome-conflict' && d.operation === operation));
+      assert.ok(selected.diagnostics.every(d => d.code !== 'transition.outcome-redundant'));
+    }
+  }
+});
+
+test('Неполный снимок состояния не служит свидетельством для другого протокола или пространства имён', async t => {
+  const { ir, analysis } = await check(t, `
+    @protocol(Signal.High) enum Signal { High, Low }
+    @requires(#{and: #[#{inState: "Service.Phase.Ready"}, #{absent: #{path: "state.Service.Signal"}}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op readsForeignState(): void;
+    @requires(#{and: #[#{inState: "Service.Phase.Ready"}, #{absent: #{old: "Service.Signal"}}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op readsForeignOld(): void;
+    @requires(#{and: #[#{inState: "Service.Phase.Ready"}, #{exists: #{path: "old.Service"}}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op readsNamespace(): void;
+    @requires(#{and: #[#{inState: "Service.Phase.Ready"}, #{exists: #{path: "state"}}]})
+    @outcome(Phase.Pending, void, "forbidden")
+    op readsRoot(): void;
+    @requires(#{eq: #[#{old: "Service.Phase"}, "Ready"]})
+    @outcome(Phase.Pending, void, "forbidden")
+    @transition(Phase.Ready, Phase.Ready, void)
+    op readsOwnOld(): void;
+  `);
+  const state = 'Service.Phase.Pending';
+  for (const name of ['readsForeignState', 'readsForeignOld', 'readsNamespace', 'readsRoot', 'readsOwnOld']) {
+    const operation = 'Service.' + name;
+    const expected = name === 'readsOwnOld' ? 'transition.outcome-redundant' : 'transition.outcome-conflict';
+    for (const selected of [analysis, analyzeSpec(ir, { operation, state, outcome: 'void' })]) {
+      assert.deepEqual(selected.diagnostics.filter(d => d.operation === operation && d.state === state).map(d => d.code),
+        [expected]);
+    }
+  }
+});
+
+test('Отчёт о поиске входа указывает предел параметров, построения или проверки образца', async t => {
+  const parameters = Array.from({ length: 65 }, (_, i) => 'key' + i + ': string').join(', ');
+  const { ir, analysis } = await check(t, `
+    @requires(#{inState: "Service.Phase.Ready"})
+    @outcome(Phase.Pending, void, "forbidden")
+    @transition(Phase.Ready, Phase.Ready, void)
+    op manyParameters(${parameters}): void;
+    @requires(#{inState: "Service.Phase.Ready"})
+    @outcome(Phase.Pending, void, "forbidden")
+    @transition(Phase.Ready, Phase.Ready, void)
+    op longArray(@minItems(33) values: int32[]): void;
+    @requires(#{inState: "Service.Phase.Ready"})
+    @outcome(Phase.Pending, void, "forbidden")
+    @transition(Phase.Ready, Phase.Ready, void)
+    op preciseInput(@invariant(#{eq: #[#{round: #[#{path: "self"}, 4096]}, 0]}) key: int32): void;
+  `);
+  assert.equal(analysis.usage?.['outcome-work'].hits, 3);
+  const state = 'Service.Phase.Pending';
+  for (const [name, reason, threshold] of [
+    ['manyParameters', 'operation-parameters', 64], ['longArray', 'fixture-items', 32],
+    ['preciseInput', 'condition-evaluation-exact-scale', 4095],
+  ] as const) {
+    const operation = 'Service.' + name;
+    const focused = analyzeSpec(ir, { operation, state, outcome: 'void' });
+    assert.equal(focused.usage?.['outcome-work'].hits, 1);
+    for (const selected of [analysis, focused]) {
+      const issues = selected.diagnostics.filter(d => d.operation === operation && d.state === state);
+      assert.deepEqual(issues.map(d => d.code), ['transition.outcome-conflict', 'transition.outcome-limit']);
+      assert.equal(issues[1].reason, 'limit');
+      assert.equal(issues[1].limit, threshold);
+      assert.ok(issues[1].message.includes(reason));
+    }
+  }
 });
 
 test('Конфликтующий исход сохраняет дугу в топологии и отклоняется при исполнении', async t => {
@@ -279,14 +515,17 @@ const outcomeRule = (id: string, kind: string, ...args: unknown[]): Rule => ({ i
 
 function checkOutcomeGroup(returns: string[], options: {
   annotations?: Rule[]; declarations?: Rule[]; edges?: Rule[]; invalid?: Rule[]; selected?: string;
-  limits?: Record<string, number>;
+  limits?: Record<string, number>; entryRequirements?: Rule[]; states?: string[];
 } = {}) {
-  const { annotations = [], declarations = [], edges = [], invalid = [], selected, limits } = options;
+  const { annotations = [], declarations = [], edges = [], invalid = [], selected, limits, entryRequirements,
+    states = [from, to] } = options;
   const operation = { id: 'run', parameters: [], returns };
   const assess = outcomeCheck(typeIndex({ operations: [operation], types: [], rules: [] }), () => false);
   const diagnostics: Diagnostic[] = [];
   const { value, usage } = withComputeLimits(normalizeLimits(limits), () => measureComputation(() => assess({
-    operation, state: from, states: [from, to], anchor: edges[0] ?? annotations[0] ?? declarations[0] ?? invalid[0], applicable: true,
+    operation, state: from, states, anchor: edges[0] ?? annotations[0] ?? declarations[0] ?? invalid[0],
+    applicable: entryRequirements === undefined, entryConditions: entryRequirements,
+    entryProtocol: { rule: outcomeRule('phase', 'protocol', from), terminal: new Set() },
     outcome: selected, annotations, declarations, transitions: edges, declaredTransitions: edges, invalid, contradictory: [],
     report: (rule, code, message, severity = 'error', details) => diagnostics.push({ code, message, severity, rule: rule.id, ...details }),
   })));
@@ -372,6 +611,34 @@ test('Компактный подсчёт сохраняет явный запр
   assert.ok(all.rows.every(row => row.reason === 'inconsistent-contract'));
   assert.deepEqual(all.diagnostics.filter(d => d.code === 'transition.outcome-conflict').map(d => d.reason), ['inconsistent-contract']);
   assert.equal(all.diagnostics[0].rules?.length, wide.length);
+});
+
+test('Проверка недоступного входа соблюдает бюджет даже при запрете всей сигнатуры', () => {
+  const requirement = outcomeRule('require', 'requires', { inState: to });
+  const outcomes = Array.from({ length: 257 }, (_, i) => String(i));
+  const declarations = outcomes.map(outcome => outcomeRule('ban-' + outcome, 'outcome', from, outcome, 'forbidden'));
+  const options = { declarations, entryRequirements: [requirement] };
+  const all = checkOutcomeGroup(outcomes, options);
+  assert.deepEqual(all.diagnostics.map(d => d.code), ['transition.outcome-redundant']);
+  assert.ok(all.rows.every(row => row.status === 'forbidden' && row.reason === 'requires-excludes-state'));
+  assert.deepEqual(all.work.expensive.map(row => row.outcome), ['0']);
+  const limited = checkOutcomeGroup(outcomes, { ...options, selected: '1', limits: { 'outcome-work': 1 } });
+  assert.deepEqual(limited.diagnostics.map(d => d.code), ['transition.outcome-conflict', 'transition.outcome-limit']);
+  assert.equal(limited.rows[0]?.reason, 'inconsistent-contract');
+  assert.equal(limited.work.hits, 1);
+});
+
+test('Поиск входа делит один бюджет между состояниями протокола', () => {
+  const requirement = outcomeRule('require', 'requires', { inState: to });
+  const declaration = outcomeRule('ban', 'outcome', from, 'void', 'forbidden');
+  const states = [from, ...Array.from({ length: 100 }, (_, i) => 'Service.Phase.Other' + i), to];
+  const options = { declarations: [declaration], entryRequirements: [requirement], states };
+  const complete = checkOutcomeGroup(['void'], options);
+  assert.deepEqual(complete.diagnostics.map(d => d.code), ['transition.outcome-redundant']);
+  const limited = checkOutcomeGroup(['void'], { ...options, limits: { 'outcome-work': 100 } });
+  assert.deepEqual(limited.diagnostics.map(d => d.code), ['transition.outcome-conflict', 'transition.outcome-limit']);
+  assert.ok(limited.work.total <= 100);
+  assert.equal(limited.work.hits, 1);
 });
 
 test('Лимит исходного условия не применяется повторно после подстановки значения', () => {

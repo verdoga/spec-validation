@@ -144,6 +144,10 @@ export function planFocus(ir: Spec, input: AnalysisFocus): FocusPlan | undefined
     if (state && outcome && owner) {
       const group = outcomeContext(ir, operations.get(owner)!, state, byOwner);
       outcomeFacts = group.neighboringPolicies(outcome);
+      if (declaration?.mode === 'forbidden') {
+        outcomeAnchor = (byOwner.get(owner) ?? []).find(r => r.kind === 'transition' && r.args[0] === state &&
+          r.args[2] !== outcome && group.validTransition(r));
+      }
     }
   } else {
     const operation = requested!.id, { state, outcome } = focus;

@@ -51,6 +51,7 @@ export interface ConditionEvaluation {
   limits?: EvaluationLimit[];
   conditionLimit?: ConditionLimit;
   observationLimit?: number;
+  work?: number;
 }
 
 export function evaluationThreshold(reason: EvaluationLimit, evaluated: ConditionEvaluation) {
@@ -535,7 +536,7 @@ function evaluate(expr: unknown, context: EvaluationContext, observed: Evaluatio
 }
 
 function evaluateChecked(expr: unknown, context: EvaluationContext, observed: EvaluationObserver | undefined,
-    predicate: boolean, trace?: ConditionEvaluation, usesSequences?: true): FixtureValue | typeof unknown {
+    predicate: boolean, trace?: ConditionEvaluation, usesSequences?: true, work?: number): FixtureValue | typeof unknown {
   const occurrenceSink = occurrenceObserver(observed);
   const dag = predicate ? conditionDag(expr) : undefined;
   const memo = dag && (!observed || occurrenceSink) && context && typeof context === 'object'
@@ -544,8 +545,9 @@ function evaluateChecked(expr: unknown, context: EvaluationContext, observed: Ev
   const maxObservations = usesSequences ? Math.max(baseObservations, conditionEvaluationCaps.textObservations) : baseObservations;
   const occurrence = memo && atOccurrence('$', occurrenceSink && observationRecording(maxObservations));
   const hitLimit = trace || memo ? recordLimit : undefined;
-  const meter: Meter = { ...budget(undefined, hitLimit), observed, orderCache: context?.[orderCache], hitLimit, memo };
-  if (usesSequences) meter.sequenceInput = value => {
+  const meter: Meter = { ...budget(work === undefined ? undefined : Math.min(work, valueBudgetCaps.work), hitLimit),
+    observed, orderCache: context?.[orderCache], hitLimit, memo };
+  if (usesSequences && work === undefined) meter.sequenceInput = value => {
     if (!Array.isArray(value) || !plainArray(value) || value.length < conditionEvaluationCaps.textInputItems ||
         value.length > stringOperatorCaps.units) return;
     meter.textWork = true;
@@ -575,6 +577,7 @@ function evaluateChecked(expr: unknown, context: EvaluationContext, observed: Ev
   const value = predicate ? bool(result) : result;
   const fits = meter.fits(value), exhausted = meter.exhausted() || observationExhausted || journalExhausted;
   if (trace) {
+    if (work !== undefined) trace.work = meter.used();
     if (meter.exhausted()) hitLimit?.('work');
     if (observationExhausted) trace.observationLimit = observationLimit;
     else if (Object.hasOwn(trace, 'observationLimit')) delete trace.observationLimit;
@@ -595,8 +598,8 @@ export function evaluateCheckedCondition(expr: unknown) {
 export function prepareCondition(expr: unknown) {
   const { diagnostics, paths, usesSequences } = inspect(expr, undefined, true);
   if (diagnostics.length) return;
-  return { paths, test: (context: EvaluationContext, trace?: ConditionEvaluation) =>
-    evaluateChecked(expr, context, undefined, true, trace, usesSequences) };
+  return { paths, test: (context: EvaluationContext, trace?: ConditionEvaluation, work?: number) =>
+    evaluateChecked(expr, context, undefined, true, trace, usesSequences, work) };
 }
 
 export const evaluateExpression = (expr: unknown, context: EvaluationContext = {}, observed?: EvaluationObserver) =>
