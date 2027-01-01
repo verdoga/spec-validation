@@ -46,4 +46,72 @@
 `@call(..., {after: Site.action, always: true, count: 1})` и соответствующие
 шаги сценария. Один маркер `@finally` не создаёт сценарий.
 
+## Охрана записи по итоговому снимку
+
+Если операция объявляет [`@snapshot`](snapshots.md), охрана `@writes` может
+читать `old.data` и `new.data`. Симулятор вычисляет её по снимкам сценария,
+в том числе при результате с `@error`. Истинная ветвь означает, что
+декларация записи применима к указанным наблюдениям.
+
+Операция пытается получить исключительный доступ к файлу и в трёх разных
+ситуациях возвращает одинаковый отказ. В итоговом снимке сохранены наблюдения
+непосредственно до и после попытки открыть файл. Охрана истинна, если до
+открытия файла не было, а после открытия он наблюдался. В начальном снимке
+наблюдений этой попытки ещё нет.
+
+Сохраните спецификацию в `writes-example/main.tsp`.
+
+```typespec
+import "@spec-validation/contracts";
+using Spec;
+
+namespace CacheFile;
+
+@error model Refused { reason: "unavailable"; }
+model FileEntry { name: string; }
+model OpenObservation {
+  beforeOpen?: FileEntry;
+  afterOpen?: FileEntry;
+}
+
+@snapshot(OpenObservation)
+@writes("cache-file", #{and: #[
+  #{absent: #{path: "new.data.beforeOpen"}},
+  #{exists: #{path: "new.data.afterOpen"}}
+]})
+op claim(): Refused;
+```
+
+Сохраните сценарии в `writes-example/claim.feature`.
+
+```gherkin
+Feature: Conditional file write
+  Scenario Outline: <case>
+    Given snapshot before attempt = {}
+    When I call CacheFile.claim() as attempt
+    Then attempt is CacheFile.Refused = {"reason":"unavailable"}
+    And snapshot after attempt = <observation>
+
+    Examples:
+      | case                 | observation                                                         |
+      | File created         | {"afterOpen":{"name":"cache.tmp"}}                                  |
+      | File already existed | {"beforeOpen":{"name":"cache.tmp"},"afterOpen":{"name":"cache.tmp"}} |
+      | Open failed          | {}                                                                  |
+```
+
+После [установки](../../install.md) выполните из корня инструментария
+
+```sh
+node tools/contracts/src/cli.mjs --root writes-example --stage scenarios \
+  --entry main.tsp --feature claim.feature --format json
+```
+
+Все три сценария имеют статус `passed`. В `scenarios[].hits.branches`
+идентификатор правила `@writes` получает суффикс ` = true` для `File created`
+и ` = false` для `File already existed` и `Open failed`. Если итоговый
+снимок пропущен, сценарий получает `CONDITION_UNKNOWN`, и ветвь не засчитывается.
+Переданные снимки позволяют проверить применимость охраны. Фактическую запись
+на диске и то, какой вызов создал файл при гонке, по этим снимкам установить
+нельзя.
+
 [Каталог декораторов](README.md)
