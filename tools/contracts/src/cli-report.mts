@@ -16,6 +16,7 @@ import type { CompletenessMetric, CompletenessReport } from "./completeness.mjs"
 import type { DataFlowReport } from "./dataflow.mjs";
 import type { MutationReport, MutationResult, MutationSummary } from "./mutation-model.mjs";
 import { blockedScenarioPathLines } from "./partial-paths.mjs";
+import { scenarioReplayLines } from "./scenario-replay-report.mjs";
 import { skipLines, type SkipName } from "./skip-plan.mjs";
 import type { ReportFormat, ValidationReport } from "./validation-report.mjs";
 import { computationLines, validationSummaryLines, validationVerdictLines } from "./validation-summary.mjs";
@@ -85,6 +86,7 @@ function textReport(console: Console, report: ValidationReport) {
   for (const line of computationLines(report)) console.log(line);
   if (report.summary) for (const line of validationSummaryLines(report.summary, diagnostics)) console.log(line);
   for (const line of blockedScenarioPathLines(report.partialAnalysis?.blockedScenarioPaths)) console.log(line);
+  for (const line of scenarioReplayLines(report.partialAnalysis?.scenarioReplays)) console.log(line);
   for (const line of analysisPhaseLines(report)) console.log(line);
   if (report.formalization && !report.skipReasons?.formalization) {
     formalizationReport(console, report.formalization, !report.summary, diagnostics);
@@ -341,6 +343,7 @@ function bridgeSummary(report: ValidationReport) {
   const {ok, stage, strong, diagnostics, metrics, coverage, mutations, formalization, impact, minimize} = report;
   const computation = [...computationLines(report)];
   const scenarioPaths = [...blockedScenarioPathLines(report.partialAnalysis?.blockedScenarioPaths)];
+  const scenarioReplays = [...scenarioReplayLines(report.partialAnalysis?.scenarioReplays)];
   const graphCounts: Record<string, Scalar | Counts> = counts(metrics);
   for (const key of graphNames) {
     if (metrics[key]) graphCounts[key] = counts(metrics[key]);
@@ -355,6 +358,7 @@ function bridgeSummary(report: ValidationReport) {
     ...summarizeAnalysisPhases(report),
     ...(computation.length && {computation}),
     ...(scenarioPaths.length && {scenarioPaths}),
+    ...(scenarioReplays.length && {scenarioReplays}),
     skipped:report.skipped, skipReasons:report.skipReasons,
     conditionGroups: report.conditionGroups,
     diagnostics: diagnostics.map(({severity, code, message, source, owner, id, dependsOn, conditionLimit, conditionOrigin, conditionPath,

@@ -1,15 +1,17 @@
 import { measure } from './coverage.mjs';
 import { explicitType, fixtureType } from './fixture-values.mjs';
-import { runScenarios } from './gherkin.mjs';
+import { BlockedFixture, fixtureSubtypeGuard, runScenarios } from './gherkin.mjs';
 import { receiverRules } from './receiver.mjs';
 import { scenarioTypeResolver } from './scenario-type-aliases.mjs';
 import { protocolOf } from './termination.mjs';
 import { typeIndex } from './trace-types.mjs';
+import { createSimulator } from './trace.mjs';
 import type { Spec } from './model.mjs';
 import type { FixtureOptions } from './named-fixtures.mjs';
 import type { BlockedScenarioPath, BlockerExplanation, ScenarioPathTarget } from './partial-paths.mjs';
 import type { PartialValidationPlan } from './partial-validation.mjs';
 import type { ParsedScenario } from './scenario-model.mjs';
+import type { ScenarioReplay } from './scenario-replay-report.mjs';
 import type { PartialAnalysisSection } from './validation-report.mjs';
 
 type VisitTarget = (index: number, id: string, kind: ScenarioPathTarget['kind']) => void;
@@ -121,6 +123,42 @@ function scenarioPath(item: ParsedScenario, index: number, target: ScenarioPathT
     ...explanation };
 }
 
+function replayBlockedScenarios(source: Spec, local: PartialValidationPlan | undefined,
+    blocked: readonly { item: ParsedScenario; causes: number[] }[]): ScenarioReplay[] {
+  if (!blocked.length) return [];
+  const findBlockers = local && local.report.globalBarrier === undefined ? scenarioBlockers(source, local.causeOf) : undefined;
+  let simulator: ReturnType<typeof createSimulator> | undefined;
+  return blocked.map(({ item, causes }) => {
+    const { id, name, source } = item;
+    const row = { id, name, source, causes };
+    function unavailable(message: string, localCauses?: number[], target?: ScenarioPathTarget, at = source): ScenarioReplay {
+      return { ...row, status: 'blocked', ...(localCauses && { localCauses }), ...(target && { target }),
+        diagnostics: [{ code: 'SCENARIO_REPLAY_BLOCKED', severity: 'error', scenario: id, source: at, message }] };
+    }
+    if (!local) return unavailable('Локальная модель недоступна');
+    const { globalBarrier } = local.report;
+    if (globalBarrier !== undefined) return unavailable('Действует глобальная блокировка', [globalBarrier]);
+    try {
+      let first: { index: number; target: ScenarioPathTarget } | undefined;
+      const localCauses = findBlockers?.(item, (index, id, kind) => { first ??= { index, target: { id, kind } }; });
+      if (first && localCauses) {
+        return unavailable('Локально недоступна цель ' + first.target.id, [...localCauses], first.target,
+          item.steps[first.index].source);
+      }
+      simulator ??= createSimulator(local.replaySpec, fixtureSubtypeGuard(id => local.causeOf(id, 'type')));
+      const { scenario: { status, rejection }, diagnostics } = simulator.run(item);
+      return { ...row, status: status === 'negative' ? 'passed' : status, diagnostics, ...(rejection && { rejection }) };
+    } catch (error) {
+      if (error instanceof BlockedFixture) {
+        return unavailable('Локально недоступен тип ' + error.type, [error.cause], { kind: 'type', id: error.type },
+          error.source ?? source);
+      }
+      return { ...row, status: 'unknown', diagnostics: [{ code: 'SCENARIO_REPLAY_UNAVAILABLE', severity: 'error',
+        scenario: id, source, message: error instanceof Error ? error.message : String(error) }] };
+    }
+  });
+}
+
 export async function runPartialScenarios(source: Spec, plan: PartialValidationPlan, options: FixtureOptions & {
   root: string;
   features: readonly string[];
@@ -129,20 +167,25 @@ export async function runPartialScenarios(source: Spec, plan: PartialValidationP
   const {spec, causeOf, paths} = plan;
   const blockedScenarios: NonNullable<PartialAnalysisSection['blockedScenarios']> = [];
   const blockedScenarioPaths: BlockedScenarioPath[] = [];
+  const blocked: { item: ParsedScenario; causes: number[] }[] = [];
+  function remember(item: ParsedScenario, causes: number[]) {
+    blockedScenarios.push({ id: item.id, causes });
+    blocked.push({ item, causes });
+  }
   const model = plan.report.status === 'blocked' ? null : plan.replaySpec;
   const findBlockers = scenarioBlockers(source, causeOf);
   const run = await runScenarios(model, {...options, measureCoverage:false}, item => {
     const explanation = paths && explainScenario(item, paths);
     const causes = findBlockers(item, explanation?.visit);
     if (!causes.size) return true;
-    blockedScenarios.push({id:item.id, causes:[...causes]});
+    remember(item, [...causes]);
     const path = explanation?.finish();
     if (path) blockedScenarioPaths.push(path);
     return false;
   }, {
     causeOf: id => causeOf(id, 'type'),
     skip: (item, cause, id, position) => {
-      blockedScenarios.push({ id: item.id, causes: [cause] });
+      remember(item, [cause]);
       const nearest = paths?.nearest(id, 'type');
       if (nearest && paths) {
         const index = position ? item.steps.findIndex(step => step.source === position) : -1;
@@ -154,6 +197,7 @@ export async function runPartialScenarios(source: Spec, plan: PartialValidationP
   const linked = run.scenarios.filter(scenario => scenario.hits);
   const coverage = options.measureCoverage && linked.length ?
     measure(spec, linked, {}, run.diagnostics) : undefined;
-  return {...run, linked, blockedScenarios, blockedScenarioPaths,
+  const scenarioReplays = replayBlockedScenarios(source, plan.local, blocked);
+  return {...run, linked, blockedScenarios, blockedScenarioPaths, scenarioReplays,
     localCoverage:coverage?.status === 'evaluated' ? coverage : undefined};
 }

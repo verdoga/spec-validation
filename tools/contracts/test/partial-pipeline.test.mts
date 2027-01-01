@@ -3,8 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { runValidation } from "../src/index.mjs";
+import { analyzeSpec, compileSpec, runValidation } from "../src/index.mjs";
 import { causeDiagnostics } from "../src/partial-causes.mjs";
+import { runPartialScenarios } from "../src/partial-scenarios.mjs";
+import { planPartialValidation } from "../src/partial-validation.mjs";
 
 const healthySpec = `import "@spec-validation/contracts";
 using Spec;
@@ -250,6 +252,8 @@ op handle(value: Envelope): void;
     assert.equal(path.diagnostic.index, diagnostic);
   }
   assert.deepEqual(paths[1].step?.call, {operation:"handle", alias:"result"});
+  assert.deepEqual(scope.scenarioReplays?.map(row => [row.id, row.status, row.target?.id, row.diagnostics[0].source]),
+    [given, bound].map((item, index) => [item.id, "blocked", "Checked", paths[index].step?.source]));
 });
 
 test("частичная проверка выбирает подходящий вариант объединения по всей структуре", async t => {
@@ -362,6 +366,162 @@ op collect(): void;
   assert.deepEqual(report.boundaries.unsupported, []);
   assert.deepEqual(report.boundaries.points.map(({operation, path, value}) => [operation, path, value]),
     [0, 1, 2].map(value => ["collect", "steps.Site.read.result", value]));
+});
+
+test("диагностический повтор проверяет трассу и сохраняет связанный отчёт", async t => {
+  const root = await project(t, `import "@spec-validation/contracts";
+using Spec;
+enum Site { read }
+@invariant(#{gt: #[#{path:"self.count"}, 0]}) model Sample { count: int32; }
+@requires(#{path:"arg.missing"}) op read(): void;
+@call(Site.read, read, {when:{path:"arg.fetch"}}) op collect(fetch?: boolean): void;
+@call(Site.read, read, {when:{path:"arg.fetch"}})
+@snapshot(Sample)
+op save(fetch: boolean): void;
+@requires(true) op item(): int32;
+@requires(#{path:"arg.missing"}) @call(Site.read, item) op audit(): void;
+@ensures(#{eq: #[#{path:"history.Site.read.0.result"}, 1]})
+@call(Site.read, item) op inspect(): void;
+@requires(true) op independent(): void;
+`, {
+    "blocked.feature": `Feature: Collection
+  Scenario: Early exit
+    When I call collect(fetch=false) as result
+    Then result is void
+  Scenario: Required child
+    When I call collect(fetch=true) as result
+    Then result is void
+  Scenario: Explicit unavailable child
+    When I call collect(fetch=true) as result
+    And I call read() as part at result.Site.read
+    Then result is void
+  Scenario: Unknown guard
+    When I call collect() as result
+    Then result is void
+  Scenario: Unobserved snapshots
+    When I call save(fetch=false) as result
+    Then result is void
+  Scenario: Violated invariant
+    Given a Sample {"count":0} as input
+    When I call collect(fetch=false) as result
+    Then result is void
+  Scenario: Discontinuous snapshots
+    Given snapshot before first = {"count":1}
+    When I call save(fetch=false) as first
+    Then first is void
+    And snapshot after first = {"count":2}
+    Given snapshot before second = {"count":1}
+    When I call save(fetch=false) as second
+    Then second is void
+    And snapshot after second = {"count":2}
+  Scenario: Incorrect child history
+    When I call inspect() as result
+    And I call item() as part at result.Site.read
+    Then part is int32 = 2
+    And result is void
+  Scenario: Malformed step
+    When I speak
+    Then value is void
+`,
+    "independent.feature": `Feature: Independent
+  Scenario: Independent
+    When I call independent() as result
+    Then result is void
+`,
+  });
+  const options = {root, stage:"strong", graphs:true} as const;
+  const report = await runValidation(options);
+  const selected = await runValidation({...options, features:["independent.feature"]});
+  assert.equal(report.ok, false);
+  const scope = report.partialAnalysis!;
+  const rows = scope.scenarioReplays!;
+  assert.deepEqual(rows.map(row => [row.name, row.status, row.diagnostics[0]?.code]), [
+    ["Early exit", "passed", undefined],
+    ["Required child", "invalid", "CALL_COUNT"],
+    ["Explicit unavailable child", "blocked", "SCENARIO_REPLAY_BLOCKED"],
+    ["Unknown guard", "unknown", "CONDITION_UNKNOWN"],
+    ["Unobserved snapshots", "unknown", "CONDITION_UNKNOWN"],
+    ["Violated invariant", "invalid", "INVARIANT_FAILED"],
+    ["Discontinuous snapshots", "invalid", "SNAPSHOT_MISMATCH"],
+    ["Incorrect child history", "invalid", "POSTCONDITION_FAILED"],
+  ]);
+  assert.deepEqual(rows.map(row => [row.id, row.causes]),
+    scope.blockedScenarios!.map(row => [row.id, row.causes]));
+  const unavailable = rows[2];
+  assert.deepEqual(unavailable.target, {kind:"operation", id:"read"});
+  assert.equal(unavailable.diagnostics[0].source?.line, 10);
+  const causes = causeDiagnostics(scope.local!.causes, unavailable.localCauses!);
+  assert.deepEqual(causes.map(index => report.diagnostics[index].code), ["condition.path"]);
+  const replayIds = new Set(rows.map(row => row.id));
+  assert.ok(report.scenarios.filter(scenario => replayIds.has(scenario.id))
+    .every(scenario => scenario.status === "parsed" && scenario.hits === undefined));
+  assert.ok(report.diagnostics.every(diagnostic => !replayIds.has(diagnostic.scenario ?? "")));
+  assert.deepEqual(report.coverage, selected.coverage);
+  assert.deepEqual(scope.coverage, selected.partialAnalysis!.coverage);
+  assert.deepEqual(report.metrics, selected.metrics);
+  assert.deepEqual(report.graphs, selected.graphs);
+  assert.deepEqual(report.mutations, selected.mutations);
+  assert.equal(selected.partialAnalysis!.scenarioReplays, undefined);
+});
+
+test("диагностический повтор сохраняет экземпляры протокола и ожидаемый отказ", async t => {
+  const root = await project(t, `import "@spec-validation/contracts";
+using Spec;
+scalar Id extends string;
+@protocol(Phase.Open, Id, {instances:true, terminal:[Phase.Closed]})
+enum Phase { Open, Active, Closed }
+enum Site { read }
+@requires(#{path:"arg.missing"}) op read(): void;
+@receiver(Id) @transition(Phase.Open, Phase.Active, void)
+@call(Site.read, read, {when:{path:"arg.fetch"}})
+op start(fetch: boolean): void;
+@receiver(Id) @transition(Phase.Active, Phase.Closed, void) op finish(): void;
+`, {"keys.feature": `Feature: Keys
+  Background:
+    When I call start(fetch=false) on "a" as started
+    Then state Phase.Active for "a"
+  Scenario: Same instance
+    When I call finish() on "a" as closed
+    Then state Phase.Closed for "a"
+  Scenario: Wrong instance
+    When I call finish() on "b" as closed
+    Then state Phase.Closed for "b"
+  Scenario: Expected rejection
+    When I call finish() on "b" as closed
+    Then violation TRANSITION_FORBIDDEN
+`});
+  const report = await runValidation({root, stage:"scenarios"});
+  const [good, wrong, expected] = report.partialAnalysis!.scenarioReplays!;
+  assert.equal(good.status, "passed");
+  assert.equal(wrong.status, "invalid");
+  assert.equal(wrong.diagnostics[0].code, "TRANSITION_FORBIDDEN");
+  assert.equal(wrong.diagnostics[0].state, "Phase.Open");
+  assert.equal(expected.status, "passed");
+  assert.equal(expected.rejection?.code, "TRANSITION_FORBIDDEN");
+  assert.equal(expected.rejection?.state, "Phase.Open");
+  assert.equal(expected.rejection?.source?.line, 12);
+  assert.deepEqual(expected.diagnostics, []);
+  assert.ok(report.scenarios.every(scenario => scenario.status === "parsed" && !scenario.rejection && !scenario.hits));
+});
+
+test("глобальная причина закрывает диагностический повтор", async t => {
+  const root = await project(t, "op finish(): void;", {"finish.feature": `Feature: Finish
+  Scenario: Finish
+    When I call finish() as result
+    Then result is void
+`});
+  const ir = await compileSpec({root, entries:["main.tsp"]});
+  const failure = {severity:"error", code:"test.global", message:"Неизвестная цель ошибки"} as const;
+  const plan = planPartialValidation(ir, analyzeSpec(ir), [failure], [failure]);
+  const run = await runPartialScenarios(ir, plan, {root, features:["finish.feature"], measureCoverage:true});
+  assert.equal(run.scenarios[0].status, "parsed");
+  const [replay] = run.scenarioReplays;
+  assert.equal(replay.status, "blocked");
+  assert.deepEqual(replay.localCauses, [plan.report.local!.globalBarrier]);
+  assert.deepEqual(causeDiagnostics(plan.report.local!.causes, replay.localCauses!), [0]);
+  assert.deepEqual(run.diagnostics, []);
+  assert.equal(run.graph.order, 0);
+  assert.equal(run.localCoverage, undefined);
 });
 
 test("выполнимость и изменения запускаются локально при общем запрете, план объясняет блокировки", async t => {

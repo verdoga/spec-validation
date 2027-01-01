@@ -291,8 +291,15 @@ async function readFeature(root: string, file: string) {
   return parseFeature(await readFile(target, 'utf8'), rel.split(sep).join('/'));
 }
 
-class BlockedFixture extends Error {
+export class BlockedFixture extends Error {
   constructor(readonly cause: number, readonly type: string, readonly source: SourceLocation | undefined) { super(); }
+}
+
+export function fixtureSubtypeGuard(causeOf: (type: string) => number | undefined) {
+  return (id: string, source?: SourceLocation) => {
+    const cause = causeOf(id);
+    if (cause !== undefined) throw new BlockedFixture(cause, id, source);
+  };
 }
 
 export async function runScenarios(ir: Spec | null | undefined, { root, features = [], thresholds = {},
@@ -327,10 +334,7 @@ export async function runScenarios(ir: Spec | null | undefined, { root, features
         }
       }
       if (item.status === 'parsed' && (!accepts || accepts(item)) && ir) {
-        simulator ??= createSimulator(ir, subtypeBlocking && ((id, source) => {
-          const cause = subtypeBlocking.causeOf(id);
-          if (cause !== undefined) throw new BlockedFixture(cause, id, source);
-        }));
+        simulator ??= createSimulator(ir, subtypeBlocking && fixtureSubtypeGuard(subtypeBlocking.causeOf));
         try {
           const result = simulator.run(item, graph);
           for (const diagnostic of result.diagnostics) diagnostics.push(diagnostic);

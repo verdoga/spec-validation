@@ -21,6 +21,7 @@
 | `blockedOperations`, `blockedProtocols` | Исключённые цели с `id` и ссылкой `cause` на запись в `causes` той же области |
 | `blockedScenarios`, `blockedImpactTargets` | Сценарии и явно запрошенные цели влияния, исключённые по причинам связанной области |
 | `blockedScenarioPaths` | [Кратчайшие пути от заблокированных сценариев до диагностик](scenario-blocking.md) |
+| `scenarioReplays` | [Результаты диагностического повтора на локальных контрактах](scenario-blocking.md#диагностический-повтор) |
 | `coverage` | Покрытие по связанным и проверенным сценариям в доступной области. Общий показатель `coverage` может остаться `not-evaluated` |
 
 Индексы `cause` и `causes[].dependencies` начинаются с нуля. Запись причины

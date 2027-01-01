@@ -146,10 +146,14 @@ enum Site { start }
   assert.equal(path.edges[1].kind, "call");
   assert.equal(path.edges[1].site, "Site.start");
   assert.equal(report.diagnostics[path.diagnostic.index].code, "condition.path");
+  assert.deepEqual(report.partialAnalysis?.scenarioReplays?.map(row => [row.name, row.status, row.diagnostics[0].code]),
+    [["Collect", "invalid", "CALL_COUNT"]]);
+  assert.ok(!report.diagnostics.some(diagnostic => diagnostic.code === "CALL_COUNT"));
   const text = spawnSync(process.execPath, [join(PROJECT, "validate.mjs"), "--root", temp.path, ...args],
     {cwd:temp.path, encoding:"utf8", timeout:30_000});
   assert.equal(text.status, 1, text.stderr);
   assert.match(text.stderr, /Collect \(selected\.feature:3:\d+\).*collect as result.*Site\.start.*condition\.path/);
+  assert.match(text.stderr, /Collect \(selected\.feature:2:\d+\).*нарушение.*CALL_COUNT/);
   assert.doesNotMatch(text.stdout + text.stderr, /ignored\.feature|Ignore/);
 });
 

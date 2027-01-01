@@ -22,6 +22,7 @@ import type { ResourceReport } from "./resources.mjs";
 import type { ComparisonIndex } from "./report-comparison-index.mjs";
 import { skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
 import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
+import type { ScenarioReplay } from "./scenario-replay-report.mjs";
 import type { SystemReport } from "./system-state.mjs";
 import type { ValidationSummary } from "./validation-summary.mjs";
 import type { ValidationProgress } from "./validation-progress.mjs";
@@ -55,6 +56,7 @@ export interface PartialAnalysisSection extends PartialAnalysisReport {
   coverage?: Extract<Coverage, {status: "evaluated"}>;
   blockedScenarios?: {id: string; causes: number[]}[];
   blockedScenarioPaths?: BlockedScenarioPath[];
+  scenarioReplays?: ScenarioReplay[];
   blockedImpactTargets?: {id: string; cause: number}[];
 }
 export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagnostics">> {

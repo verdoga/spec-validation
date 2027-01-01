@@ -207,9 +207,13 @@ test("Gherkin разбирается даже после ошибки компи
   const json = command(root, 1, ...args);
   assert.equal(json.partialAnalysis.blockedScenarioPaths[0].step.call.operation, "Shop.buy");
   assert.equal(json.partialAnalysis.blockedScenarioPaths[0].diagnostic.code, "condition.contradiction");
+  const [replay] = json.partialAnalysis.scenarioReplays;
+  assert.equal(replay.status, "blocked");
+  assert.equal(replay.target.id, "Shop.buy");
   const text = spawnSync(process.execPath, [cli, "--root", root, ...args], {encoding:"utf8", timeout:10_000});
   assert.equal(text.status, 1, text.stderr);
   assert.match(text.stdout, /Buy \(buy\.feature:3:\d+\).*Shop\.buy as x.*condition\.contradiction/);
+  assert.match(text.stdout, /Buy \(buy\.feature:2:\d+\).*заблокирован.*SCENARIO_REPLAY_BLOCKED/);
 });
 
 test("CLI, ESM и общая проверка дают одинаковую оценку для выбранных видов мутаций", async () => {
