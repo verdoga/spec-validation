@@ -47,6 +47,7 @@ export function checkIteration(rule: Rule, context: Context) {
   const origins = new Map<string, Origin>(), cache = new Map<string, Schema | undefined>();
   const presenceCache = new Map<string, Schema | undefined>();
   const optionalCache = new Map<string, Schema | undefined>();
+  const optionalPresenceCache = new Map<string, Schema | undefined>();
   const projection = { types, properties, base, accepts, memberValue };
   let bad: string | undefined, work = 100000;
 
@@ -291,7 +292,7 @@ export function checkIteration(rule: Rule, context: Context) {
   function schema(path: string, selector = path, outcome?: string, presence = false, required = true,
       guards?: PathGuard[]) {
     const key = projectionKey(selector, outcome);
-    const entries = required ? (presence ? presenceCache : cache) : optionalCache;
+    const entries = presence ? (required ? presenceCache : optionalPresenceCache) : (required ? cache : optionalCache);
     if (!guards?.length && !entries.has(key)) entries.set(key, resolve(path, selector, outcome, presence, required));
     const result = guards?.length ? resolve(path, selector, outcome, presence, required, guards) : entries.get(key);
     if (!result && required) bad ??= path;
@@ -335,8 +336,13 @@ export function checkIteration(rule: Rule, context: Context) {
     const matches = (item: ExpressionInfo | undefined, type = expected) => compatible(item, type, depth + 1);
     if (value.sources) return [...value.sources].every(x => matches(x));
     if (value.unchecked) return true;
-    if (value.path) return !!schema(value.path, value.selector, value.outcome, false, !value.inactivePath, value.guards)
-      ?.ids?.every(id => accepts(expected, id));
+    if (value.path) {
+      // В недостижимой ветви проверяем тип объявленного необязательного
+      // поля по схеме на случай, когда поле присутствует.
+      const presence = !!value.inactivePath && value.kinds?.length === 0;
+      const source = schema(value.path, value.selector, value.outcome, presence, !value.inactivePath, value.guards);
+      return source ? !!source.ids?.every(id => accepts(expected, id)) : presence;
+    }
     if (expected === 'unknown') return true;
     if (value.constant !== undefined) return !mismatch(value.constant, expected);
     const def = types.get(expected);

@@ -240,11 +240,29 @@ test('отсутствующий источник не скрывает тип �
     @call(Sites.next, take, {forEach: typeof values, parameter: take::parameters.value})
     op run(values: string[]): void;
     @call(Sites.next, take, {forEach: typeof mapped, parameter: take::parameters.value})
-    op runMapped(values: string[]): void;
+    op runMapped(values: string[], other: string[], numbers: int32[], enabled: boolean,
+      optionalStrings?: string[], optionalNumbers?: int32[]): void;
   `);
   const { data } = analyzeSpec(ir);
   assert.ok(data.hasDirectedEdge('App.run::parameters.values', 'App.take::parameters.value'));
   assert.ok(data.hasDirectedEdge('App.runMapped::parameters.values', 'App.take::parameters.value'));
+
+  const mapped = (name: string) => ({ map: [path('arg.' + name), path('item')] });
+  const mappedRule = ir.rules.find(rule => rule.kind === 'call' && rule.owner === 'App.runMapped')!;
+  const checkMapped = (condition: unknown, other: string, code?: string) => {
+    const forEach = { if: [condition, mapped('values'), mapped(other)] };
+    const rule = { ...mappedRule, args: [...mappedRule.args.slice(0, 2), { ...mappedRule.args[2], forEach }] };
+    const { diagnostics } = analyzeSpec({ ...ir, rules: ir.rules.map(current => current === mappedRule ? rule : current) });
+    assert.deepEqual(diagnostics.map(issue => [issue.code, issue.rule]), code ? [[code, rule.id]] : []);
+  };
+  checkMapped(path('arg.enabled'), 'other');
+  checkMapped(path('arg.enabled'), 'context', 'call.collection');
+  checkMapped(path('arg.enabled'), 'numbers', 'call.element');
+  checkMapped(true, 'numbers', 'call.element');
+  checkMapped(true, 'optionalStrings');
+  checkMapped(true, 'optionalNumbers', 'call.element');
+  checkMapped(path('arg.enabled'), 'optionalStrings', 'call.collection');
+
   const invalid: Spec = {
     types: [
       { id: 'Envelope', kind: 'Model', properties: [{ name: 'detail', type: 'Detail' }] },
