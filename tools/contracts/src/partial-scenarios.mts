@@ -1,6 +1,7 @@
 import { measure } from './coverage.mjs';
 import { explicitType, fixtureType } from './fixture-values.mjs';
 import { runScenarios } from './gherkin.mjs';
+import { receiverRules } from './receiver.mjs';
 import { protocolOf } from './termination.mjs';
 import { typeIndex } from './trace-types.mjs';
 import type { Spec } from './model.mjs';
@@ -10,7 +11,7 @@ import type { PartialAnalysisSection } from './validation-report.mjs';
 
 function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf']) {
   const parameters = new Map(source.operations.map(op => [op.id, new Map(op.parameters.map(p => [p.name, p.type]))]));
-  const snapshots = new Map<string, string>(), scopes = new Map<string, string>();
+  const snapshots = new Map<string, string>(), scopes = new Map<string, string>(), receivers = receiverRules(source.rules);
   for (const rule of source.rules) {
     if (rule.kind === 'snapshot' && !snapshots.has(rule.owner)) snapshots.set(rule.owner, rule.args[0]);
     if (rule.kind === 'protocol' && rule.args[2]?.instances === true) scopes.set(rule.owner, rule.args[1]);
@@ -51,7 +52,9 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf']) 
       else if (step.action === 'snapshot') inspect(step.value, snapshots.get(calls.get(step.alias) ?? ''));
       else if (step.action === 'state') inspect(step.value, scopes.get(protocolOf(step.state)));
       else if (step.action === 'call') {
-        const signature = parameters.get(calls.get(step.alias)!);
+        const owner = calls.get(step.alias)!;
+        const signature = parameters.get(owner);
+        inspect(step.receiver?.value, receivers.get(owner)?.args[0]);
         for (const argument of step.parameters) inspect(argument.value, signature?.get(argument.name));
       }
     }

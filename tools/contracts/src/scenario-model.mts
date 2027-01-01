@@ -29,6 +29,7 @@ export interface CallStep extends Located {
   alias: string;
   op: string;
   parameters: Argument[];
+  receiver?: Observation;
   expected?: ExpectedResult;
   parent?: string;
   site?: string;
@@ -75,7 +76,7 @@ type ScenarioNode = Located & (
   | { kind: 'scenario'; name?: string; status: SimulationStatus }
   | { kind: 'given' | 'snapshot'; type: string }
   | { kind: 'invocation'; operation: string; outcome?: string; outcomeValue?: boolean; status: SimulationStatus;
-      callIndex?: number; returnAt?: number; outcomeOrder?: number }
+      callIndex?: number; returnAt?: number; outcomeOrder?: number; receiver?: FixtureValue }
   | { kind: 'state' | 'operation' }
   | ({ kind: 'timing'; time?: number } & TimingValue)
 );
@@ -114,6 +115,7 @@ export interface Trace extends Located {
   parent?: string;
   site?: string;
   arg: Record<string, unknown>;
+  receiver?: FixtureValue;
   type?: string;
   result?: unknown;
   old: Snapshot;
@@ -200,6 +202,7 @@ export interface Call extends TimingCall<CallStep> {
   outcomeOrder?: number;
   returns?: Map<string, { rules: string[]; count?: number }>;
   comparisons?: Map<string, Comparisons>;
+  receiver?: { value: FixtureValue; key: string; type: string };
   keys?: Map<string, string | undefined>;
   instances?: Map<string, number>;
   snapshot?: {

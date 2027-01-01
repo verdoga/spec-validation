@@ -5,9 +5,10 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { analyzeImpact, analyzeSpec, compileSpec, exploreBehavior, parseFeature,
+import { analyzeFeasibility, analyzeImpact, analyzeSpec, compileSpec, exploreBehavior, parseFeature,
   runScenarios, runValidation, simulate } from '../src/index.mjs';
 import { traceCalls } from '../src/trace.mjs';
+import { basicSampleCaps, inputs } from '../src/exploration-values.mjs';
 
 const root = fileURLToPath(new URL('../examples/counters/', import.meta.url));
 const entries = ['main.tsp'], features = ['meters.feature'];
@@ -124,6 +125,196 @@ test('продолжение готовой трассы в поиске воз�
   const path = reachability.protocols['App.P'].paths['App.P.Final'];
   assert.equal(path.steps.at(-1).operation, 'App.confirm');
   assert.equal(path.steps.at(-1).arguments.id, 'a');
+});
+
+const receiverModel = `
+  @minLength(1) scalar Id extends string;
+  @protocol(Phase.Draft, Id, {instances:true, terminal:[Phase.Done]})
+  enum Phase { Draft, Ready, Done }
+  model Data { version: int32; }
+
+  @receiver(Id) @snapshot(Data, Id)
+  @ensures(#{unchanged:"data"})
+  op getSnapshot(): Data;
+
+  @receiver(Id) @snapshot(Data, Id)
+  @transition(Phase.Draft, Phase.Ready, void)
+  @requires(#{inState:"App.Phase.Draft"})
+  @ensures(#{entered:"App.Phase.Ready"})
+  @ensures(#{changed:"data.version"})
+  op validate(): void;
+
+  @receiver(Id) @transition(Phase.Ready, Phase.Done, void)
+  op finish(): void;
+
+  @snapshot(Data, Id) @ensures(#{unchanged:"data"})
+  op legacyRead(id:Id): void;
+
+  model Shared { version: int32; }
+  @receiver(Id) @snapshot(Shared)
+  op updateShared(): void;
+`;
+
+const equalSnapshots = `Given an App.Id "receiver-A" as keyA
+    Given snapshot before a = {"version":0}
+    And snapshot before b = {"version":0}
+    When I call App.getSnapshot() on $keyA as a
+    Then a is App.Data = {"version":0}
+    And snapshot after a = {"version":0}
+    When I call App.getSnapshot() on "receiver-B" as b
+    Then b is App.Data = {"version":0}
+    And snapshot after b = {"version":0}`;
+
+const validateA = equalSnapshots + `
+    Given snapshot before checked = {"version":0}
+    When I call App.validate() on $keyA as checked
+    Then snapshot after checked = {"version":1}
+    And state App.Phase.Ready for $keyA
+    And state App.Phase.Draft for "receiver-B"`;
+
+test('получатель разделяет равные снимки, переходы и рёбра continues', async t => {
+  const ir = await model(t, receiverModel);
+  assert.deepEqual(ir.operations.find(op => op.id === 'App.validate').parameters, []);
+  const receiver = ir.rules.find(rule => rule.kind === 'receiver' && rule.owner === 'App.validate');
+  assert.deepEqual(receiver.args, ['App.Id']);
+  const analysis = analyzeSpec(ir);
+  assert.equal(analysis.behavior.getNodeAttribute('App.validate', 'receiverType'), 'App.Id');
+  assert.ok(ir.structural.edges('App.validate', 'App.Id').some(edge => ir.structural.getEdgeAttribute(edge, 'kind') === 'receiver'));
+
+  const readA = `Given snapshot before again = {"version":1}
+    When I call App.getSnapshot() on $keyA as again
+    Then again is App.Data = {"version":1}
+    And snapshot after again = {"version":1}`;
+  const both = validateA + `
+    Given snapshot before legacy = {"version":0}
+    When I call App.legacyRead(id="receiver-B") as legacy
+    Then snapshot after legacy = {"version":0}
+    ` + readA;
+  const accepted = replay(ir, both);
+  const { graph } = simulate(ir, accepted);
+  const edges = graph.export().edges;
+  const continues = edges.filter(edge => edge.attributes.kind === 'continues')
+    .map(({ source, target }) => [source.split('/').at(-1), target.split('/').at(-1)]);
+  assert.deepEqual(continues, [['a:new','checked:old'], ['b:new','legacy:old'], ['checked:new','again:old']]);
+  const trace = traceCalls(ir, accepted);
+  assert.deepEqual(trace.map(call => call.receiver), ['receiver-A','receiver-B','receiver-A',undefined,'receiver-A']);
+  assert.deepEqual(trace.map(call => call.old.App.Phase), ['Draft','Draft','Draft','Draft','Ready']);
+  assert.deepEqual(trace.map(call => call.new.App.Phase), ['Draft','Draft','Ready','Draft','Ready']);
+  assert.ok(edges.some(e => e.attributes.kind === 'receiverSource' && e.source.endsWith('/keyA') && e.target.endsWith('/again')));
+
+  replay(ir, both.replace('on $keyA as again', 'on "receiver-B" as again'), 'SNAPSHOT_MISMATCH');
+  replay(ir, both.replace('before again = {"version":1}', 'before again = {"version":0}'), 'SNAPSHOT_MISMATCH');
+  replay(ir, validateA + '\nWhen I call App.finish() on "receiver-B" as end\nThen end is void', 'TRANSITION_FORBIDDEN');
+  replay(ir, validateA + '\nWhen I call App.finish() on $keyA as end\nThen state App.Phase.Done for $keyA');
+  const reachability = exploreBehavior(ir, { scenarios: [accepted] }).reachability;
+  const path = reachability.protocols['App.Phase'].paths['App.Phase.Done'];
+  assert.equal(path.steps.at(-1).operation, 'App.finish');
+  assert.equal(path.steps.at(-1).receiver, 'receiver-A');
+  assert.deepEqual(path.steps.at(-1).arguments, {});
+});
+
+test('локальная выполнимость и поиск подставляют ключ получателя без наблюдений', async t => {
+  const ir = await model(t, `
+    scalar Id extends string;
+    @protocol(P.Off, Id, {instances:true, terminal:[P.Done]}) enum P {Off, On, Done}
+    @receiver(Id) @transition(P.Off, P.On, void) op start(): void;
+    @receiver(Id) @transition(P.On, P.Done, void) op finish(): void;
+  `);
+  const steps = exploreBehavior(ir).reachability.protocols['App.P'].paths['App.P.Done'].steps;
+  assert.deepEqual(steps.map(step => step.operation), ['App.start', 'App.finish']);
+  assert.ok(steps[0].receiver);
+  assert.equal(steps[0].receiver, steps[1].receiver);
+  assert.deepEqual(steps.map(step => step.arguments), [{}, {}]);
+
+  const modelWithSnapshot = await model(t, receiverModel);
+  const row = analyzeFeasibility(modelWithSnapshot).results.find(r => r.operation === 'App.validate');
+  assert.equal(row.status, 'possible', JSON.stringify(row));
+  assert.ok(row.witness.receiver);
+  assert.deepEqual(row.witness.arg, {});
+  assert.equal(row.witness.states['App.Phase'], 'App.Phase.Draft');
+  assert.equal(row.witness.afterStates['App.Phase'], 'App.Phase.Ready');
+});
+
+const receiverSearch = `
+  @protocol(P.Off, Id, {instances:true, terminal:[P.Discarded,P.Done]}) enum P { Off, On, Discarded, Done }
+  model Data { n:int32; }
+  @receiver(Id) @snapshot(Data, Id) @transition(P.Off, P.On, void) op start():void;
+  @receiver(Id) @transition(P.On, P.Discarded, void) op discard():void;
+  @receiver(Id) @transition(P.On, P.Done, void) op finish():void;
+`;
+
+test('поиск продолжает второй экземпляр с наблюдаемым строковым, точным и непрозрачным ключом', async t => {
+  for (const [scalar, values] of [
+    ['scalar Id extends string;', ['second-branch-A', 'second-branch-B']],
+    ['scalar Id extends uint64;', [{ $integer: '9007199254740993' }, { $integer: '9007199254740994' }]],
+    ['scalar Id;', [{ $opaque: 'fixture-opaque-A' }, { $opaque: 'fixture-opaque-B' }]],
+  ] as const) {
+    const ir = await model(t, scalar + receiverSearch);
+    const [keyA, keyB] = values.map(value => JSON.stringify(value));
+    const start = (key: string, alias: string) => `Given snapshot before ${alias} = {"n":0}
+      When I call App.start() on ${key} as ${alias}
+      Then snapshot after ${alias} = {"n":1}`;
+    const scenario = replay(ir, start(keyA, 'first') + `
+      When I call App.discard() on ${keyA} as discarded
+      Then state App.P.Discarded for ${keyA}
+      ` + start(keyB, 'second'));
+    const path = exploreBehavior(ir, { scenarios: [scenario] }).reachability.protocols['App.P'].paths['App.P.Done'];
+    assert.ok(path, scalar);
+    assert.equal(path.steps.at(-1).operation, 'App.finish');
+    assert.deepEqual(JSON.parse(JSON.stringify(path.steps.at(-1).receiver)), values[1]);
+  }
+});
+
+test('усечение пула наблюдаемых ключей отражается на действии продолжения', async t => {
+  const ir = await model(t, 'scalar Id extends string;' + receiverSearch);
+  const op = ir.operations.find(op => op.id === 'App.finish');
+  const observations = new Map([['App.start', Array.from({ length: basicSampleCaps.values + 1 },
+    (_, i) => ({ arg: {}, result: undefined, receiver: 'fixture-' + i }))]]);
+  const sampleLimits = [];
+  const sample = inputs(ir, undefined, false, new Set(), observations, sampleLimits)(op);
+  assert.ok(sample.receivers.includes('fixture-' + (basicSampleCaps.values - 1)));
+  assert.equal(sample.receivers.length, basicSampleCaps.values);
+  assert.ok(sampleLimits.some(row => row.operation === 'App.finish' && row.path === 'receiver' &&
+    row.limit === 'values' && row.reason === 'scope'));
+});
+
+test('вызов требует типизированный ключ, а снимок без области остаётся общим', async t => {
+  const ir = await model(t, receiverModel);
+  replay(ir, equalSnapshots.replace(' on $keyA', ''), 'RECEIVER_REQUIRED');
+  replay(ir, equalSnapshots.replace('on $keyA', 'on 1'), 'TYPE_MISMATCH');
+  replay(ir, equalSnapshots.replace('on $keyA', 'on ""'), 'TYPE_MISMATCH');
+  assert.deepEqual(parse(equalSnapshots.replace('$keyA as a', '$absent as a')).diagnostics.map(d => d.code), ['UNKNOWN_ALIAS']);
+  const shared = `Given snapshot before a = {"version":0}
+    When I call App.updateShared() on "A" as a
+    Then snapshot after a = {"version":1}
+    Given snapshot before b = {"version":1}
+    When I call App.updateShared() on "B" as b
+    Then snapshot after b = {"version":2}`;
+  replay(ir, shared);
+  replay(ir, shared.replace('before b = {"version":1}', 'before b = {"version":0}'), 'SNAPSHOT_MISMATCH');
+  replay(ir, 'When I call App.legacyRead(id="A") on "B" as read\nThen read is void', 'UNRELATED_RECEIVER');
+  const plain = await model(t, '@receiver(string) @ensures(#{literal:true}) op run():void;');
+  const quoted = 'When I call App.run() on "A) as prefix" as real\nThen real is void';
+  replay(plain, quoted);
+  replay(plain, quoted.replace('"A) as prefix"', '""'), 'CONDITION_UNKNOWN');
+});
+
+test('статически проверяются дубликат получателя и несовпадающий тип ключа', async t => {
+  const ir = await model(t, `
+    scalar Id extends string;
+    scalar Other extends string;
+    @protocol(P.Open, Id, {instances:true, terminal:[P.Done]}) enum P { Open, Done }
+    model Data { version:int32; }
+    @receiver(Id) @receiver(Other) op duplicate():void;
+    @receiver(Other) @snapshot(Data, Id) op snapshotOnly():void;
+    @receiver(Other) @transition(P.Open, P.Done, void) op transitionOnly():void;
+    @receiver(Other) @requires(#{inState:"App.P.Open"}) op read():void;
+  `, false);
+  const errors = analyzeSpec(ir).diagnostics.filter(d => d.severity === 'error');
+  for (const [owner, code] of [['duplicate','receiver.duplicate'], ['snapshotOnly','snapshot.scope'],
+    ['transitionOnly','protocol.scope'], ['read','protocol.scope']]) {
+    assert.ok(errors.some(d => d.owner === 'App.' + owner && d.code === code), JSON.stringify(errors));
+  }
 });
 
 test('проверяем типы, инварианты, непрерывность и атомарность до зачёта результата', async () => {

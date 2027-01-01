@@ -57,6 +57,21 @@ test("Кеш сохраняет IR и упорядоченные мультиг�
   }
 });
 
+test("Кеш сохраняет тип получателя вне сигнатуры операции", async t => {
+  const opts = await project(t, `import "@spec-validation/contracts";
+using Spec;
+scalar Slot extends string;
+@receiver(Slot) op read(): void;
+`);
+  const prepared = await compile(opts);
+  await writePrepared(opts.file, prepared);
+  const loaded = await readPrepared(opts.file, opts);
+  assert.ok("analysis" in loaded);
+  assert.equal(loaded.analysis.behavior.getNodeAttribute("read", "receiverType"), "Slot");
+  assert.deepEqual(loaded.ir.operations.find(op => op.id === "read").parameters, []);
+  assert.deepEqual(loaded.ir.rules.find(rule => rule.owner === "read" && rule.kind === "receiver").args, ["Slot"]);
+});
+
 test("Кеш компиляции восстанавливает полный структурный граф для нового анализа", async t => {
   const {root, file} = await project(t, "model Item {value: string;} op load(): Item;");
   const ir = await compileSpec({root, entries, prepare:file});

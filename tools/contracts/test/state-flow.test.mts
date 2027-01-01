@@ -68,6 +68,80 @@ test('сохранение и закрытие с дочерними шагам�
   assert.equal(audit.transfers.linked, 2);
 });
 
+const receiverFlow = `import "@spec-validation/contracts";
+using Spec;
+namespace Box;
+scalar Id extends string;
+model Item { value:int32; }
+model Contents { pending?:Item; }
+
+@receiver(Id) @snapshot(Contents, Id)
+@stateFlow(#{ mode:"store", state:"new.data.pending", value:"result", key:#["receiver"] })
+op save():Item;
+
+@receiver(Id) @snapshot(Contents, Id)
+@stateFlow(#{ mode:"close", state:"old.data.pending", value:"arg.item", key:#["receiver"] })
+op finish(item:Item):void;
+`;
+
+const saveOn = (alias: string, key: string) => `Given snapshot before ${alias} = {}
+When I call Box.save() on "${key}" as ${alias}
+Then ${alias} is Box.Item = {"value":3}
+And snapshot after ${alias} = {"pending":{"value":3}}`;
+const finishOn = (alias: string, key: string, from: string, argument = '') =>
+  `Given snapshot before ${alias} = {"pending":{"value":3}}
+When I call Box.finish(${argument}item=$${from}) on "${key}" as ${alias}
+Then ${alias} is void
+And snapshot after ${alias} = {}`;
+
+test('передача через снимок связывает одинаковые данные по ключу получателя и происхождению', async t => {
+  const ir = await compile(t, receiverFlow);
+  const analysis = analyzeSpec(ir);
+  assert.deepEqual(analysis.diagnostics, []);
+  const keys = analysis.data.filterEdges((_, attr) => attr.kind === 'stateFlowKey');
+  assert.deepEqual(keys.map(edge => analysis.data.source(edge)).sort(), ['Box.finish::receiver', 'Box.save::receiver']);
+  assert.equal(analysis.data.getNodeAttribute('Box.finish::receiver', 'type'), 'Box.Id');
+
+  const saves = saveOn('first', 'A') + '\n' + saveOn('second', 'B') + '\n';
+  const closeB = finishOn('closeB', 'B', 'second');
+  const scenario = saves + finishOn('closeA', 'A', 'first') + '\n' + closeB;
+  const { graph, scenario: confirmed } = replay(ir, scenario);
+  const carry = graph.export().edges.filter(edge => edge.attributes.kind === 'stateFlowCarry');
+  assert.deepEqual(carry.map(edge => [edge.source.split('/').at(-1), edge.target.split('/').at(-1)]),
+    [['first:new', 'closeA:old'], ['second:new', 'closeB:old']]);
+  assert.equal(analyzeDataFlow(ir, { graph, scenarios: [confirmed] }).transfers.linked, 2);
+  const changed = graph.copy();
+  changed.setNodeAttribute(confirmed.id + '/closeA', 'receiver', 'B');
+  assert.equal(analyzeDataFlow(ir, { graph: changed, scenarios: [confirmed] }).transfers.linked, 1);
+  replay(ir, saves + finishOn('closeA', 'A', 'second'), ['STATE_FLOW_ORIGIN']);
+  replay(ir, saves + finishOn('closeA', 'B', 'first'), ['STATE_FLOW_ORIGIN']);
+});
+
+test('однотипный аргумент не подменяет объявленного получателя снимка', async t => {
+  const source = receiverFlow.replace('value:"arg.item", key:#["receiver"]', 'value:"arg.item", key:#["arg.id"]')
+    .replace('finish(item:Item)', 'finish(id:Id, item:Item)');
+  const ir = await compile(t, source);
+  const diagnostic = analyzeSpec(ir).diagnostics.find(d => d.code === 'stateFlow.key');
+  assert.equal(diagnostic?.owner, 'Box.finish');
+  assert.match(diagnostic.message, /receiver/);
+  replay(ir, saveOn('first', 'A') + '\n' + finishOn('close', 'B', 'first', 'id="A", '), ['CONDITION_UNKNOWN'], 'unknown');
+});
+
+test('перестановка однотипных компонентов не закрывает передачу на другом экземпляре', async t => {
+  const source = receiverFlow.replace('value:"result", key:#["receiver"]', 'value:"result", key:#["receiver", "arg.other"]')
+    .replace('value:"arg.item", key:#["receiver"]', 'value:"arg.item", key:#["arg.other", "receiver"]')
+    .replace('save()', 'save(other:Id)').replace('finish(item:', 'finish(other:Id, item:');
+  const ir = await compile(t, source);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const save = (alias: string, key: string, other: string) =>
+    saveOn(alias, key).replace('save()', 'save(other="' + other + '")');
+
+  replay(ir, save('first', 'A', 'A') + '\n' + finishOn('close', 'A', 'first', 'other="A", '));
+  const saves = save('first', 'A', 'B') + '\n' + save('second', 'B', 'A') + '\n';
+  const wrong = replay(ir, saves + finishOn('close', 'B', 'first', 'other="A", '), ['STATE_FLOW_ORIGIN']);
+  assert.equal(wrong.diagnostics[0].rule, ir.rules.find(r => r.owner === 'Box.finish' && r.kind === 'stateFlow').id);
+});
+
 test('аудит сверяет сохранение, единственное закрытие и все ссылки с повтором сценария', async () => {
   const ir = await compileSpec({ root, entries });
   const scenarios = await runScenarios(ir, { root, features });

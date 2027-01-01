@@ -19,6 +19,7 @@ import { checkStateFlows } from './state-flow-analysis.mjs';
 import { argumentDestinations, checkParentFlow, destinationTypes, dynamicReturnIndex, parentFlow, returnDestinations } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
 import { behavioralRule } from './formalization.mjs';
+import { receiverRules } from './receiver.mjs';
 import { acceptsOutcome } from './call-outcomes.mjs';
 import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import { planFocus, type AnalysisFocus, type FocusReport } from './analysis-focus.mjs';
@@ -252,7 +253,7 @@ export function analyzeSpec(ir: Spec, input?: AnalysisFocus): Analysis {
 function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): Analysis {
   progressGroup('подготовка статического анализа')?.(0);
   const rulesToCheck = focus?.rules ?? ir.rules;
-  const ruleSignature = ruleSignatures();
+  const ruleSignature = ruleSignatures(), receivers = receiverRules(rulesToCheck);
   const behavior = contractGraph(), data = contractGraph();
   const snapshots = new Map<string, Rule>(), snapshotScopes = new Map<string, string | undefined>();
   const diagnostics: Diagnostic[] = [], protocols = new Map<string, Protocol>();
@@ -287,11 +288,12 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       return true;
     });
   }
-  function checkScope(r: Rule, type: string, code: string) {
-    const inputs = ops.get(r.owner)?.parameters.filter(p => p.type === type) ?? [];
-    if (inputs.length !== 1 || inputs[0].optional) {
-      report(r, code, 'Нужен один обязательный параметр типа ' + type);
-    }
+  function checkScope(r: Rule, type: string, code: string, owner = r.owner, defer = report) {
+    if (typeof type === 'string' && receivers.get(owner)?.args[0] === type) return true;
+    const inputs = ops.get(owner)?.parameters.filter(p => p.type === type) ?? [];
+    if (inputs.length === 1 && !inputs[0].optional) return true;
+    defer(r, code, 'Нужен получатель или один обязательный параметр типа ' + type);
+    return false;
   }
   const put = (g: MultiDirectedGraph, id: string, kind: string, attrs: Attributes = {}) =>
     g.mergeNode(id, { kind, ...attrs });
@@ -427,6 +429,15 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       continue;
     }
     if (!ops.has(owner)) unknownOwner(r, 'Неизвестная операция');
+    if (kind === 'receiver') {
+      if (receivers.get(owner) !== r) report(r, 'receiver.duplicate', 'Допустим один получатель операции');
+      if (args.length !== 1 || !index.scalar(a)) {
+        report(r, 'receiver.type', 'Нужен скалярный тип ключа получателя');
+      } else if (ops.has(owner) && receivers.get(owner) === r) {
+        for (const graph of [behavior, data]) graph.setNodeAttribute(owner, 'receiverType', a);
+      }
+      continue;
+    }
     if (kind === 'snapshot') {
       if (snapshots.has(owner)) report(r, 'snapshot.duplicate', 'Допустим один снимок операции');
       snapshots.set(owner, r);
@@ -494,6 +505,16 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
 
   function inspectCondition(r: Rule, expr: unknown, policy = false) {
     const events = new Set<string>(), pathOwners = new Map<string, Set<string>>();
+    const checkedScopes = new Map<string, Set<string>>();
+    function requireStateKey(owner: string, name: string, defer: ReportRule) {
+      const definition = protocols.get(name)?.rule;
+      if (!receivers.has(owner) || definition?.args[2]?.instances !== true) return;
+      if (!checkedScopes.has(owner)) checkedScopes.set(owner, new Set());
+      const checked = checkedScopes.get(owner)!;
+      if (checked.has(name)) return;
+      checked.add(name);
+      checkScope(r, definition.args[1], 'protocol.scope', owner, defer);
+    }
     const pending: Parameters<ReportRule>[] = [];
     const defer: ReportRule = (...args) => { pending.push(args); };
     const options: ExpressionOptions = useInspectionSchema({
@@ -504,10 +525,19 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
         if (mode === undefined) {
           if (!pathOwners.has(path)) pathOwners.set(path, new Set());
           pathOwners.get(path)!.add(event);
+          const [root, ...parts] = (selector ?? path).split('.');
+          if (root === 'state' || root === 'old' || root === 'new') {
+            requireStateKey(event, parts.join('.'), defer);
+          }
         }
         return checkPath(r, path, mode, selector, outcome, guards, event, expressionPath, defer);
       },
-      validState: name => protocols.get(parent(name))?.graph.hasNode(name),
+      validState(name, event, temporal) {
+        const protocol = parent(name);
+        const valid = protocols.get(protocol)?.graph.hasNode(name);
+        if (valid && (event || !temporal)) requireStateKey(event ?? r.owner, protocol, defer);
+        return valid;
+      },
       validEvent(name) {
         if (!ops.has(name)) return false;
         events.add(name);
@@ -651,7 +681,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   for (const r of rulesToCheck) {
     rulesProgress?.(rulesProcessed++, ops.has(r.owner) ? r.owner : undefined, r.subject?.name, r.id);
     const { owner, kind, args } = r, [a, b, c, d] = args;
-    if (kind === 'protocol' || kind === 'snapshot' || kind === 'recoveryPlan') continue;
+    if (kind === 'protocol' || kind === 'snapshot' || kind === 'receiver' || kind === 'recoveryPlan') continue;
     if (kind === 'outcome') {
       const declaration = outcomePolicy(r);
       if (!declaration) {
@@ -735,9 +765,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
       }
       if (protocol.rule.args[2]?.instances) {
         const scope = protocol.rule.args[1];
-        checkScope(r, scope, 'protocol.scope');
+        if (!checkScope(r, scope, 'protocol.scope')) valid = false;
         if (snapshots.has(owner) && snapshots.get(owner)!.args[1] !== scope) {
           report(r, 'snapshot.scope', 'Ключ снимка должен совпадать с ключом ' + parent(a));
+          valid = false;
         }
       }
       if (protocol.terminal.has(a)) report(r, 'transition.terminal', 'Переход из конечного состояния ' + a);
@@ -861,7 +892,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   if (stateRules.length) {
     const invalidRules = new Set(diagnostics.filter(d => d.severity === 'error').map(d => d.rule));
     checkStateFlows(stateRules.filter(rule => !invalidRules.has(rule.id)), {
-      index, ops, snapshots, call: (owner, site) => calls.get(key(owner, site)), report,
+      index, ops, snapshots, receivers, call: (owner, site) => calls.get(key(owner, site)), report,
       link({ rule, flow, slot, snapshot, access, target }) {
         const owner = rule.owner, store = flow.mode === 'store';
         const kind = store ? 'stateFlowStore' : 'stateFlowClose';
@@ -878,7 +909,8 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
         connect(data, store ? slot : snapshot.id, 'stateFlowSnapshot', store ? snapshot.id : slot, rule, { state: flow.state });
         for (const path of flow.key) {
           const source = owner + '::' + path;
-          put(data, source, 'Path', { path, source: rule.source });
+          const type = path === 'receiver' ? receivers.get(owner)?.args[0] : undefined;
+          put(data, source, 'Path', { path, source: rule.source, ...(type && { type }) });
           connect(data, source, 'stateFlowKey', slot, rule);
         }
       },

@@ -6,6 +6,8 @@ namespace Spec;
 
 /** Связь между конечным множеством состояний и начальной позицией протокола. */
 extern dec protocol(target: Enum, initial: EnumMember, scope?: Scalar, rule?: Model);
+/** Идентификатор получателя вызова, передаваемый отдельно от аргументов. */
+extern dec receiver(target: Operation, scope: Scalar);
 /** Наблюдаемые данные до и после операции, при необходимости на отдельный ключ. */
 extern dec snapshot(target: Operation, data: Model, scope?: Scalar);
 /** Конечная модель сбоя между записями и фиксацией, отката и восстановления. */

@@ -87,7 +87,7 @@ const limitSettings = {
 export type FeasibilityLimitCode = keyof typeof limitSettings;
 export type FeasibilityLimitPhase = 'prepare' | 'outcome' | 'postcondition-proof' | 'outcome-proof' | 'state-proof' |
   'state' | 'sample-hints' | 'sample-arguments' | 'sample-result' | 'sample-snapshot-before' | 'sample-snapshot-after' |
-  'search' | 'transfer' | 'argument' | 'result' | 'snapshot-before' | 'snapshot-after' | 'before' | 'guard' | 'after' | 'obligation';
+  'search' | 'transfer' | 'argument' | 'receiver' | 'result' | 'snapshot-before' | 'snapshot-after' | 'before' | 'guard' | 'after' | 'obligation';
 export type FeasibilityLimit = { code: FeasibilityLimitCode; phase: FeasibilityLimitPhase };
 export type ReportLimit = (code: FeasibilityLimitCode, phase: FeasibilityLimitPhase, observationThreshold?: number) => void;
 export type FeasibilityDiagnosisCategory = 'resource-limit' | 'incomplete-context' | 'invalid-contract' |

@@ -384,7 +384,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       if (!validPath(value) || !value.includes('.')) return invalid();
       if (options.validState) {
         observeSchema?.();
-        if (!options.validState(value)) return fail('Неизвестное состояние ' + value, 'condition.path');
+        if (!options.validState(value, scope.event, scope.position !== undefined)) return fail('Неизвестное состояние ' + value, 'condition.path');
       }
       if (!scope.inactive) collectPath('state.' + value.slice(0, value.lastIndexOf('.')));
       return fresh({ type: 'boolean' });

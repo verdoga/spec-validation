@@ -7,7 +7,7 @@ export interface FeasibilityRule {
 }
 
 export interface FeasibilityConditionObservation {
-  phase: 'prepare' | 'state' | 'argument' | 'result' | 'snapshot-before' | 'snapshot-after' |
+  phase: 'prepare' | 'state' | 'argument' | 'receiver' | 'result' | 'snapshot-before' | 'snapshot-after' |
     'before' | 'guard' | 'after' | 'obligation';
   verdict: 'false' | 'unknown' | 'invalid' | 'overlapping-guards' | 'missing-transition' |
     'scope-unavailable' | 'obligation-required' | 'snapshot-changed';
@@ -34,6 +34,7 @@ export interface FeasibilityState {
 
 export interface FeasibilityWitness {
   arg: Record<string, unknown>;
+  receiver?: unknown;
   result: { type: string; value?: unknown };
   states?: Record<string, string>;
   afterStates?: Record<string, string>;

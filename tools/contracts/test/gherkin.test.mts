@@ -43,6 +43,23 @@ test('русский словарь, кириллица и вложенная с
   assert.equal(parsed.scenarios[0].steps[1].expected.type, '"на руках"');
 });
 
+test('получатель и ссылка во вложенном аргументе дочернего вызова разбираются вместе', () => {
+  const input = `# language: ru
+Функция: Запись
+  Сценарий: Дочерний вызов
+    Дано значение string "ключ" как key
+    Когда вызываю Parent.run(name="text) как alias") как parent
+    И вызываю Child.run(packet={"name":$parent::arg.name}) для $key как child на parent.Site.save
+    Тогда child имеет тип void`;
+  const { scenarios, diagnostics } = parseFeature(input);
+  assert.deepEqual(diagnostics, []);
+  const step = scenarios[0].steps[2];
+  assert.equal(step.action, 'call');
+  assert.equal(step.parent, 'parent');
+  assert.deepEqual(step.receiver, { ref: 'key' });
+  assert.deepEqual(step.parameters[0].bindings, [{ targetField: 'name', ref: 'parent::arg.name' }]);
+});
+
 test('неожиданный конец файла не добавляет отсутствующий в Gherkin столбец', () => {
   const { diagnostics } = parseFeature('Feature: X\n@foo\n');
   assert.equal(diagnostics[0].code, 'GHERKIN_PARSE');

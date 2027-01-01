@@ -38,7 +38,7 @@ type Plan = Omit<Target, 'protocols'> & {
 type Invalid = { reason: 'invalid-model' | 'invalid-condition' | 'limit'; rules?: Rule[]; expressionPath?: string };
 type Proof = ReturnType<typeof checkOutcomeConditions>;
 
-const kinds = new Set(['requires', 'ensures', 'invariant', 'transition', 'outcome', 'snapshot', ...contextRules]);
+const kinds = new Set(['requires', 'ensures', 'invariant', 'transition', 'outcome', 'snapshot', 'receiver', ...contextRules]);
 const { rules: maxRules, parameters: maxParameters, states: maxStateCases, protocols: maxProtocols,
   outcomes: maxResultsPerOperation } = feasibilityCaps;
 const feasibilityRule = (rule: Rule) => !rule.subject &&
@@ -83,7 +83,7 @@ function stronger(current: FeasibilityReason, next: FeasibilityReason) {
 }
 
 function prepare(operation: Operation, rules: Rule[], catalog: Map<string, ProtocolDeclaration>, namespaces: Set<string>,
-    outcomes: Set<string>, spend: Spend, reportLimit: ReportLimit): Plan | Invalid {
+    outcomes: Set<string>, spend: Spend, reportLimit: ReportLimit, index: ReturnType<typeof typeIndex>): Plan | Invalid {
   if (rules.length > maxRules) reportLimit('operation-rules', 'prepare');
   if (operation.parameters.length > maxParameters) reportLimit('operation-parameters', 'prepare');
   if (!supportedSize(operation, rules) || !spend(setupWork(operation, rules))) {
@@ -102,6 +102,11 @@ function prepare(operation: Operation, rules: Rule[], catalog: Map<string, Proto
 
   for (const rule of rules) {
     const { kind, args } = rule;
+    if (kind === 'receiver') {
+      if (plan.receiver || !index.scalar(args[0])) return { reason: 'invalid-model', rules: [rule] };
+      plan.receiver = rule;
+      continue;
+    }
     if (kind === 'snapshot') {
       if (plan.snapshot || typeof args[0] !== 'string') return { reason: 'invalid-model', rules: [rule] };
       plan.snapshot = rule;
@@ -331,7 +336,7 @@ export function analyzeFeasibility(ir: Spec): FeasibilityReport {
     };
     const preparation = feasibilityDiagnosis();
     const plan = prepare(operation, owned.get(operation.id) ?? [], catalog, namespaces, outcomes,
-      amount => spend(preparation.limit, 'prepare', amount), preparation.limit);
+      amount => spend(preparation.limit, 'prepare', amount), preparation.limit, index);
     let samples: ReturnType<typeof feasibilitySamples> | undefined;
     let sampledResults: Map<string, unknown[]> | undefined;
     const fields = new Map(operation.parameters.map(p => [p.name, p.type]));
@@ -437,7 +442,7 @@ export function analyzeFeasibility(ir: Spec): FeasibilityReport {
       else if (haveStates && seek(16)) {
         if (!samples) {
           samples = feasibilitySamples(operation, ir.types, index, plan.sampleRules,
-            [...outcomes].slice(0, maxResultsPerOperation), plan.snapshot, fixtures);
+            [...outcomes].slice(0, maxResultsPerOperation), plan.snapshot, fixtures, plan.receiver);
           sampledResults = new Map();
           for (const sample of samples.outcomes) {
             if (sample.value === undefined && sample.type !== 'void') continue;

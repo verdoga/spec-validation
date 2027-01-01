@@ -1,3 +1,4 @@
+import { receiverKey } from './receiver.mjs';
 import { prepareCondition, type ConditionEvaluation } from './expression-run.mjs';
 import { budget, primitive, read, record, unknown } from './expression-values.mjs';
 import { fixtureType } from './fixture-values.mjs';
@@ -38,6 +39,7 @@ export interface Target {
   after: Rule[];
   additional: Rule[];
   snapshot?: Rule;
+  receiver?: Rule;
 }
 
 export const references = (rules: Iterable<Rule>) => [...new Set(rules)].map(({ id, source }) => ({ id, source }));
@@ -225,7 +227,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     index: TypeIndex, checkValue: ReturnType<typeof valueChecker>, spend: Spend,
     reportReason: (reason: FeasibilityReason) => void, observe: ObserveCondition,
     diagnosis: ReturnType<typeof feasibilityDiagnosis>): FeasibilityWitness | undefined {
-  const { protocols, conditions, before, after, snapshot, additional } = target;
+  const { protocols, conditions, before, after, snapshot, receiver, additional } = target;
   if (protocols.some(p => !p.members.length)) return;
   const attemptLimit = caps.attempts;
   const states = [...combinations(choices, attemptLimit + 1)];
@@ -242,6 +244,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     diagnosis.limit(code === 'work' ? 'context-value-work' : code, phase));
   const scope = (type: unknown, arg: Record<string, unknown>, required: boolean, phase: Phase) => {
     if (typeof type !== 'string') return !required;
+    if (required && receiver?.args[0] === type) return true;
     const fields = operation.parameters.filter(p => p.type === type && Object.hasOwn(arg, p.name));
     if (fields.length > 1) return false;
     if (!required) return true;
@@ -295,6 +298,17 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
     return answer;
   }
 
+  if (receiver) {
+    if (samples.receiver === undefined) { reportReason('no-values'); return; }
+    const match = acceptValue(checkValue(samples.receiver, receiver.args[0], 'receiver'), 'receiver');
+    if (!match) return;
+    const meter = contextBudget('receiver');
+    if (receiverKey(match.value, meter) === unknown) {
+      reportReason('condition-unknown');
+      if (meter.exhausted()) diagnosis.limit('context-value-work', 'receiver');
+      return;
+    }
+  }
   const old = snapshot ? samples.old : [undefined], next = snapshot ? samples.new : [undefined];
   const variants = samples.transfers.length ? [true, false] : [false];
   const dims = [states, samples.args, results, old, next, variants] as readonly (readonly unknown[])[];
@@ -448,6 +462,7 @@ export function findWitness(operation: Operation, outcome: string, target: Targe
 
     return {
       arg: rawArg as Record<string, unknown>, result: { type: outcome, ...(outcome !== 'void' && { value: rawResult }) },
+      ...(receiver && { receiver: samples.receiver }),
       ...(protocols.length && { states: initial, afterStates: following }),
       ...(selected.length && { guards: references(selected) }),
       ...(snapshot && { snapshot: { type: snapshot.args[0], old: rawOld, new: rawNew } }),

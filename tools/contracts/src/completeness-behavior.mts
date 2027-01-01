@@ -68,7 +68,8 @@ export function behaviorCompleteness(ir: Spec, diagnostics: readonly Diagnostic[
   for (const d of diagnostics) {
     if (!d.rule || d.severity !== 'error') continue;
     if (d.code === 'condition.contradiction') conflicts.add(d.rule);
-    else if (d.code.startsWith('condition.') || d.code.startsWith('flow.') || d.code.startsWith('outcome.') || d.code === 'call.callee') {
+    else if (d.code.startsWith('condition.') || d.code.startsWith('flow.') || d.code.startsWith('outcome.') ||
+        d.code === 'call.callee' || d.code === 'protocol.scope' || d.code === 'snapshot.scope' || d.code.startsWith('receiver.')) {
       if (!invalid.has(d.rule)) invalid.set(d.rule, d);
     }
   }

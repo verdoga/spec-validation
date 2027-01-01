@@ -107,7 +107,7 @@ export interface ExpressionOptions {
   resolvePresence?: ResolvePath;
   initialPresence?: readonly PresencePath[];
   additionalPresence?(test: unknown, yes: boolean): PresencePath[];
-  validState?(name: string): boolean | undefined;
+  validState?(name: string, event?: string, temporal?: boolean): boolean | undefined;
   validEvent?(name: string): boolean;
   validType?(name: string): boolean;
   refineFilter?(item: ExpressionInfo, variable: string, predicate: unknown, fail: ExpressionFailure): ExpressionInfo;

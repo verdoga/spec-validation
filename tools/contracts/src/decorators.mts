@@ -5,7 +5,7 @@ import type { DecoratorApplication, DecoratorArgument, DecoratorContext, Type } 
 export const ruleKey = Symbol.for("@spec-validation/contracts/rules/v1");
 
 const names = [
-  "snapshot", "stateFlow", "recoveryPlan",
+  "snapshot", "receiver", "stateFlow", "recoveryPlan",
   "protocol", "transition", "outcome", "call", "flow", "derive", "inputFlow", "returnFlow",
   "requires", "ensures", "invariant", "formalizationException",
   "reads", "writes", "creates", "consumes", "invalidates",

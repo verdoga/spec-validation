@@ -490,6 +490,7 @@ async function restoreRules(next: ReadRow, sourceCount: number, conditionRules: 
     const value = unpack(item, compact ? 2 : 0);
     const {args, conditionSource} = value;
     requireValid(string(value.id) && string(value.kind) && string(value.owner) && Array.isArray(args) &&
+      (value.kind !== "receiver" || args.length === 1 && string(args[0]) && value.subject === undefined) &&
       (conditionSource === undefined || object(conditionSource) && count(conditionSource.root) &&
         conditionSource.root < sourceCount && (conditionSource.member === undefined || string(conditionSource.member))));
     const rule = value as unknown as Rule;

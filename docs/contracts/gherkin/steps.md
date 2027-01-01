@@ -12,6 +12,11 @@
   `When I call Health.ping() as reply`. Для нескольких используйте
   `When I call Stock.reserve(id=$sku, count=2) as reservation`.
   Аргументы передаются по имени, порядок произвольный, повторы запрещены.
+  Для [`@receiver(KeyType)`](../decorators/protocol.md#получатель-операции)
+  укажите получателя между скобками и псевдонимом. Например,
+  `When I call Document.validate() on "A" as check` или
+  `Когда вызываю Document.validate() для $documentId как check`.
+  `on` принимает JSON или ссылку на ранее заданное значение того же типа.
 - `V` — JSON или ссылка на уже объявленное значение. В `label=$ticket`
   передаётся результат целиком, в `id=$ticket.id` его свойство. Допустима
   вложенная цепочка `$ticket.owner.id` и [ссылка на элемент](fixtures.md)

@@ -39,10 +39,18 @@ export function stateFlowTypes(index: TypeIndex) {
     if (values?.length && values.every(type => index.known(type) &&
         !['unknown', 'void', 'never'].includes(type.replace(/^TypeSpec\./, '')))) return values;
   }
-  function keyTypes({ key }: StateFlow, operation: Operation, snapshot: Rule) {
+  function keyTypes({ key }: StateFlow, operation: Operation, snapshot: Rule, receiverType?: string) {
     const [model, scope] = snapshot.args;
+    if (scope && receiverType === scope && !key.includes('receiver')) {
+      return { error: 'Ключ должен включать receiver типа ' + scope };
+    }
     const signature: string[][] = [];
     for (const path of key) {
+      if (path === 'receiver') {
+        if (!index.scalar(receiverType)) return { error: 'Для ключа receiver нужен @receiver со скалярным типом' };
+        signature.push([receiverType]);
+        continue;
+      }
       const [root, name, ...fields] = path.split('.');
       const type = root === 'arg' ? operation.parameters.find(p => p.name === name)?.type :
         (root === 'old' || root === 'new') && name === 'data' && fields.length ? model : undefined;
@@ -53,7 +61,8 @@ export function stateFlowTypes(index: TypeIndex) {
       }
       signature.push([...new Set(types)].sort());
     }
-    if (scope && !operation.parameters.some(p => !p.optional && p.type === scope && key.includes('arg.' + p.name))) {
+    if (scope && receiverType !== scope &&
+        !operation.parameters.some(p => !p.optional && p.type === scope && key.includes('arg.' + p.name))) {
       return { error: 'Ключ должен включать аргумент области снимка типа ' + scope };
     }
     return { signature };

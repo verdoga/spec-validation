@@ -263,6 +263,7 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     const { id, owner, kind, args: [a, b, c, d, e] } = rule, node = rules.get(id)!;
     const subject = ruleOwner.get(rule)!;
     if (kind === 'protocol') typeLink(node, b);
+    if (kind === 'receiver') typeLink(node, a);
     if (kind === 'transition' || kind === 'outcome') {
       function transition(state: unknown) {
         if (typeof state !== 'string') return;

@@ -62,7 +62,9 @@ export function focusDependencies(ir: Spec, { operations, byOwner, picked, scope
     for (const row of rows ?? []) checked.add(row);
   }
   function showOperation(id: string) {
-    if (operations.has(id)) visible.add(id);
+    if (!operations.has(id) || visible.has(id)) return;
+    visible.add(id);
+    add(local(id, 'receiver'));
   }
   function useProtocol(name: string) {
     if (!protocolNames.has(name) || protocols.has(name)) return;
@@ -324,7 +326,9 @@ export function focusDependencies(ir: Spec, { operations, byOwner, picked, scope
       const model = row.args[0];
       if (!visitedModels.has(model)) {
         visitedModels.add(model);
-        add(modelSnapshots.get(model));
+        const siblings = modelSnapshots.get(model);
+        add(siblings);
+        for (const sibling of siblings ?? []) add(local(sibling.owner, 'receiver'));
       }
     }
     if (!checkedData) {

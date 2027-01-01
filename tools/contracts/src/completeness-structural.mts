@@ -10,7 +10,9 @@ export function structuralCompleteness(ir: Spec, gaps: CompletenessGap[]) {
     for (const param of op.parameters) reached.add(param.type);
     for (const type of op.returns) reached.add(type);
   }
-  for (const rule of ir.rules) if (rule.kind === 'snapshot') reached.add(rule.args[0]);
+  for (const rule of ir.rules) {
+    if ((rule.kind === 'snapshot' || rule.kind === 'receiver') && typeof rule.args[0] === 'string') reached.add(rule.args[0]);
+  }
 
   // Сначала связываем составные типы, затем распространяем потерю типа
   // от листьев. Поле модели проверяется отдельно, даже в цикле A → B → A.

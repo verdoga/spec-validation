@@ -19,12 +19,13 @@ interface Context {
   index: TypeIndex;
   ops: ReadonlyMap<string, Operation>;
   snapshots: ReadonlyMap<string, Rule>;
+  receivers: ReadonlyMap<string, Rule>;
   call(owner: string, name: string): Rule | undefined;
   report: ReportRule;
   link(info: StateFlowLink): void;
 }
 
-export function checkStateFlows(rules: readonly Rule[], { index, ops, snapshots, call, report, link }: Context) {
+export function checkStateFlows(rules: readonly Rule[], { index, ops, snapshots, receivers, call, report, link }: Context) {
   if (!rules.length) return;
   const { project, keyTypes } = stateFlowTypes(index);
   const extended = new Set([...index.types.values()].filter(t => t.kind === 'Model' && t.base).map(t => t.base));
@@ -88,7 +89,7 @@ export function checkStateFlows(rules: readonly Rule[], { index, ops, snapshots,
       continue;
     }
 
-    const { signature, error } = keyTypes(flow, op, snapshot);
+    const { signature, error } = keyTypes(flow, op, snapshot, receivers.get(op.id)?.args[0]);
     if (!signature) {
       report(rule, 'stateFlow.key', error);
       continue;

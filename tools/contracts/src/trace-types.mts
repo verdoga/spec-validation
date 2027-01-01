@@ -202,6 +202,14 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     return kind;
   }
 
+  function scalar(type: unknown): type is string {
+    if (typeof type !== 'string') return false;
+    const named = types.get(type);
+    if (named) return named.kind === 'Scalar';
+    const name = baseName(type);
+    return builtins.has(name) && name !== 'unknown' && name !== 'null' && name !== 'void';
+  }
+
   // Передать объединение целиком можно только при совместимости всех
   // вариантов. Пустое объединение или цикл без листьев не даёт значения.
   function sourceTypes(type: string) {
@@ -504,6 +512,6 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
 
   return {
     known, accepts, normalize, mismatch, project, flowTypes, targetTypes, referenceType, assignable, types, variants, properties,
-    valueKind, memberValue,
+    valueKind, memberValue, scalar,
   };
 }

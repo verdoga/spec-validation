@@ -1,3 +1,4 @@
+import { receiverRules } from './receiver.mjs';
 import { pathAnalysis } from './analysis-paths.mjs';
 import { predicate } from './coverage.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
@@ -243,7 +244,7 @@ export function indexDataFlow(ir: Spec) {
     const guard = predicate(rule);
     return guard === undefined || !validateCondition(guard).length;
   }), {
-    index: index(), ops, snapshots, report,
+    index: index(), ops, snapshots, receivers: receiverRules(ir.rules), report,
     call: (owner, name) => scopes.get(owner)?.sites.get(name)?.rule,
     link(info) {
       stateFlows.set(info.rule.id, info);

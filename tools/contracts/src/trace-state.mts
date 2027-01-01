@@ -94,10 +94,11 @@ export function traceState(ir: Spec, index: TypeIndex, stop: Stop, checkValue: V
     if (scopes.size) {
       call.keys = new Map();
       for (const field of call.op.parameters) {
-        if (!scopes.has(field.type)) continue;
+        if (!scopes.has(field.type) || field.type === call.receiver?.type) continue;
         const token = budget().key(ctx.arg[field.name]);
         call.keys.set(field.type, call.keys.has(field.type) || token === unknown ? undefined : token);
       }
+      if (call.receiver) call.keys.set(call.receiver.type, call.receiver.key);
     }
     const required = (scope: string, rule: Rule) => {
       const token = call.keys?.get(scope);
@@ -174,5 +175,5 @@ export function traceState(ir: Spec, index: TypeIndex, stop: Stop, checkValue: V
     return !step.initial && (!protocol.multiple || token === call?.keys?.get(protocol.scope));
   }
 
-  return { begin, end, current, advance, assertState, observe: inputs.observe, finish: inputs.finish };
+  return { begin, end, current, advance, assertState, observe: inputs.observe, receiver: inputs.receiver, finish: inputs.finish };
 }

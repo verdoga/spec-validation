@@ -1,3 +1,5 @@
+import { receiverKey, receiverRules } from './receiver.mjs';
+import { unknown } from './expression-values.mjs';
 import { predicate } from './coverage.mjs';
 import { boundaryPointsForOperation, compactBoundaryArray } from './boundary-records.mjs';
 import { boundaryInputs } from './boundary-types.mjs';
@@ -132,7 +134,7 @@ function inputPath(path: string, position?: (path: string, position: Position) =
 export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, strong: boolean, limited: Set<SearchLimit>,
     observations: Observations = new Map(), details: SampleLimit[] = [], index = typeIndex(ir),
     observeLimit?: (code: SampleLimitCode, reason?: string, outcome?: string, resource?: string) => void) {
-  const { types } = index, resolve = sampleTypes(types);
+  const { types } = index, resolve = sampleTypes(types), receivers = receiverRules(ir.rules);
   const domains = new Map<string, ReturnType<typeof stringDomain>>();
   const combinations = strong ? 96 : basicSampleCaps.combinations, perField = strong ? 24 : basicSampleCaps.values;
   const maxDepth = strong ? 6 : basicSampleCaps.depth, work = strong ? 4096 : basicSampleCaps.work;
@@ -253,7 +255,7 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
       }
       const match = index.normalize(value, original, spec);
       if (match.reason) fail('no-values', { reason: match.reason }, match.resource);
-      if (match.error) return false;
+      if (match.error || path === 'receiver' && receiverKey(match.value) === unknown) return false;
       const encoded = JSON.stringify(value);
       if (encoded.length > maxSize) { fail('value-size', { reason: 'json-size' }); return false; }
       if (distinct.size === perField && !distinct.has(encoded)) { fail('values'); return false; }
@@ -275,6 +277,11 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     const candidates: unknown[] = [];
     const bounds: [Field, ...Constraints[]] = [spec];
     const { name, def } = resolve(original, bounds);
+    if (path === 'receiver') {
+      scoped.receivers(operation.id, offer, fail);
+      if (name === 'string') bounds.push({ minLength: 1 });
+      if (index.valueKind(original) === 'opaque') candidates.push({ $opaque: 'A' }, { $opaque: 'B' });
+    }
     for (const value of direct()) if (!offer(value) && distinct.size === perField) break;
     scoped.offer(operation.id + ':' + path, name, bounds, offer, fail);
     if (literal(name)) candidates.push(JSON.parse(name));
@@ -388,7 +395,7 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     for (const value of candidates) {
       if (!offer(value) && distinct.size === perField) break;
     }
-    if (!distinct.size && path.startsWith('arg.') && !observed() && details.length === before) {
+    if (!distinct.size && (path === 'receiver' || path.startsWith('arg.') && !observed()) && details.length === before) {
       fail('no-values', { reason: 'no-candidate' });
     }
     return [...distinct.values()];
@@ -412,6 +419,8 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     outcome = undefined;
     remaining = work;
     const args = fields(operation, operation.parameters, 'arg', 0);
+    const receiver = receivers.get(operation.id);
+    const receiverValues = receiver ? values(operation, { type: receiver.args[0] }, 'receiver', 0) : [undefined];
     const outcomes = operation.returns.flatMap<Outcome>(type => {
       outcome = type;
       const results = values(operation, { type }, 'result', 0);
@@ -421,7 +430,7 @@ export function inputs(ir: Spec, boundaries: SampleBoundaries | undefined, stron
     hints.clear();
     sizes.clear();
     positions.clear();
-    if (!args.length || !outcomes.length) limited.add('no-values');
-    return { args, outcomes };
+    if (!args.length || !receiverValues.length || !outcomes.length) limited.add('no-values');
+    return { args, receivers: receiverValues, outcomes };
   };
 }

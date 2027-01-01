@@ -42,7 +42,7 @@ function evidence(graph: ScenarioGraph) {
     const signature = attrs?.kind === 'snapshot' && (id.endsWith(':new') || id.endsWith(':old')) &&
       graph.hasNode(owner) && graph.getNodeAttribute(owner, 'kind') === 'invocation' ? [attrs.kind, attrs.type, node(owner)] :
       attrs?.kind === 'invocation' && attrs.status === 'passed' && steps.get(id)?.length === 1 ?
-        [attrs.kind, attrs.operation, attrs.outcome, attrs.outcomeValue, steps.get(id)![0]] : undefined;
+        [attrs.kind, attrs.operation, attrs.outcome, attrs.outcomeValue, attrs.receiver, steps.get(id)![0]] : undefined;
     const fingerprint = signature && JSON.stringify(signature);
     fingerprints.set(id, fingerprint);
     return fingerprint;

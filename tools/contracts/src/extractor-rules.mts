@@ -374,6 +374,9 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
           if (isType(data)) edge(owner, "snapshot", visit(data));
           if (isType(scope)) edge(owner, "snapshotScope", visit(scope));
         }
+        if (record.kind === "receiver" && isType(record.args[0])) {
+          edge(owner, "receiver", visit(record.args[0]));
+        }
         for (const [i, arg] of record.args.entries()) {
           if (hasKind(arg, "Operation")) args[i] = visit(arg);
           if (hasKind(arg, "ModelProperty")) args[i] = resolveParameter(arg, record.node.arguments[i],

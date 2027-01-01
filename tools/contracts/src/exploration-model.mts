@@ -3,7 +3,7 @@ import type { Diagnostic, Operation, Rule, SourceLocation } from './model.mjs';
 import type { Trace } from './scenario-model.mjs';
 
 export type Arguments = Record<string, unknown>;
-export type Observations = Map<string, Pick<Trace, 'arg' | 'result'>[]>;
+export type Observations = Map<string, Pick<Trace, 'arg' | 'result' | 'receiver'>[]>;
 export type Hints = Map<string, Set<unknown>>;
 export interface SampleBoundaries {
   points?: readonly Pick<BoundaryPoint, 'operation' | 'path' | 'measure' | 'value' | 'available'>[];
@@ -31,7 +31,7 @@ export interface Action {
   protocols: string[];
   starts: Set<string>;
   expanded?: Set<string>;
-  samples?: { args: Arguments[]; outcomes: Outcome[] };
+  samples?: { args: Arguments[]; receivers: unknown[]; outcomes: Outcome[] };
   unknown?: Diagnostic;
   confirmed?: boolean;
 }
@@ -47,6 +47,7 @@ export interface WitnessStep {
   operation: string;
   source?: SourceLocation;
   arguments: Arguments;
+  receiver?: unknown;
   outcome?: string;
   result?: unknown;
   transitions?: { rule: string; source: SourceLocation; from: string; to: string }[];

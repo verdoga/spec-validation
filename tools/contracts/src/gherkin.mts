@@ -162,10 +162,11 @@ function readStep({ type: kind, text, argument }: PickleStep): Step {
     if (m) return { action: 'given', type: m[1], value: json(m[2]), alias: m[3] };
   }
   if (kind === 'Action') {
-    m = match(text, '(?:I call|вызываю) (' + path + ')\\((.*)\\) (?:as|как) (' + id
-      + ')(?: (?:at|на) (' + id + ')\\.(' + path + '))?');
-    if (m) return { action: 'call', op: m[1], parameters: parameters(m[2]), alias: m[3],
-      ...(m[4] ? { parent: m[4], site: m[5] } : {}) };
+    m = match(text, '(?:I call|вызываю) (' + path + ')' + String.raw`\(((?:"(?:[^"\\]|\\.)*"|[^")])*)\)`
+      + '(?: (?:on|для) (.+))? (?:as|как) (' + id + ')(?: (?:at|на) (' + id + ')\\.(' + path + '))?');
+    if (m) return { action: 'call', op: m[1], parameters: parameters(m[2]), alias: m[4],
+      ...(m[3] ? { receiver: observation(m[3]) } : {}),
+      ...(m[5] ? { parent: m[5], site: m[6] } : {}) };
   }
   if (kind === 'Outcome') {
     m = match(text, '(?:timing|время вызова) (' + id + ')\\s*=\\s*(.+)');
@@ -262,6 +263,10 @@ function parseScenario(pickle: Pickle, file: string, locations: Map<string, Loca
         calls++;
         if (action.parent && bindings.get(action.parent)?.action !== 'call') {
           error('UNKNOWN_PARENT', 'Не найден вызывающий шаг ' + action.parent);
+        }
+        const receiver = action.receiver?.ref;
+        if (receiver && !bindings.has(receiver.split('.', 1)[0])) {
+          error('UNKNOWN_ALIAS', 'Нет значения ' + receiver);
         }
         for (const parameter of action.parameters) {
           for (const { ref } of argumentReferences(parameter)) {

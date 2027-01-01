@@ -55,7 +55,8 @@ export function verifyStateFlows(calls: readonly Call[], item: Scenario, index: 
   }
   const { keyTypes } = stateFlowTypes(index);
   const declarations = new Map<Rule, { field: string; slot: string }>();
-  const ledger = new Map<string, Map<string, Store>>(), observedOrigins = new Map<string, Set<string>>();
+  const ledger = new Map<string, Map<string | undefined, Map<string, Store>>>();
+  const observedOrigins = new Map<string, Set<string>>();
   const receipts: Receipt[] = [];
   for (const { owner, target, flow, rule, access } of events.sort((a, b) => a.at - b.at)) {
     if (!test(rule, owner)) continue;
@@ -65,16 +66,26 @@ export function verifyStateFlows(calls: readonly Call[], item: Scenario, index: 
     let declaration = declarations.get(rule);
     if (!declaration) {
       const snapshot = owner.snapshot!.rule, [model] = snapshot.args;
-      const { signature, error } = keyTypes(flow, owner.op, snapshot);
+      const { signature, error } = keyTypes(flow, owner.op, snapshot, owner.receiver?.type);
       if (!signature) stop('CONDITION_UNKNOWN', error, owner.step, rule);
       declaration = { field: stateFlowSlot(model, flow.state), slot: stateFlowSlot(model, flow.state, signature) };
       declarations.set(rule, declaration);
     }
     const { slot, field } = declaration;
+    const scope = owner.snapshot!.rule.args[1];
+    const scopeKey = scope === undefined ? undefined : owner.keys?.get(scope);
+    if (scope !== undefined && scopeKey === undefined) {
+      stop('CONDITION_UNKNOWN', 'Нет наблюдаемого ключа области снимка ' + scope, owner.step, rule);
+    }
+    // Два однотипных компонента составного ключа могут поменяться местами.
+    // Получатель снимка отделяет экземпляры независимо от порядка компонентов.
     if (!ledger.has(slot)) ledger.set(slot, new Map());
+    const instances = ledger.get(slot)!;
+    if (!instances.has(scopeKey)) instances.set(scopeKey, new Map());
     if (!observedOrigins.has(field)) observedOrigins.set(field, new Set());
-    const keys = ledger.get(slot)!, origins = observedOrigins.get(field)!;
-    const meter = budget(), key = meter.key(flow.key.map(path => read(owner.context, path)));
+    const keys = instances.get(scopeKey)!, origins = observedOrigins.get(field)!;
+    const meter = budget();
+    const key = meter.key(flow.key.map(path => path === 'receiver' ? owner.receiver?.value : read(owner.context, path)));
     if (key === unknown) stop('CONDITION_UNKNOWN', 'Недостаточно наблюдений ключа ' + flow.key.join(', '), owner.step, rule);
     const entry = keys.get(key), storing = flow.mode === 'store';
     if (entry?.closed) stop(storing ? 'STATE_FLOW_REOPENED' : 'STATE_FLOW_CLOSED',

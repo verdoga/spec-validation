@@ -1,3 +1,4 @@
+import { receiverKey, receiverRules } from './receiver.mjs';
 import { analyzeBoundaries } from './boundaries.mjs';
 import { createSimulator } from './trace.mjs';
 import { argumentReferences } from './trace-references.mjs';
@@ -142,7 +143,7 @@ function operations(ir: Spec) {
   // Допускаем проекцию лишь при доказанной локальности всех правил. Даже один
   // общий вызов, зависимость по времени или чужое состояние требуют общего графа.
   const local = !history && !temporal && ir.rules.every(r =>
-    ['protocol', 'transition', 'requires', 'ensures', 'invariant'].includes(r.kind)) &&
+    ['protocol', 'transition', 'requires', 'ensures', 'invariant', 'receiver'].includes(r.kind)) &&
     actions.every(g => g.protocols.length === 1 && g.owned.every(r => {
       const expr = predicate(r);
       return expr === undefined || conditionPaths(expr).every(path =>
@@ -162,24 +163,26 @@ function description(call: Trace, rules: Map<string, Rule>, scenario?: Map<strin
     ({ parameter: parameter.name, reference: ref, ...(targetField && { targetField }) })));
   return { operation: call.operation, source: call.source, arguments: { ...call.arg }, outcome: call.type,
     ...(call.result !== undefined && { result: call.result }), transitions,
+    ...(call.receiver !== undefined && { receiver: call.receiver }),
     ...(step && { alias: call.alias }), ...(call.parent && { parent: call.parent, site: call.site }),
     ...(links?.length && { links }) };
 }
 
-function probe(group: Action, arg: Arguments, outcome: Outcome, prefix: Step[]) {
+function probe(group: Action, arg: Arguments, outcome: Outcome, prefix: Step[], receiver?: unknown) {
   const alias = '@probe_' + prefix.length;
   // У вызова и его фикстуры разные объекты с одинаковыми координатами.
   // Так можно отличить оба отказа от ошибки на шаге префикса.
   const origin = { ...group.op.source! }, result = { ...origin };
   const call: CallStep = { action: 'call', alias, op: group.op.id, source: origin,
-    parameters: Object.entries(arg).map(([name, value]) => ({ name, value })), expected: { ...outcome, source: result } };
+    parameters: Object.entries(arg).map(([name, value]) => ({ name, value })), expected: { ...outcome, source: result },
+    ...(receiver !== undefined && { receiver: { value: receiver } }) };
   return { origin, result, sample: { id: 'exploration', name: 'exploration', steps: [...prefix, call] } };
 }
 
 function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protocols, boundaries: SampleBoundaries, scenarios: readonly Scenario[],
     strong: boolean, depth: number, budget: number, enabled: SearchSelection, replaySpec?: Spec) {
   progressGroup('подготовка поиска путей')?.(0);
-  const rules = new Map(ir.rules.map(r => [r.id, r]));
+  const rules = new Map(ir.rules.map(r => [r.id, r])), receivers = receiverRules(ir.rules);
   const { actions, history, prerequisites, local, revisable } = protocols.size ? operations(ir)
     : { actions: [], history: false, prerequisites: new Set<string>(), local: false, revisable: new Map() as Revisions };
   const byOperation = revisable.size ? new Map(actions.map(g => [g.op.id, g])) : undefined;
@@ -193,17 +196,22 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
   const proof = enabled.counterexamples ? witnesses(protocols, rules) : undefined;
   const initial = byName(protocols, p => p.initial);
   const keyed = new Map([...protocols].filter(([, p]) => p.rule.args[2]?.instances));
-  // Состояние экземпляра выбирается только после подстановки аргументов.
+  // Состояние экземпляра выбирается после подстановки получателя и аргументов.
   // В памяти поиска храним отличия от начального состояния по каждому ключу.
   // Для протокола с instances в scopes хранится словарь по ключам, для остальных сам аргумент.
   type Instances = Record<PropertyKey, string>;
-  function instanceKey(op: Operation, arg: Arguments, scope?: string) {
+  function instanceKey(op: Operation, arg: Arguments, scope?: string, receiver?: unknown) {
+    if (scope !== undefined && receivers.get(op.id)?.args[0] === scope) {
+      const value = index.normalize(receiver, scope, {}).value;
+      return receiverKey(value);
+    }
     const fields = op.parameters.filter(p => p.type === scope);
     const field = fields.length === 1 && fields[0];
     const value = field ? index.normalize(arg[field.name], field.type, field).value : undefined;
     return meter().key(value);
   }
-  function project(node: Pick<SearchNode, 'states' | 'scopes'>, group: Action, arg: Arguments, complete = false): States {
+  function project(node: Pick<SearchNode, 'states' | 'scopes'>, group: Action, arg: Arguments, receiver?: unknown,
+      complete = false): States {
     if (!keyed.size) return complete ? { ...initial, ...node.states } : node.states;
     // Для отсева пробы достаточно автоматов с переходами. Остальные
     // состояния понадобятся лишь при проверке контрпримера.
@@ -214,7 +222,7 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
       const protocol = keyed.get(name);
       if (!protocol) { states[name] = node.states[name]; continue; }
       const { scope, initial } = protocol;
-      if (!keys.has(scope)) keys.set(scope, instanceKey(group.op, arg, scope));
+      if (!keys.has(scope)) keys.set(scope, instanceKey(group.op, arg, scope, receiver));
       const key = keys.get(scope)!;
       if (key === unavailable) delete states[name];
       else states[name] = (node.scopes[name] as Instances | undefined)?.[key] ?? initial;
@@ -222,19 +230,20 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
     return states;
   }
 
-  function executable(node: SearchNode, group: Action, states: States, mayChange: boolean, arg?: Arguments) {
+  function executable(node: SearchNode, group: Action, states: States, mayChange: boolean, arg?: Arguments,
+      receiver?: unknown) {
     return group.protocols.every(name => {
       const instance = keyed.get(name);
       if ((!arg && instance) || group.starts.has(states[name])) return true;
       if (!mayChange || !states[name]) return false;
       // Охрана может сменить состояние, но последняя операция на этом
       // экземпляре и её исход заданы. Отсекаем лишь несовместимые цели.
-      const key = instance && instanceKey(group.op, arg!, instance.scope);
+      const key = instance && instanceKey(group.op, arg!, instance.scope, receiver);
       for (let p = node.path; 'previous' in p; p = p.previous) {
         const { operation, transitions, outcome, arguments: args } = p.step;
         if (!transitions?.some(t => protocolOf(t.from) === name)) continue;
         const action = byOperation!.get(operation)!;
-        if (instance && key !== instanceKey(action.op, args, instance.scope)) continue;
+        if (instance && key !== instanceKey(action.op, args, instance.scope, p.step.receiver)) continue;
         return action.owned.some(r => r.kind === 'transition' && r.args[2] === outcome &&
           protocolOf(r.args[1]) === name && group.starts.has(r.args[1]));
       }
@@ -305,7 +314,8 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
       const param = scope ? ops.get(call.operation)!.parameters.find(p =>
         p.type === scope && Object.hasOwn(call.arg, p.name)) : undefined;
       if (keyed.has(name)) {
-        const key = meter().key(call.arg[param!.name]);
+        const key = instanceKey(ops.get(call.operation)!, call.arg, scope, call.receiver);
+        if (key === unavailable) throw Error('Подтверждённый переход без ключа экземпляра ' + name);
         // Наблюдаемую трассу читаем целиком до постановки в очередь.
         // Ветвление требует отдельной копии только на синтетическом пути.
         const entries = (scopes[name] ??= Object.create(null)) as Instances;
@@ -352,7 +362,8 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
     const { path, states, scopes } = replay(calls, scenario.id, true, byAlias);
     for (const call of calls) {
       if (!samples.has(call.operation)) samples.set(call.operation, []);
-      samples.get(call.operation)!.push({ arg: call.arg, result: call.result });
+      samples.get(call.operation)!.push({ arg: call.arg, result: call.result,
+        ...(call.receiver !== undefined && { receiver: call.receiver }) });
       if (enabled.reachability) for (const id of Object.values(call.transitions)) {
         const state: string = rules.get(id)!.args[1];
         if (!observed.has(state)) observed.set(state, []);
@@ -393,9 +404,9 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
       }
       if (node.path.length >= depth) { limited.add('depth'); continue; }
       group.samples ??= values(group.op);
-      for (const arg of group.samples.args) {
-        const selected = project(node, group, arg);
-        if (keyed.size && !executable(node, group, selected, mayChange, arg)) continue;
+      for (const receiver of group.samples.receivers) for (const arg of group.samples.args) {
+        const selected = project(node, group, arg, receiver);
+        if (keyed.size && !executable(node, group, selected, mayChange, arg, receiver)) continue;
         const failures: Failure[] = [];
         let failedPrefix: Trace[] | undefined;
         let accepted = false;
@@ -403,7 +414,7 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
           if (attempts === budget) { limited.add('budget'); break outer; }
           searchProgress?.(attempts, group.op.id);
           attempts++;
-          const { sample, origin, result } = probe(group, arg, outcome, node.steps);
+          const { sample, origin, result } = probe(group, arg, outcome, node.steps, receiver);
           const passed: Trace[] = [];
           const trial = mayChange && proof ? runner.probe(sample) : runner.run(sample, undefined, passed);
           const calls = 'observations' in trial ? trial.observations : passed;
@@ -447,9 +458,9 @@ function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protoc
           // Префикс отказа нужен только для самого контрпримера. Он не
           // подтверждает достижимость состояний и не попадает в очередь.
           const prefix = failedPrefix ? replay(failedPrefix, node.scenario, false) : node;
-          const states = independent ? { [name]: selected[name] } : project(prefix, group, arg, true);
+          const states = independent ? { [name]: selected[name] } : project(prefix, group, arg, receiver, true);
           if (failedPrefix && !group.protocols.every(name => group.starts.has(states[name]))) continue;
-          proof.failure({ path: prefix.path, scenario: node.scenario, states }, group, arg, failures);
+          proof.failure({ path: prefix.path, scenario: node.scenario, states }, group, arg, failures, receiver);
         }
       }
     }

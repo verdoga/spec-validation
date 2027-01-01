@@ -16,7 +16,7 @@ const behavior = new Set(['transition', 'requires', 'invariant', 'ensures']);
 // Условие декларации определяет применимость эффекта, но не разрешает
 // и не запрещает вызов. Для проверки @atomic по данным нужен @snapshot.
 const declarations = new Set([
-  'async', 'idempotent', 'cancellable',
+  'async', 'idempotent', 'cancellable', 'receiver',
   'reads', 'writes', 'creates', 'invalidates', 'acquires', 'releases', 'exclusive', 'atomic',
   'emits', 'handles', 'trigger', 'authorizedBy', 'delivers', 'compensates', 'parallel', 'join',
 ]);
@@ -96,7 +96,7 @@ export function witnesses(protocols: ReadonlyMap<string, ProtocolTopology>, rule
 
   // Не объявляем неподходящий выбранный результат нарушением. Нужен один
   // и тот же отказ для всех исследованных вариантов данного входа.
-  function failure(node: Witness & { states: States }, group: Action, arg: Arguments, failures: Failure[]) {
+  function failure(node: Witness & { states: States }, group: Action, arg: Arguments, failures: Failure[], receiver?: unknown) {
     const { op, owned } = group;
     const first = failures[0]?.diagnostic;
     if (!first || !failures.every(f => f.diagnostic?.code === first.code &&
@@ -137,7 +137,8 @@ export function witnesses(protocols: ReadonlyMap<string, ProtocolTopology>, rule
     if (gap && selected.some(r => !r || r.args[0] !== state || predicate(r) === undefined)) return;
     const code = invariant ? 'exploration.invariant' : gap ? 'exploration.gap' : 'exploration.overlap';
     const step = { operation: op.id, source: op.source, arguments: arg, outcome: failures[0].outcome.type,
-      result: failures[0].outcome.value, failed: first.code, state };
+      result: failures[0].outcome.value, failed: first.code, state,
+      ...(receiver !== undefined && { receiver }) };
     const conflicts = selected.map(r => ({ rule: r.id, source: r.source, target: r.args[1] }));
     record(code, name, state, rule, extend(node.path, step), {
       reason: first.code, alternatives: conflicts, outcomes: op.returns,

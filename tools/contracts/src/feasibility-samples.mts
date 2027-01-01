@@ -42,7 +42,8 @@ const literal = (value: unknown) => own(value, 'literal') ? value.literal : valu
 export interface Transfer { from: string; to: string[] }
 
 export function feasibilitySamples(operation: Operation, types: Spec['types'], index: TypeIndex,
-    rules: readonly Rule[], outcomes: string[], snapshot: Rule | undefined, fixtures: ReturnType<typeof fixtureBuilder>) {
+    rules: readonly Rule[], outcomes: string[], snapshot: Rule | undefined, fixtures: ReturnType<typeof fixtureBuilder>,
+    receiver?: Rule) {
   const before = operation.id + '\0old', after = operation.id + '\0new';
   const hints = new Map<string, Map<string, Set<unknown>>>();
   const transfers = new Map<string, Transfer>();
@@ -134,7 +135,9 @@ export function feasibilitySamples(operation: Operation, types: Spec['types'], i
     limit('sample-snapshot-after')(code);
   }) : undefined;
   const old: unknown[] = data === undefined ? [] : [data], next = [...old];
-  const sample = { args, outcomes: result, old, new: next, limitsFor, transfers: [...transfers.values()] };
+  const receiverValue = receiver && fixtures.build(receiver.args[0], { minLength: 1 }, limit('receiver'));
+  const sample = { args, outcomes: result, old, new: next, limitsFor, receiver: receiverValue,
+    transfers: [...transfers.values()] };
   const small = operation.parameters.length <= 6 && outcomes.length <= 12 &&
     operation.parameters.every(p => !p.pattern && (p.minItems ?? 0) <= 4 && fixtures.simple(p.type)) &&
     outcomes.every(fixtures.simple) && (!snapshot || fixtures.simple(snapshot.args[0]));

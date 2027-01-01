@@ -280,7 +280,9 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
     const vars = variables(values, metadata, returns.unavailable, step.parent, calls.length);
     let rules = byOwner.get(op.id) ?? [];
     if (change && owner === op.id) rules = modified ??= rules.map(r => r === change.rule ? change.replacement : r);
+    const receiver = states.receiver(step, rules, values, returns.unavailable);
     const call: Call = {
+      ...(receiver && { receiver }),
       step, op, type, result, protocols: new Map(), flowRules: new Map(), parent,
       callRule: binding?.id,
       rules, signature,
@@ -345,7 +347,8 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
     const outcomeValue = type === 'boolean' && typeof call.result === 'boolean' ? { outcomeValue: call.result } : {};
     const order = { callIndex: context.index, outcomeOrder: call.outcomeOrder ?? -1,
       ...(call.returnAt !== undefined && { returnAt: call.returnAt }) };
-    graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, ...outcomeValue, ...order, status, source: step.source });
+    graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, ...outcomeValue, ...order, status,
+      source: step.source, ...(call.receiver && { receiver: call.receiver.value }) });
     graph.mergeNode(op.id, { kind: 'operation' });
     timingEdges(call, confirmed, edge, key, graph);
     edge(id, 'invokes', op.id);
@@ -354,6 +357,10 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
         ...(confirmed && callRule && { rule: callRule }) });
     if (previous) edge(previous, 'before', id);
     previous = id;
+    if (step.receiver?.ref) {
+      const [source, ...field] = step.receiver.ref.split('.');
+      edge(key(source), 'receiverSource', id, { field: field.join('.') });
+    }
     for (const parameter of step.parameters) {
       for (const { ref, targetField } of argumentReferences(parameter)) {
         const [origin, ...field] = ref.split('.');
@@ -588,10 +595,11 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
   const { rejection: previousRejection, ...input } = item;
   const scenario: EvaluatedScenario = { ...input, status, hits, ...(rejection && { rejection }) };
   if (observations && (status === 'passed' || status === 'negative' || observeInvalid && status === 'invalid')) {
-    for (const { step, op, context, type, result, protocols, comparisons = new Map<string, Comparisons>() } of calls) {
+    for (const { step, op, context, type, result, protocols, receiver, comparisons = new Map<string, Comparisons>() } of calls) {
       if (!context.old) continue;
       observations.push({ operation: op.id, alias: step.alias, parent: step.parent, site: step.site,
         source: step.source, arg: context.arg, type, result, old: context.old, new: context.new,
+        ...(receiver && { receiver: receiver.value }),
         transitions: Object.fromEntries(protocols), observedRules: [...comparisons.keys()], comparisons });
     }
   }

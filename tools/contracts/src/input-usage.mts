@@ -1,3 +1,4 @@
+import { receiverRules } from './receiver.mjs';
 import { expressionReferences, type ExpressionBound, type Reference, type Use } from './input-usage-expressions.mjs';
 import { inheritanceLimit, inputShapes } from './input-usage-shapes.mjs';
 import { validPath } from './expression-values.mjs';
@@ -116,7 +117,7 @@ function stronger<T extends Mark>(old: T | undefined, next: T): T {
 /** Индекс формальных обращений. Кандидат означает, что в рассмотренных
  *  правилах не найдено обращения к указанной части сигнатуры. */
 export function analyzeInputUsage(ir: Spec, { supportOperations = [] }: { supportOperations?: readonly Operation[] } = {}): InputUsageReport {
-  const shapes = inputShapes(ir), scopes = new Map<string, Scope>();
+  const shapes = inputShapes(ir), scopes = new Map<string, Scope>(), receivers = receiverRules(ir.rules);
   const invariants = new Map<string, Invariant[]>(), parameterInvariants = new Map<string, Invariant[]>();
   const invariantTypes = new Set<string>(), subtypeInvariants = new Set<string>();
   const protocols = new Map<string, { type: string; multiple: boolean }>();
@@ -308,6 +309,7 @@ export function analyzeInputUsage(ir: Spec, { supportOperations = [] }: { suppor
       if (!scope?.reported || !scope.inputs.size && !scope.sites.size) continue;
       const spend = (steps = 1) => (scope.remaining -= steps) >= 0;
       const key = (type: string, at?: string, required = true) => {
+        if (required && receivers.get(rule.owner)?.args[0] === type) return;
         const source = evidence(rule, at), inputs = scope.keys.get(type) ?? [];
         if (required && (inputs.length !== 1 || inputs[0].parameter.optional)) {
           uncertain(scope, 'invalid-path', source);
@@ -365,7 +367,7 @@ export function analyzeInputUsage(ir: Spec, { supportOperations = [] }: { suppor
         if (a?.mode === 'close') path(a.value, '$.value');
         if (Array.isArray(a?.key)) for (let i = 0; i < a.key.length; i++) {
           if (!spend()) { uncertain(scope, 'limit', evidence(rule), { kind: 'operation-work', maximum: scope.budget }); break; }
-          path(a.key[i], '$.key[' + i + ']');
+          if (a.key[i] !== 'receiver' || !receivers.has(rule.owner)) path(a.key[i], '$.key[' + i + ']');
         }
       } else if (rule.kind === 'snapshot' && typeof b === 'string') key(b);
       else if ((rule.kind === 'transition' || rule.kind === 'outcome') && typeof a === 'string') {

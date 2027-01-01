@@ -81,7 +81,8 @@ function outcomeContext(ir: Spec, operation: Operation, state: string, byOwner: 
   const returns = new Set(operation.returns);
   const policies = (byOwner.get(operation.id) ?? []).filter(rule => rule.kind === 'outcome' && rule.args[0] === state);
   const scope = definition?.args[1];
-  const scoped = !definition?.args[2]?.instances || (() => {
+  const receiver = byOwner.get(operation.id)?.find(rule => rule.kind === 'receiver');
+  const scoped = !definition?.args[2]?.instances || (receiver !== undefined && receiver.args[0] === scope) || (() => {
     const keys = operation.parameters.filter(p => p.type === scope);
     return keys.length === 1 && !keys[0].optional;
   })();
