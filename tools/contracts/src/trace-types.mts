@@ -31,6 +31,16 @@ interface FlowOptions {
   optional?: boolean;
 }
 
+type Discriminator = string | number | boolean | null;
+interface TemplateShape {
+  typeTag: 'marker' | 'field' | 'mixed';
+  model?: string;
+  discriminators: Map<string, Map<unknown, string | undefined>>;
+}
+
+const negativeZero = Symbol();
+const discriminatorKey = (value: unknown) => Object.is(value, -0) ? negativeZero : value;
+
 const bounds: Record<string, [Numeric, Numeric] | undefined> = {
   int8: [-128, 127], uint8: [0, 255], int16: [-32768, 32767], uint16: [0, 65535],
   int32: [-2147483648, 2147483647], uint32: [0, 4294967295],
@@ -424,16 +434,112 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     return normalize(...args).error;
   }
 
-  // В каждой позиции раскрываем сразу все оставшиеся типы. Общий подтип
-  // обходим один раз, но отсутствие поля в любой ветви отвергает весь путь.
-  function walk(binding: Binding, fields: readonly string[], mode: 'reference' | 'flow' | 'parent') {
+  function discriminator(type: string): Discriminator | undefined {
+    return literal(type) ? JSON.parse(type) : memberValue(type);
+  }
+
+  const templateShapes = new Map<string, TemplateShape | undefined>();
+  function templateShape(type: string) {
+    if (templateShapes.has(type)) return templateShapes.get(type);
+    templateShapes.set(type, undefined);
+    const { leaves, empty } = union(type);
+    if (empty) return;
+    // null заведомо не принимает объект. Остальные немодельные ветви
+    // оставляем в общей проверке пути (например, unknown или Record).
+    const models = leaves.filter(id => baseName(id) !== 'null');
+    if (!models.length) return;
+    let marked = 0;
+    for (const id of models) {
+      if (types.get(id)?.kind !== 'Model') return;
+      if (!properties(id).has('$type')) marked++;
+    }
+    const result: TemplateShape = {
+      typeTag: marked === models.length ? 'marker' : marked === 0 ? 'field' : 'mixed',
+      ...(models.length === 1 && leaves.length > 1 && { model: models[0] }),
+      discriminators: new Map(),
+    };
+    templateShapes.set(type, result);
+    if (models.length < 2) return result;
+    let remaining: number = normalizationCaps.work;
+    for (const [field, prop] of properties(models[0])) {
+      if (--remaining < 0) return result;
+      if (prop.optional || discriminator(prop.type) === undefined) continue;
+      const byValue = new Map<unknown, string | undefined>();
+      function save(key: unknown, id: string) {
+        byValue.set(key, byValue.has(key) ? undefined : id);
+      }
+      let i = 0;
+      for (; i < models.length; i++) {
+        if (--remaining < 0) return result;
+        const id = models[i];
+        const prop = properties(id).get(field);
+        if (!prop || prop.optional) break;
+        const value = discriminator(prop.type);
+        if (value === undefined) break;
+        // Литерал различает знаки нуля. У члена enum проверка использует ===.
+        if (value === 0 && !literal(prop.type)) {
+          save(0, id);
+          save(negativeZero, id);
+        } else save(discriminatorKey(value), id);
+      }
+      if (i === models.length && byValue.size > 1) result.discriminators.set(field, byValue);
+    }
+    return result;
+  }
+
+  function templateVariant(type: string, value: Record<string, unknown>, spend: (count: number) => boolean) {
+    const shape = templateShape(type);
+    if (!shape) return;
+    const { typeTag, discriminators } = shape;
+    if (typeTag !== 'field' && Object.hasOwn(value, '$type')) {
+      if (typeTag === 'mixed') return;
+      const name = value.$type;
+      const model = typeof name === 'string' ? types.get(name) : undefined;
+      if (model?.kind === 'Model' && !model.anonymous && !model.template && accepts(type, model.id)) return model.id;
+      return;
+    }
+    if (shape.model || !discriminators.size) return shape.model;
+    if (!spend(1)) return;
+    const keys = Object.keys(value);
+    if (!spend(keys.length)) return;
+    let selected: string | undefined, shared = false;
+    for (const field of keys) {
+      const byValue = discriminators.get(field);
+      if (!byValue) continue;
+      const key = discriminatorKey(value[field]);
+      if (!byValue.has(key)) return;
+      const match = byValue.get(key);
+      if (selected && match && selected !== match) return;
+      selected ??= match;
+      shared ||= match === undefined;
+    }
+    if (!selected || !shared) return selected;
+    if (!spend(keys.length)) return;
+    const fields = properties(selected);
+    for (const field of keys) {
+      if (!discriminators.has(field)) continue;
+      const type = fields.get(field)!.type;
+      const expected = discriminator(type);
+      if (!(literal(type) ? Object.is(value[field], expected) : value[field] === expected)) return;
+    }
+    return selected;
+  }
+
+  // В каждой позиции проверяем поле во всех оставшихся вариантах.
+  // Только для собранного шаблона выбор варианта учитывает его данные.
+  function walk(binding: Binding, fields: readonly string[], mode: 'reference' | 'flow' | 'parent',
+      select?: (type: string, value: Record<string, unknown>) => string | undefined) {
     let { type, value, origin } = binding;
-    let ids = [fixtureType(value) ?? type], optional: string | undefined, throughUnion = false;
+    let ids = [mode === 'reference' ? fixtureType(value) ?? type : type], optional: string | undefined, throughUnion = false;
     for (const field of fields) {
       if (mode === 'reference' && ['constructor', 'prototype', '__proto__'].includes(field)) {
         return { error: 'Запрещённое поле ' + field };
       }
-      const { leaves, pending } = expand(ids, true), next = new Set<string>();
+      const selected = select && ids.length === 1 && isObject(value) ? select(ids[0], value) : undefined;
+      const { leaves, pending, empty } = select && !selected && ids.length === 1 && types.get(ids[0])?.kind === 'Union'
+        ? union(ids[0]) : expand(selected ? [selected] : ids, true);
+      if (empty) return { error: 'Нет вариантов для поля ' + field };
+      const next = new Set<string>();
       throughUnion ||= pending.size !== leaves.length;
       for (const id of leaves) {
         const def = types.get(id);
@@ -458,10 +564,10 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
           return { error: 'У значения отсутствует поле ' + field };
         }
         if (value === undefined && optional) return { error: 'Нужна фикстура для ' + field };
-        value = (value as Record<string, unknown> | undefined)?.[field];
         origin += '.' + field;
       }
-      const actual = fixtureType(value);
+      if (mode === 'reference' || select) value = (value as Record<string, unknown> | undefined)?.[field];
+      const actual = mode === 'reference' ? fixtureType(value) : undefined;
       ids = actual ? [actual] : [...next];
     }
     return { ids, value, origin, optional, throughUnion };
@@ -510,8 +616,21 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     return walk({ type, origin: '' }, field.split('.'), 'parent').ids;
   }
 
+  function templateTargets(type: string, value: unknown) {
+    const selected = new WeakMap<object, Map<string, string | undefined>>();
+    let remaining: number = normalizationCaps.work;
+    const spend = (count: number) => (remaining -= count) >= 0;
+    return (field: string) => walk({ type, value, origin: '' }, field.split('.'), 'parent', (type, object) => {
+      if (types.get(type)?.kind !== 'Union' && !Object.hasOwn(object, '$type')) return;
+      let byType = selected.get(object);
+      if (!byType) selected.set(object, byType = new Map());
+      if (!byType.has(type)) byType.set(type, templateVariant(type, object, spend));
+      return byType.get(type);
+    }).ids;
+  }
+
   return {
-    known, accepts, normalize, mismatch, project, flowTypes, targetTypes, referenceType, assignable, types, variants, properties,
+    known, accepts, normalize, mismatch, project, flowTypes, targetTypes, templateTargets, referenceType, assignable, types, variants, properties,
     valueKind, memberValue, scalar,
   };
 }

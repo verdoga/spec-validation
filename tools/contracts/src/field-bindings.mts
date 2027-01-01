@@ -1,6 +1,6 @@
 import { validPath } from './expression-values.mjs';
 import { transferOrigin, type Origin } from './trace-origin.mjs';
-import type { Projection, TypeIndex } from './trace-types.mjs';
+import type { Binding, Projection, TypeIndex } from './trace-types.mjs';
 
 export interface FieldBinding { targetField: string; ref: string }
 
@@ -10,6 +10,7 @@ export function fieldTemplate(value: unknown, bindings: readonly FieldBinding[],
     resolve: (ref: string) => Projection, fail: (code: string, message: string) => never) {
   const copies = new Map<string, { value: Record<string, unknown>; origins: Map<string, Origin> }>();
   const leaves = new Set<string>();
+  const resolved: { targetField: string; ref: string; record: Binding }[] = [];
   function copy(input: unknown, path: string) {
     if (!input || typeof input !== 'object') fail('INVALID_REFERENCE', 'Нет составного значения в ' + path);
     if (!copies.has(path)) {
@@ -36,14 +37,18 @@ export function fieldTemplate(value: unknown, bindings: readonly FieldBinding[],
     if (!Object.hasOwn(parent.value, key) || parent.value[key] !== null) fail('INVALID_REFERENCE', 'В ' + targetField + ' нужна позиция ссылки');
     const record = resolve(ref);
     if (record.error !== undefined) fail('INVALID_REFERENCE', record.error);
-    const targets = index.targetTypes(type, targetField);
-    if (!targets?.every(expected => index.referenceType(expected, record))) {
-      fail('TYPE_MISMATCH', 'Ссылка $' + ref + ' несовместима с ' + type + '.' + targetField);
-    }
-    if (record.value === undefined) fail('INVALID_REFERENCE', 'Нужна фикстура для $' + ref);
     parent.value[key] = record.value;
     leaves.add(targetField);
     parent.origins.set(key, { type: record.type, ...transferOrigin(record) });
+    resolved.push({ targetField, ref, record });
+  }
+  // Дискриминатор сам может быть ссылкой, записанной после других полей.
+  const targetTypes = index.templateTargets(type, root.value);
+  for (const { targetField, ref, record } of resolved) {
+    if (!targetTypes(targetField)?.every(expected => index.referenceType(expected, record))) {
+      fail('TYPE_MISMATCH', 'Ссылка $' + ref + ' несовместима с ' + type + '.' + targetField);
+    }
+    if (record.value === undefined) fail('INVALID_REFERENCE', 'Нужна фикстура для $' + ref);
   }
   return root;
 }
