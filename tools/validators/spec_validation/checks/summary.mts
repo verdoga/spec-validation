@@ -83,6 +83,7 @@ export interface ContractReport extends AnalysisPhaseData, Partial<Record<typeof
   summary?: ValidationSummary;
   partialAnalysis?: ValidationSummary["partialAnalysis"];
   computation?: string[];
+  scenarioPaths?: string[];
   progress?: ValidationProgress;
   limits?: ComputeLimits;
   usage?: ComputeUsage;
@@ -262,6 +263,7 @@ function* reportLines(report: ContractReport) {
   if (metrics?.operations !== undefined) yield `операций ${metrics.operations}, правил ${metrics.rules}`;
   yield* report.computation ?? computationLines(report);
   if (report.summary) yield* validationSummaryLines(report.summary, report.diagnostics);
+  yield* report.scenarioPaths ?? [];
   yield* analysisPhaseLines(report);
   if (report.formalization && !report.skipReasons?.formalization) {
     yield* formalizationLines(report.formalization, !report.summary, report.diagnostics ?? []);

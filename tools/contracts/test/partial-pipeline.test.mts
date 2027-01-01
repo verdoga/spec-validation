@@ -80,6 +80,21 @@ test("независимые сценарии и анализ совпадают
     assert.deepEqual(partial.blockedScenarios?.map(row => row.causes), [[cause], [cause]]);
     assert.deepEqual(report.diagnostics.find(item => item.code === "formalization.missing")?.dependsOn, [bad.id]);
   }
+  const chosen = await runValidation({root, stage:"scenarios", features:["archive.feature"]});
+  assert.deepEqual(chosen.features, ["archive.feature"]);
+  const paths = chosen.partialAnalysis?.blockedScenarioPaths ?? [];
+  assert.deepEqual(paths.map(path => [path.id, path.name, path.step?.index, path.step?.call?.operation]), [
+    ["archive.feature:2", "Store", 0, "Archive.store"],
+    ["archive.feature:5", "Combined", 1, "Archive.store"],
+  ]);
+  for (const path of paths) {
+    assert.equal(path.kind, "dependency");
+    assert.equal(path.distance, 1);
+    assert.equal(path.step?.source.file, "archive.feature");
+    assert.equal(path.anchor.kind, "rule");
+    assert.equal(path.diagnostic.code, "condition.path");
+    assert.equal(chosen.diagnostics[path.diagnostic.index].rule, path.anchor.id);
+  }
 });
 
 test("общий неисправный тип блокирует сигнатуры и явное значение в сценарии", async t => {
@@ -112,6 +127,11 @@ namespace Free { @requires(true) op close(): void; }
   assert.deepEqual(report.scenarios.map(scenario => scenario.status), ["passed", "parsed", "parsed", "invalid"]);
   assert.equal(report.gherkin && "linked" in report.gherkin && report.gherkin.linked, true);
   assert.equal(report.partialAnalysis?.blockedScenarios?.length, 2);
+  assert.deepEqual(report.partialAnalysis?.blockedScenarioPaths?.map(path =>
+    [path.name, path.step?.action, path.step?.target.kind, path.step?.target.id]), [
+    ["Affected signature", "call", "operation", "Items.read"],
+    ["Affected fixture", "given", "type", "Shared"],
+  ]);
   assert.equal(report.partialAnalysis?.coverage?.operations.total, 1);
   assert.equal(report.coverage.status, "not-evaluated");
   assert.equal(report.termination, undefined);
@@ -215,7 +235,21 @@ op handle(value: Envelope): void;
   assert.equal(scope.blockedScenarios!.length, 2);
   assert.equal(given.causes.length, 1);
   assert.deepEqual(bound.causes, given.causes);
-  assert.equal(report.diagnostics[scope.causes[given.causes[0]].diagnosticIndices[0]].code, "condition.path");
+  const diagnostic = scope.causes[given.causes[0]].diagnosticIndices[0];
+  assert.equal(report.diagnostics[diagnostic].code, "condition.path");
+  const paths = scope.blockedScenarioPaths!;
+  assert.deepEqual(paths.map(path => [path.id, path.step?.action, path.step?.index, path.step?.source.line]),
+    [[given.id, "given", 0, 6], [bound.id, "call", 2, 12]]);
+  for (const path of paths) {
+    assert.equal(path.kind, "dependency");
+    assert.deepEqual(path.step?.target, {kind:"type", id:"Checked"});
+    assert.equal(path.step?.source.file, "checks.feature");
+    assert.equal(path.step?.source.column, 5);
+    assert.equal(path.start.id, "Checked");
+    assert.equal(path.anchor.ruleKind, "invariant");
+    assert.equal(path.diagnostic.index, diagnostic);
+  }
+  assert.deepEqual(paths[1].step?.call, {operation:"handle", alias:"result"});
 });
 
 test("частичная проверка выбирает подходящий вариант объединения по всей структуре", async t => {
@@ -266,6 +300,9 @@ model Base { n: int32; }
   assert.deepEqual(report.scenarios.map(item => item.status), ["parsed"]);
   const [scenario] = scope.blockedScenarios!;
   assert.equal(scenario.causes.length, 2);
+  const [path] = scope.blockedScenarioPaths!;
+  assert.equal(path.step?.call?.operation, "open");
+  assert.equal(path.step?.target.kind, "operation");
   const causes = causeDiagnostics(scope.causes, scenario.causes);
   assert.deepEqual(causes.map(index => report.diagnostics[index].code), ["condition.path", "condition.path"]);
   assert.equal(report.priorities?.causes.filter(cause =>
@@ -278,6 +315,33 @@ model Base { n: int32; }
   assert.equal(fixed.partialAnalysis?.status, "partial");
   assert.deepEqual(fixed.scenarios.map(item => item.status), ["parsed"]);
   assert.equal(fixed.partialAnalysis?.blockedScenarios?.[0].causes.length, 1);
+});
+
+test("шаг состояния объясняется через топологию протокола", async t => {
+  const root = await project(t, healthySpec + `
+namespace Archive {
+  @requires(#{path:"arg.missing"})
+  @transition(Dispatch.State.Open, Dispatch.State.Closed, void)
+  op store(): void;
+}
+@requires(true) op check(): void;
+`, {"state.feature": `Feature: State
+  Scenario: Affected protocol
+    Given state Dispatch.State.Open
+    When I call check() as checked
+    Then checked is void
+`});
+  const report = await runValidation({root, stage:"scenarios", features:["state.feature"]});
+  assert.deepEqual(report.scenarios.map(item => item.status), ["parsed"]);
+  const [path] = report.partialAnalysis!.blockedScenarioPaths!;
+  assert.equal(path.kind, "dependency");
+  assert.deepEqual(path.step?.target, {kind:"protocol", id:"Dispatch.State.Open"});
+  assert.equal(path.start.kind, "protocol-topology");
+  assert.equal(path.start.id, "Dispatch.State");
+  assert.equal(path.edges[0].kind, "transition");
+  assert.equal(path.edges[0].direction, "reverse");
+  assert.equal(path.anchor.owner, "Archive.store");
+  assert.equal(path.diagnostic.code, "condition.path");
 });
 
 test("локальная граница использует сигнатуру зависимого вызова без анализа его поведения", async t => {

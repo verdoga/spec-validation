@@ -15,6 +15,7 @@ import type { ImpactReport } from "./impact-model.mjs";
 import type { MinimizeReport } from "./minimize.mjs";
 import type { Diagnostic, StructuralGraph } from "./model.mjs";
 import type { MutationReport, SensitivityReport } from "./mutation-model.mjs";
+import type { BlockedScenarioPath } from "./partial-paths.mjs";
 import type { PartialAnalysisReport } from "./partial-validation.mjs";
 import type { PrioritiesReport } from "./priorities.mjs";
 import type { ResourceReport } from "./resources.mjs";
@@ -53,6 +54,7 @@ export interface PartialAnalysisSection extends PartialAnalysisReport {
   localSections?: string[];
   coverage?: Extract<Coverage, {status: "evaluated"}>;
   blockedScenarios?: {id: string; causes: number[]}[];
+  blockedScenarioPaths?: BlockedScenarioPath[];
   blockedImpactTargets?: {id: string; cause: number}[];
 }
 export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagnostics">> {

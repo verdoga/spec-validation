@@ -148,7 +148,7 @@ export function snapshotInputs(index: TypeIndex, stop: Stop, checkValue: VerifyV
     if (input === undefined || !budget().fits(input)) {
       stop('CONDITION_UNKNOWN', 'Нет данных или превышен бюджет ' + path, step, rule);
     }
-    const { value, error } = index.normalize(input, type, {}, path);
+    const { value, error } = index.atSource(step.source, () => index.normalize(input, type, {}, path));
     if (error !== undefined) stop('TYPE_MISMATCH', error, step, rule);
     if (binding && object) {
       if (cache) cache.set(type, value);

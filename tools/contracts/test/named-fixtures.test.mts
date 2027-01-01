@@ -245,6 +245,11 @@ model Base { count: int32; }
   const report = await runValidation({ root, stage: 'scenarios', fixtures: { base: 'data.json' } });
   assert.deepEqual(report.scenarios.map(s => s.status), ['passed', 'parsed']);
   assert.equal(report.partialAnalysis?.blockedScenarios?.[0].id, report.scenarios[1].id);
+  const [path] = report.partialAnalysis!.blockedScenarioPaths!;
+  assert.equal(path.kind, 'dependency');
+  assert.deepEqual(path.step?.target, { kind: 'type', id: 'Child' });
+  assert.deepEqual(path.step?.source, { file: 'processing.feature', line: 6, column: 5 });
+  assert.equal(path.diagnostic.code, 'condition.path');
   assert.deepEqual(report.diagnostics.map(d => d.code), ['condition.path']);
 });
 

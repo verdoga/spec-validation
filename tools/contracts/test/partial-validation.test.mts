@@ -5,6 +5,7 @@ import { analyzeComplexity } from '../src/complexity.mjs';
 import { contractGraph } from '../src/contract-graph.mjs';
 import { analyzeDataFlow } from '../src/dataflow.mjs';
 import { analyzeFeasibility } from '../src/feasibility.mjs';
+import { blockedPathEdgeLimit } from '../src/partial-paths.mjs';
 import { planPartialValidation } from '../src/partial-validation.mjs';
 import { simulate } from '../src/trace.mjs';
 import type { Diagnostic, Rule, Spec, SpecType } from '../src/model.mjs';
@@ -26,6 +27,64 @@ function prepare(ir: Spec, withGraphs = true) {
   const diagnostics = [warning, ...full.diagnostics];
   return { full, diagnostics, blockers, plan: planPartialValidation(ir, withGraphs ? full : cached, blockers, diagnostics) };
 }
+
+test('Кратчайший путь через общий вызов сохраняет направление, имя правила и его позицию', () => {
+  const broken = { ...rule('broken', 'Archive', 'call', 'Site.archive', 'Read'),
+    source: { file: 'archive.tsp', line: 17, column: 2 } };
+  const ir = spec(['Launch', 'Start', 'Load', 'Inspect', 'Read', 'Archive', 'Independent'].map(id => operation(id)), [
+    rule('launch', 'Launch', 'call', 'Site.launch', 'Start'),
+    rule('start', 'Start', 'call', 'Site.start', 'Load'),
+    rule('load', 'Inspect', 'call', 'Site.load', 'Load'),
+    rule('inspect', 'Inspect', 'call', 'Site.inspect', 'Read'),
+    broken,
+  ]);
+  const failure: Diagnostic = { severity: 'error', code: 'call.element', message: 'Тип элемента',
+    rule: broken.id, source: broken.source };
+  const plan = planPartialValidation(ir, analyzeSpec(spec([], [])), [failure], [warning, failure]);
+  const paths = plan.paths!;
+  const target = paths.nearest('Launch')!;
+  const path = paths.explain(target);
+  assert.equal(path.kind, 'dependency');
+  assert.equal(path.distance, 9);
+  assert.equal(path.truncated, undefined);
+  assert.deepEqual(path.edges.map(edge => [edge.from.id, edge.kind, edge.direction, edge.to.id]), [
+    ['Launch', 'rule', 'forward', 'launch'],
+    ['launch', 'call', 'forward', 'Start'],
+    ['Start', 'rule', 'forward', 'start'],
+    ['start', 'call', 'forward', 'Load'],
+    ['Load', 'call', 'reverse', 'load'],
+    ['load', 'rule', 'reverse', 'Inspect'],
+    ['Inspect', 'rule', 'forward', 'inspect'],
+    ['inspect', 'call', 'forward', 'Read'],
+    ['Read', 'call', 'reverse', 'broken'],
+  ]);
+  assert.deepEqual(path.anchor.call, { site: 'Site.archive', operation: 'Read' });
+  assert.equal(path.anchor.owner, 'Archive');
+  assert.deepEqual(path.anchor.source, broken.source);
+  assert.deepEqual(path.diagnostic, { index: 1, code: 'call.element', rule: broken.id, source: broken.source });
+  assert.equal(paths.nearest('Independent'), undefined);
+  assert.equal(plan.local?.causeOf('Launch'), undefined);
+});
+
+test('При одинаковом расстоянии путь предпочитает прямой вызов, затем индекс диагностики', () => {
+  const ir = spec(['Collect', 'Wait', 'Read'].map(id => operation(id)), [
+    rule('waits', 'Collect', 'waitsFor', 'Wait'),
+    rule('reads', 'Collect', 'call', 'Site.read', 'Read'),
+    rule('bad-wait', 'Wait', 'requires', false),
+    rule('bad-read-a', 'Read', 'requires', false),
+    rule('bad-read-b', 'Read', 'requires', false),
+  ]);
+  const [wait, readA, readB] = ['bad-wait', 'bad-read-a', 'bad-read-b'].map(id =>
+    ({ severity: 'error', code: 'test.rule', message: id, rule: id }) as const);
+  const plan = planPartialValidation(ir, analyzeSpec(spec([], [])), [readB, wait, readA], [wait, readA, readB]);
+  const paths = plan.paths!;
+  const path = paths.explain(paths.nearest('Collect')!);
+  assert.equal(path.kind, 'dependency');
+  assert.equal(path.distance, 3);
+  assert.equal(path.edges[1].site, 'Site.read');
+  assert.equal(path.diagnostic.index, 1);
+  assert.deepEqual(plan.diagnosticIndices([plan.causeOf('Collect')!]), [0, 1, 2]);
+});
 
 test('У здорового пакета с общим скаляром те же связи, метрики и результаты, что в отдельном запуске', () => {
   const payload = { id: 'Label', kind: 'Scalar', base: 'string' } as const;
@@ -283,6 +342,14 @@ test('Неизвестный источник ошибки закрывает в
   assert.deepEqual(plan.diagnosticIndices(), [1, 2]);
   assert.deepEqual(plan.diagnosticIndices([plan.causeOf('First')!]), [1, 2]);
   assert.deepEqual(plan.diagnosticIndices([plan.causeOf('Second')!]), [2]);
+  const paths = plan.paths!;
+  assert.equal(paths.explain(paths.nearest('First')!).kind, 'dependency');
+  assert.deepEqual(paths.explain(paths.nearest('Second')!), {
+    kind: 'global-barrier',
+    diagnostic: { index: 2, code: 'test.unknown' },
+  });
+  const missing = planPartialValidation(ir, full, [unknown], []);
+  assert.deepEqual(missing.paths!.explain(missing.paths!.nearest('Second')!), { kind: 'global-barrier' });
   const causes = plan.soleCauses(new Map([[1, 4], [2, 5]]));
   assert.equal(causes.get(plan.causeOf('First')!), undefined);
   assert.equal(causes.get(plan.causeOf('Second')!), 5);
@@ -303,6 +370,14 @@ test('Циклическая модель и много потребителей
   assert.equal(plan.report.causes.length, 1);
   const cause = plan.blockedOperations.get('Read0')!;
   assert.deepEqual(plan.diagnosticIndices([cause]), [1, 2]);
+  const paths = plan.paths!;
+  const path = paths.explain(paths.nearest('Read0')!);
+  assert.equal(path.kind, 'dependency');
+  assert.equal(path.distance, 53);
+  assert.equal(path.edges.length, blockedPathEdgeLimit);
+  assert.equal(path.truncated, true);
+  assert.equal(path.anchor.id, 'T50');
+  assert.equal(path.diagnostic.index, 1);
   assert.equal(plan.soleCauses(new Map([[1, 10], [2, 11]])).has(cause), false);
   assert.equal(plan.soleCauses(new Map([[1, 10], [2, 10]])).get(cause), 10);
 });

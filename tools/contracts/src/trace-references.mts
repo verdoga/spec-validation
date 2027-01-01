@@ -171,11 +171,13 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
         const expected = call.step.expected!;
         if (expected.ref !== step.ref || expected.bindings && (!isDeepStrictEqual(expected.bindings, step.bindings) ||
             !isDeepStrictEqual(expected.value, step.value))) stop('INVALID_REFERENCE', 'Ссылки результата не совпадают', step);
-        publish(call);
+        index.atSource(step.source, () => publish(call));
       } else if (hasReturnReferences(step)) stop('INVALID_REFERENCE', 'Ссылка не привязана к вызову ' + step.alias, step);
     },
     finish() {
-      if (pending.size) for (const call of [...pending.values()].reverse()) publish(call);
+      if (pending.size) for (const call of [...pending.values()].reverse()) {
+        index.atSource(call.step.expected?.source, () => publish(call));
+      }
     },
   };
 }

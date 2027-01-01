@@ -3,6 +3,7 @@ import { graphMetrics, type Analysis } from './analysis.mjs';
 import { prepareGraph } from './contract-graph.mjs';
 import { causeDiagnostics, solePartialCauses, type PartialCause } from './partial-causes.mjs';
 import { contractDependencies } from './partial-dependencies.mjs';
+import { blockedPathEdgeLimit, type BlockerExplanation, type BlockingDiagnostic, type PartialDependencyEdge } from './partial-paths.mjs';
 import { protocolOf } from './termination.mjs';
 import { arrayType, useFixtureSubtypeSource } from './trace-types.mjs';
 import type { Diagnostic, Operation, Spec, StructuralGraph } from './model.mjs';
@@ -34,6 +35,9 @@ export type PartialAnalysisProjection = Omit<StaticAnalysis, 'metrics'> & {
   metrics: Partial<Analysis['metrics']> & Pick<Analysis['metrics'], 'protocols'>;
 };
 
+type DependencyLookup = 'type' | 'protocol';
+type NearestDiagnostic = { kind: 'dependency'; node: number; distance: number } | { kind: 'global-barrier' };
+
 export interface PartialValidationPlan {
   report: PartialAnalysisReport;
   spec: Spec;
@@ -47,7 +51,11 @@ export interface PartialValidationPlan {
   /** Сигнатуры нужны для чтения steps/history и явных ссылок на чужие вызовы. */
   supportOperations?: readonly Operation[];
   local?: PartialValidationPlan;
-  causeOf(id: string, kind?: 'type' | 'protocol'): number | undefined;
+  causeOf(id: string, kind?: DependencyLookup): number | undefined;
+  paths?: {
+    nearest(id: string, kind?: DependencyLookup): NearestDiagnostic | undefined;
+    explain(target: NearestDiagnostic): BlockerExplanation;
+  };
   diagnosticIndices(targets?: Iterable<number>): number[];
   soleCauses(causeByDiagnostic: ReadonlyMap<number, number>): ReadonlyMap<number, number>;
 }
@@ -100,6 +108,8 @@ function projection(ir: Spec, analysis: StaticAnalysis, blockers: readonly Diagn
   const graph = blockedTopologies ? context.local : context.connected;
   const protocols = blockedTopologies ? context.protocols : context.topologies;
   const seeds = new Map<number, Set<number>>(), global = new Set<number>(), blockerIndices = new Set<number>();
+  const details = new Map<number, BlockingDiagnostic>();
+  let globalDiagnostic: BlockingDiagnostic | undefined;
   let missingIndex = false;
   for (const diagnostic of blockers) {
     const index = indices.get(diagnostic);
@@ -107,13 +117,19 @@ function projection(ir: Spec, analysis: StaticAnalysis, blockers: readonly Diagn
     blockerIndices.add(index);
     const anchors = targets(diagnostic);
     if (!anchors.size) global.add(index);
+    if (!blockedTopologies) {
+      const {code, rule, source} = diagnostic;
+      const detail = {index, code, ...(rule !== undefined && {rule}), ...(source && {source})};
+      details.set(index, detail);
+      if (!anchors.size && (!globalDiagnostic || index < globalDiagnostic.index)) globalDiagnostic = detail;
+    }
     for (const node of anchors) {
       let entries = seeds.get(node);
       if (!entries) seeds.set(node, entries = new Set());
       entries.add(index);
     }
   }
-  const { causes, causeByNode } = graph.blocked(seeds);
+  const { causes, causeByNode, nearest } = graph.blocked(seeds, !blockedTopologies);
   const globalBarrier = global.size || missingIndex ? causes.push({ diagnosticIndices: [...global],
     dependencies: [], ...(missingIndex && { unknown: true }) }) - 1 : undefined;
   const joint = globalBarrier === undefined ? [] : Array.from({ length: globalBarrier }, (_, cause) =>
@@ -221,7 +237,7 @@ function projection(ir: Spec, analysis: StaticAnalysis, blockers: readonly Diagn
     blockedOperations: rows(ops.blocked), blockedProtocols: rows(machines.blocked), causes,
     ...(globalBarrier !== undefined && { globalBarrier }),
   };
-  function causeOf(id: string, kind?: 'type' | 'protocol') {
+  function nodeOf(id: string, kind?: DependencyLookup) {
     let name: string | undefined = id;
     while (name !== undefined) {
       const stateProtocol = name.includes('.') ? protocols.get(protocolOf(name)) : undefined;
@@ -229,15 +245,35 @@ function projection(ir: Spec, analysis: StaticAnalysis, blockers: readonly Diagn
         operations.get(ir.operationAliases[name]) : undefined);
       const node = kind === 'protocol' ? protocols.get(name) ?? stateProtocol : kind === 'type' ? context.known(name) :
         rules.get(name) ?? operation ?? stateProtocol ?? context.known(name) ?? context.graphTarget(name);
-      if (node !== undefined) return causeForNode(node);
+      if (node !== undefined) return node;
       name = arrayType(name);
     }
-    return globalBarrier;
+  }
+  function nearestDiagnostic(id: string, kind?: DependencyLookup): NearestDiagnostic | undefined {
+    const node = nodeOf(id, kind);
+    const row = node === undefined ? undefined : nearest.get(node);
+    if (node !== undefined && row) return { kind: 'dependency', node, distance: row.distance };
+    if (globalBarrier !== undefined) return { kind: 'global-barrier' };
+  }
+  function explain(target: NearestDiagnostic): BlockerExplanation {
+    if (target.kind === 'global-barrier') return { kind: 'global-barrier', ...(globalDiagnostic && {diagnostic:globalDiagnostic}) };
+    const { nodes } = context;
+    const { distance, diagnosticIndex, anchor } = nearest.get(target.node)!;
+    const edges: PartialDependencyEdge[] = [];
+    let from = target.node;
+    for (let i = 0; i < Math.min(distance, blockedPathEdgeLimit); i++) {
+      const { node, relation } = nearest.get(from)!.next!;
+      edges.push({ from: nodes[from], to: nodes[node], ...relation });
+      from = node;
+    }
+    return { kind: 'dependency', distance, start: nodes[target.node], anchor: nodes[anchor], edges,
+      diagnostic: details.get(diagnosticIndex)!, ...(distance > blockedPathEdgeLimit && { truncated: true }) };
   }
   return { report, spec, replaySpec, analysis: localAnalysis, operations: ops.allowed, protocols: machines.allowed,
     blockedOperations: ops.blocked, blockedProtocols: machines.blocked,
     ...(blockedTopologies && { supportOperations: ir.operations.filter(operation =>
       !ops.allowed.has(operation.id) && accepted(signatures.get(operation.id))) }),
-    causeOf, diagnosticIndices,
+    causeOf: (id, kind) => causeForNode(nodeOf(id, kind)), diagnosticIndices,
+    ...(!blockedTopologies && { paths: { nearest: nearestDiagnostic, explain } }),
     soleCauses: byDiagnostic => solePartialCauses(causes, byDiagnostic) };
 }

@@ -76,6 +76,8 @@ export type { CacheOptions, ProjectOptions, ValidationOptions, ValidationThresho
 export type { ExportedGraphs, GraphName, PartialAnalysisSection, ReportFormat, Skipped, ValidationMetrics,
   ValidationReport } from "./validation-report.mjs";
 export type { PartialAnalysisReport } from "./partial-validation.mjs";
+export type { BlockedScenarioPath, BlockerExplanation, BlockingDiagnostic, PartialDependencyEdge,
+  PartialDependencyNode, PartialDependencyRelation, ScenarioPathTarget } from "./partial-paths.mjs";
 export type { ValidationSummary, VerificationCheck, VerificationFinding, VerificationSummary } from "./validation-summary.mjs";
 export type { ValidationOmission, ValidationOmissionKind } from "./validation-omissions.mjs";
 export type { Coverage, Metric, MetricCoverage } from "./coverage.mjs";
@@ -380,6 +382,7 @@ async function validateProject(opts: ProjectOptions, result: ValidationReport, h
     linkedScenarios = scoped?.linked ?? run.scenarios;
     if (scoped && result.partialAnalysis) {
       if (scoped.blockedScenarios.length) result.partialAnalysis.blockedScenarios = scoped.blockedScenarios;
+      if (scoped.blockedScenarioPaths.length) result.partialAnalysis.blockedScenarioPaths = scoped.blockedScenarioPaths;
       if (scoped.linked.length) markScoped("scenarios");
       if (scoped.localCoverage) {
         result.partialAnalysis.coverage = scoped.localCoverage;

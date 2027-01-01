@@ -7,9 +7,12 @@ import { protocolOf } from './termination.mjs';
 import { typeIndex } from './trace-types.mjs';
 import type { Spec } from './model.mjs';
 import type { FixtureOptions } from './named-fixtures.mjs';
+import type { BlockedScenarioPath, BlockerExplanation, ScenarioPathTarget } from './partial-paths.mjs';
 import type { PartialValidationPlan } from './partial-validation.mjs';
 import type { ParsedScenario } from './scenario-model.mjs';
 import type { PartialAnalysisSection } from './validation-report.mjs';
+
+type VisitTarget = (index: number, id: string, kind: ScenarioPathTarget['kind']) => void;
 
 function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
     resolveType: ReturnType<typeof scenarioTypeResolver>) {
@@ -32,8 +35,8 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
     }
     return false;
   }
-  return (scenario: ParsedScenario, causes: Set<number>) => {
-    function inspect(value: unknown, type: string | undefined) {
+  return (scenario: ParsedScenario, visit: VisitTarget) => {
+    function inspect(stepIndex: number, value: unknown, type: string | undefined) {
       if (!type || !isObject(value) || !blockedSubtype && !hasBlockedTag(value)) return;
       // Штатный декодер различает метку типа и одноимённое поле данных,
       // выводит тип по дискриминатору. Ни одно правило модели не исполняется.
@@ -43,8 +46,7 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
       for (const item of pending) {
         if (!isObject(item)) continue;
         const type = explicitType(item) ?? fixtureType(item);
-        const cause = type === undefined ? undefined : causeOf(type, 'type');
-        if (cause !== undefined) causes.add(cause);
+        if (type !== undefined) visit(stepIndex, type, 'type');
         for (const child of Object.values(item)) if (isObject(child)) pending.add(child);
       }
     }
@@ -52,18 +54,71 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
     for (const step of scenario.steps) if (step.action === 'call') {
       calls.set(step.alias, source.operationAliases[step.op] ?? step.op);
     }
-    for (const step of scenario.steps) {
-      if (step.action === 'given' || step.action === 'result') inspect(step.value, resolveType(step.type));
-      else if (step.action === 'snapshot') inspect(step.value, snapshots.get(calls.get(step.alias) ?? ''));
-      else if (step.action === 'state') inspect(step.value, scopes.get(protocolOf(step.state)));
+    for (const [index, step] of scenario.steps.entries()) {
+      if (step.action === 'given' || step.action === 'result') inspect(index, step.value, resolveType(step.type));
+      else if (step.action === 'snapshot') inspect(index, step.value, snapshots.get(calls.get(step.alias) ?? ''));
+      else if (step.action === 'state') inspect(index, step.value, scopes.get(protocolOf(step.state)));
       else if (step.action === 'call') {
         const owner = calls.get(step.alias)!;
         const signature = parameters.get(owner);
-        inspect(step.receiver?.value, receivers.get(owner)?.args[0]);
-        for (const argument of step.parameters) inspect(argument.value, signature?.get(argument.name));
+        inspect(index, step.receiver?.value, receivers.get(owner)?.args[0]);
+        for (const argument of step.parameters) inspect(index, argument.value, signature?.get(argument.name));
       }
     }
   };
+}
+
+export function scenarioBlockers(source: Spec, causeOf: PartialValidationPlan['causeOf']) {
+  const resolveType = scenarioTypeResolver(source);
+  const checkFixtures = fixtureCauses(source, causeOf, resolveType);
+  return (scenario: ParsedScenario, visitBlocked?: VisitTarget) => {
+    const causes = new Set<number>();
+    const visit: VisitTarget = (index, id, kind) => {
+      const cause = causeOf(id, kind === 'operation' ? undefined : kind);
+      if (cause === undefined) return;
+      causes.add(cause);
+      visitBlocked?.(index, id, kind);
+    };
+    for (const [index, step] of scenario.steps.entries()) {
+      if (step.action === 'call') visit(index, step.op, 'operation');
+      else if (step.action === 'given' || step.action === 'result') visit(index, resolveType(step.type), 'type');
+      else if (step.action === 'state') visit(index, step.state, 'protocol');
+    }
+    checkFixtures(scenario, visit);
+    return causes;
+  };
+}
+
+function explainScenario(item: ParsedScenario, paths: NonNullable<PartialValidationPlan['paths']>) {
+  type PathTarget = NonNullable<ReturnType<typeof paths.nearest>>;
+  let best: { index: number; target: ScenarioPathTarget; nearest: PathTarget } | undefined;
+  const distance = (target: PathTarget) => target.kind === 'dependency' ? target.distance : Infinity;
+  const visit: VisitTarget = (index, id, kind) => {
+    const nearest = paths.nearest(id, kind === 'operation' ? undefined : kind);
+    if (!nearest) return;
+    if (best) {
+      const length = distance(nearest), previous = distance(best.nearest);
+      const isCall = kind === 'operation', previousCall = best.target.kind === 'operation';
+      if (length > previous || length === previous &&
+        (previousCall && !isCall || isCall === previousCall && best.index <= index)) return;
+    }
+    best = { index, target: { id, kind }, nearest };
+  };
+  function finish(): BlockedScenarioPath | undefined {
+    if (!best) return;
+    return scenarioPath(item, best.index, best.target, paths.explain(best.nearest));
+  }
+  return { visit, finish };
+}
+
+function scenarioPath(item: ParsedScenario, index: number, target: ScenarioPathTarget,
+    explanation: BlockerExplanation): BlockedScenarioPath {
+  const step = item.steps[index];
+  if (!step) return { id: item.id, name: item.name, source: item.source, target, ...explanation };
+  const call = step.action === 'call' ? { operation: step.op, alias: step.alias,
+    ...(step.parent && {parent:step.parent}), ...(step.site && {site:step.site}) } : undefined;
+  return { id: item.id, name: item.name, step: { index, action: step.action, source: step.source, target, ...(call && {call}) },
+    ...explanation };
 }
 
 export async function runPartialScenarios(source: Spec, plan: PartialValidationPlan, options: FixtureOptions & {
@@ -71,30 +126,34 @@ export async function runPartialScenarios(source: Spec, plan: PartialValidationP
   features: readonly string[];
   measureCoverage: boolean;
 }) {
-  const {spec, causeOf} = plan;
+  const {spec, causeOf, paths} = plan;
   const blockedScenarios: NonNullable<PartialAnalysisSection['blockedScenarios']> = [];
+  const blockedScenarioPaths: BlockedScenarioPath[] = [];
   const model = plan.report.status === 'blocked' ? null : plan.replaySpec;
-  const resolveType = scenarioTypeResolver(source);
-  const checkFixtures = fixtureCauses(source, causeOf, resolveType);
+  const findBlockers = scenarioBlockers(source, causeOf);
   const run = await runScenarios(model, {...options, measureCoverage:false}, item => {
-    const causes = new Set<number>();
-    for (const step of item.steps) {
-      const cause = step.action === 'call' ? causeOf(step.op) :
-        step.action === 'given' || step.action === 'result' ? causeOf(resolveType(step.type), 'type') :
-        step.action === 'state' ? causeOf(step.state, 'protocol') : undefined;
-      if (cause !== undefined) causes.add(cause);
-    }
-    checkFixtures(item, causes);
+    const explanation = paths && explainScenario(item, paths);
+    const causes = findBlockers(item, explanation?.visit);
     if (!causes.size) return true;
     blockedScenarios.push({id:item.id, causes:[...causes]});
+    const path = explanation?.finish();
+    if (path) blockedScenarioPaths.push(path);
     return false;
   }, {
     causeOf: id => causeOf(id, 'type'),
-    skip: (item, cause) => blockedScenarios.push({ id: item.id, causes: [cause] }),
+    skip: (item, cause, id, position) => {
+      blockedScenarios.push({ id: item.id, causes: [cause] });
+      const nearest = paths?.nearest(id, 'type');
+      if (nearest && paths) {
+        const index = position ? item.steps.findIndex(step => step.source === position) : -1;
+        blockedScenarioPaths.push(scenarioPath(item, index, { kind: 'type', id }, paths.explain(nearest)));
+      }
+    },
   });
   // Независимое измерение имеет знаменатель только из доступной части модели.
   const linked = run.scenarios.filter(scenario => scenario.hits);
   const coverage = options.measureCoverage && linked.length ?
     measure(spec, linked, {}, run.diagnostics) : undefined;
-  return {...run, linked, blockedScenarios, localCoverage:coverage?.status === 'evaluated' ? coverage : undefined};
+  return {...run, linked, blockedScenarios, blockedScenarioPaths,
+    localCoverage:coverage?.status === 'evaluated' ? coverage : undefined};
 }

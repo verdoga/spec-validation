@@ -12,7 +12,7 @@ import { PROJECT } from "../spec_validation/runtime.mjs";
 
 const suite = ["--suite", "suite.json"];
 interface Percent { percent: number | null }
-interface Report extends Pick<ValidationReport, "feasibility" | "changes" | "priorities"> {
+interface Report extends Pick<ValidationReport, "feasibility" | "changes" | "priorities" | "partialAnalysis"> {
   stage: string;
   focus?: FocusReport;
   limits?: ComputeLimits;
@@ -118,6 +118,39 @@ test("проверки TypeSpec и контрактов используют о�
   assert.deepEqual(one.map(item => item.id), ["contracts"]);
   assert.equal(contract(one).report.coverage.flows.percent, 100);
   assert.deepEqual(snapshot(root), before);
+});
+
+test("общий CLI показывает путь блокировки только для выбранного feature", t => {
+  const temp = temporaryDirectory();
+  t.after(temp.close);
+  writeFileSync(join(temp.path, "main.tsp"), `import "@spec-validation/contracts";
+using Spec;
+enum Site { start }
+@requires(#{path:"arg.missing"}) op start(): void;
+@call(Site.start, start) op collect(): void;
+`);
+  const feature = (name: string) => `Feature: Collection
+  Scenario: ${name}
+    When I call collect() as result
+    Then result is void
+`;
+  writeFileSync(join(temp.path, "selected.feature"), feature("Collect"));
+  writeFileSync(join(temp.path, "ignored.feature"), feature("Ignore"));
+  const args = ["--check", "contracts", "--stage", "scenarios", "--feature", "selected.feature"];
+  const {report} = contract(results(temp.path, 1, ...args));
+  const [path] = report.partialAnalysis!.blockedScenarioPaths!;
+  assert.equal(report.partialAnalysis!.blockedScenarioPaths!.length, 1);
+  assert.equal(path.kind, "dependency");
+  assert.equal(path.name, "Collect");
+  assert.equal(path.distance, 3);
+  assert.equal(path.edges[1].kind, "call");
+  assert.equal(path.edges[1].site, "Site.start");
+  assert.equal(report.diagnostics[path.diagnostic.index].code, "condition.path");
+  const text = spawnSync(process.execPath, [join(PROJECT, "validate.mjs"), "--root", temp.path, ...args],
+    {cwd:temp.path, encoding:"utf8", timeout:30_000});
+  assert.equal(text.status, 1, text.stderr);
+  assert.match(text.stderr, /Collect \(selected\.feature:3:\d+\).*collect as result.*Site\.start.*condition\.path/);
+  assert.doesNotMatch(text.stdout + text.stderr, /ignored\.feature|Ignore/);
 });
 
 test("новые этапы доступны в наборе, каталоге и в полном запуске с независимыми пропусками", t => {

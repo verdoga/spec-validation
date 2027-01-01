@@ -203,6 +203,13 @@ test("Gherkin разбирается даже после ошибки компи
   const cause = scope.blockedOperations.find(item => item.id === "Shop.buy")!.cause;
   assert.deepEqual(scope.blockedScenarios, [{id:broken.scenarios[0].id, causes:[cause]}]);
   assert.ok(scope.causes[cause].diagnosticIndices.some(index => broken.diagnostics[index].code === "condition.contradiction"));
+  const args = ["--stage", "scenarios", "--feature", "buy.feature"];
+  const json = command(root, 1, ...args);
+  assert.equal(json.partialAnalysis.blockedScenarioPaths[0].step.call.operation, "Shop.buy");
+  assert.equal(json.partialAnalysis.blockedScenarioPaths[0].diagnostic.code, "condition.contradiction");
+  const text = spawnSync(process.execPath, [cli, "--root", root, ...args], {encoding:"utf8", timeout:10_000});
+  assert.equal(text.status, 1, text.stderr);
+  assert.match(text.stdout, /Buy \(buy\.feature:3:\d+\).*Shop\.buy as x.*condition\.contradiction/);
 });
 
 test("CLI, ESM и общая проверка дают одинаковую оценку для выбранных видов мутаций", async () => {

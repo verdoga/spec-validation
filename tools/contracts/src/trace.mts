@@ -1,7 +1,7 @@
 import { contractGraph, prepareGraph } from './contract-graph.mjs';
 import { evaluateCondition } from './conditions.mjs';
 import { branchId, byMetric, hasBranches, outcomeId, predicate, type Hits } from './coverage.mjs';
-import { typeIndex, type TypeIndex } from './trace-types.mjs';
+import { typeIndex, type SelectFixtureSubtype, type TypeIndex } from './trace-types.mjs';
 import { canonicalScenarioTypes, scenarioTypeResolver } from './scenario-type-aliases.mjs';
 import { invariantIndex, valueInvariants } from './value-invariants.mjs';
 import { fixtureLabel } from './named-fixtures.mjs';
@@ -148,7 +148,7 @@ function addRule(groups: Map<string, Rule[]>, key: string, rule: Rule) {
   else groups.set(key, [rule]);
 }
 
-function buildRuntime(ir: Spec, selectSubtype?: (id: string) => void) {
+function buildRuntime(ir: Spec, selectSubtype?: SelectFixtureSubtype) {
   const index = typeIndex(ir, selectSubtype);
   const byId = new Map(ir.operations.map(op => [op.id, op])), parameters = new Map<Operation, Signature>();
   const byOwner = new Map<string, Rule[]>(), timed = new Map<string, Rule[]>();
@@ -171,7 +171,7 @@ function buildRuntime(ir: Spec, selectSubtype?: (id: string) => void) {
 
 // Индексы живут один проход по набору. Сами сценарии, наблюдения, истории
 // протоколов и индексы событий независимы даже при повторе того же сценария.
-export function createSimulator(ir: Spec, selectSubtype?: (id: string) => void) {
+export function createSimulator(ir: Spec, selectSubtype?: SelectFixtureSubtype) {
   const runtime = buildRuntime(ir, selectSubtype);
   const resolveType = scenarioTypeResolver(ir, runtime.index.types);
   const canonical = (item: Scenario) => ir.typeAliases ? canonicalScenarioTypes(item, resolveType) : item;
@@ -233,7 +233,7 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
       case 'state': {
         const parent = step.action === 'snapshot' ? returns.parents.get(step.alias)
           : step.initial ? undefined : calls.at(-1)?.step.parent;
-        states.observe(step, values, names, returns.unavailable, parent);
+        index.atSource(step.source, () => states.observe(step, values, names, returns.unavailable, parent));
         continue;
       }
       case 'time':
@@ -243,9 +243,9 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
       case 'given': {
         if (step.fixture && step.fixture.file === undefined) fail('UNKNOWN_FIXTURE', 'Для загрузки используйте runScenarios');
         if (!index.known(step.type)) fail('UNKNOWN_TYPE', 'Неизвестный тип ' + step.type);
-        const fixture = index.normalize(step.value, step.type, {}, step.alias);
+        const fixture = index.atSource(step.source, () => index.normalize(step.value, step.type, {}, step.alias));
         if (fixture.error !== undefined) stop('TYPE_MISMATCH', fixture.error, step, undefined, { path: fixture.path });
-        checkValue(fixture.value, step.type, step.alias, step);
+        index.atSource(step.source, () => checkValue(fixture.value, step.type, step.alias, step));
         values.set(step.alias, { type: step.type, value: fixture.value, origin: step.alias, position: values.size });
         continue;
       }
@@ -263,7 +263,7 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
       fail('UNBOUND_CALL', 'Нет привязки шага ' + step.site);
     }
     const signature = signatureOf(op, parameters);
-    const { arg, metadata } = params(step, signature, inputs, fail, parent);
+    const { arg, metadata } = index.atSource(step.source, () => params(step, signature, inputs, fail, parent));
     const type = step.expected?.type ?? (op.returns.length === 1 ? op.returns[0] : undefined);
     const negative = target === step;
     if (!type && (!negative || item.steps.at(-2) !== step)) fail('RESULT_REQUIRED', 'Укажите исход для ' + step.alias);
@@ -276,16 +276,19 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
     } else if (returning) result = undefined;
     else if (step.expected && result !== undefined) {
       // При единственном исходе API может передать только данные.
-      const fixture = index.normalize(result, type!, {}, 'result');
+      const fixture = index.atSource(step.expected.source, () => index.normalize(result, type!, {}, 'result'));
       if (fixture.error !== undefined) stop('RESULT_VALUE', fixture.error, step.expected);
       result = fixture.value;
     } else if (type && isLiteral(type)) result = JSON.parse(type);
-    if (type && !negative && !returning) checkValue(result, type, 'result', step.expected ?? step);
+    if (type && !negative && !returning) {
+      const observed = step.expected ?? step;
+      index.atSource(observed.source, () => checkValue(result, type, 'result', observed));
+    }
     metadata.result = { type, origin: step.alias };
     const vars = variables(values, metadata, returns.unavailable, step.parent, calls.length);
     let rules = byOwner.get(op.id) ?? [];
     if (change && owner === op.id) rules = modified ??= rules.map(r => r === change.rule ? change.replacement : r);
-    const receiver = states.receiver(step, rules, values, returns.unavailable);
+    const receiver = index.atSource(step.source, () => states.receiver(step, rules, values, returns.unavailable));
     const call: Call = {
       ...(receiver && { receiver }),
       step, op, type, result, protocols: new Map(), flowRules: new Map(), parent,
@@ -537,7 +540,8 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
       const { arg, metadata } = current.context;
       for (const name of Object.keys(arg)) {
         const path = `arg.${name}` as const;
-        checkValue(arg[name], metadata[path].type, path, step, { model: current.op.id + '::parameters', name });
+        const model = current.op.id + '::parameters';
+        index.atSource(step.source, () => checkValue(arg[name], metadata[path].type, path, step, { model, name }));
       }
       for (const r of current.rules) {
         if (r.kind === 'requires' && !test(r, current, 'state', true)) {

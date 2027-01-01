@@ -8,6 +8,7 @@ import { timingPolicy } from './timing.mjs';
 import { arrayType } from './trace-types.mjs';
 import { protocolOf } from './termination.mjs';
 import type { Diagnostic, Rule, SourceLocation, Spec } from './model.mjs';
+import type { PartialDependencyNode } from './partial-paths.mjs';
 
 const references = new Set(['finally', 'forbids', 'waitsFor', 'compensates']);
 const resourceKinds = new Set(['reads', 'writes', 'creates', 'invalidates', 'consumes', 'emits', 'handles', 'trigger',
@@ -40,10 +41,16 @@ function forExpression(value: unknown, visit: (operator: string, value: unknown)
 
 export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavior?: MultiDirectedGraph) {
   const connected = dependencyGraph(), local = dependencyGraph();
+  const nodes: PartialDependencyNode[] = [];
+  function connectedLink(from: number, to: number | undefined, kind: string, site?: string) {
+    connected.link(from, to, { kind, direction: 'forward', ...(site !== undefined && { site }) });
+  }
+  function connectedJoin(from: number, to: number | undefined, kind: string, site?: string) {
+    connected.join(from, to, { kind, direction: 'forward', ...(site !== undefined && { site }) });
+  }
   const graph = {
-    node() { local.node(); return connected.node(); },
-    link(from: number, to: number | undefined) { connected.link(from, to); local.link(from, to); },
-    join(left: number, right: number | undefined) { connected.join(left, right); local.join(left, right); },
+    node(attributes: PartialDependencyNode) { local.node(); nodes.push(attributes); return connected.node(); },
+    link(from: number, to: number | undefined, kind: string) { connectedLink(from, to, kind); local.link(from, to); },
   };
   const entities = new Map<string, number>(), operations = new Map<string, number>(), types = new Map<string, number>();
   const definitions = new Map<string, number>();
@@ -52,13 +59,13 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
   const referencesBySource = new Map<string, Set<number>>(), ruleOwner = new Map<Rule, number>();
   const hubs = new Map<string, number>(), snapshots = new Map<string, number>();
   const structuralOwners = new Map<string, number>(), operationGraphOwners = new Map<string, number>();
-  function put(index: Map<string, number>, id: string) {
+  function put(index: Map<string, number>, id: string, kind: PartialDependencyNode['kind'] = 'declaration') {
     let node = index.get(id);
-    if (node === undefined) index.set(id, node = graph.node());
+    if (node === undefined) index.set(id, node = graph.node({ id, kind }));
     return node;
   }
   const entity = (id: string) => put(entities, id);
-  const hub = (kind: string, id: string) => put(hubs, kind + ':' + id);
+  const hub = (kind: string, id: string) => put(hubs, kind + ':' + id, 'group');
   const known = (id: unknown) => typeof id === 'string' ? entities.get(id) : undefined;
   function source(location: SourceLocation | undefined, target: number) {
     if (!location) return;
@@ -75,8 +82,8 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     // В IR прямого API массив может быть задан ссылкой T[], без узла Array.
     while (name !== undefined) {
       const resolved = (declarationOnly ? undefined : parameterOwner.get(name)) ?? index.get(name);
-      const dependency = resolved ?? put(index, name);
-      graph.link(parent, dependency);
+      const dependency = resolved ?? put(index, name, declarationOnly ? 'type-declaration' : 'type');
+      graph.link(parent, dependency, 'type');
       if (resolved !== undefined) break;
       parent = dependency;
       name = arrayType(name);
@@ -84,10 +91,11 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
   }
 
   for (const op of ir.operations) {
-    const id = entity(op.id), signature = graph.node();
+    const id = entity(op.id), signature = graph.node({ id: op.id, kind: 'signature', source: op.source });
+    nodes[id] = { id: op.id, kind: 'operation', source: op.source };
     operations.set(op.id, id);
     signatures.set(op.id, signature);
-    graph.link(id, signature);
+    graph.link(id, signature, 'signature');
     entities.set(op.id + '::parameters', id);
     parameterOwner.set(op.id + '::parameters', signature);
     for (const parameter of op.parameters) {
@@ -98,9 +106,11 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     source(op.source, id);
   }
   for (const type of ir.types) {
-    const id = entity(type.id), declaration = put(definitions, type.id);
+    const id = entity(type.id), declaration = put(definitions, type.id, 'type-declaration');
+    if (nodes[id].kind !== 'operation') nodes[id] = { id: type.id, kind: 'type', source: type.source };
+    nodes[declaration].source = type.source;
     types.set(type.id, id);
-    graph.link(id, declaration);
+    graph.link(id, declaration, 'declaration');
     function field(name: string) {
       entities.set(name, id);
       definitions.set(name, declaration);
@@ -115,18 +125,23 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
   }
   for (const rule of ir.rules) {
     if (rule.kind === 'protocol') {
-      const declaration = put(protocols, rule.owner), topology = put(topologies, rule.owner);
-      graph.link(declaration, entity(rule.owner));
-      graph.link(topology, declaration);
+      const declaration = put(protocols, rule.owner, 'protocol'), topology = put(topologies, rule.owner, 'protocol-topology');
+      nodes[declaration].source ??= rule.source;
+      nodes[topology].source ??= rule.source;
+      graph.link(declaration, entity(rule.owner), 'declaration');
+      graph.link(topology, declaration, 'declaration');
     }
-    if (rule.kind === 'snapshot') snapshots.set(rule.owner, put(rules, rule.id));
+    if (rule.kind === 'snapshot') snapshots.set(rule.owner, put(rules, rule.id, 'rule'));
   }
   for (const rule of ir.rules) {
-    const node = put(rules, rule.id);
+    const node = put(rules, rule.id, 'rule');
+    const [site, callee] = rule.args;
+    nodes[node] = { id: rule.id, kind: 'rule', owner: rule.owner, ruleKind: rule.kind, source: rule.source,
+      ...(rule.kind === 'call' && typeof site === 'string' && typeof callee === 'string' && { call: { site, operation: callee } }) };
     const owner = rule.subject?.model ?? rule.subject?.type ?? rule.owner;
     const subject = rule.kind === 'protocol' ? protocols.get(owner)! : entity(owner);
     ruleOwner.set(rule, subject);
-    connected.join(node, subject);
+    connectedJoin(subject, node, 'rule');
     local.link(subject, node);
     if (!entities.has(rule.owner)) entities.set(rule.owner, subject);
     source(rule.source, subject);
@@ -138,13 +153,14 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     if (attributes.kind === 'Namespace') return;
     const node = entity(id);
     structuralOwners.set(id, node);
+    nodes[node].source ??= attributes.source;
     source(attributes.source, definitions.get(id) ?? node);
   });
   structural?.forEachEdge((_, attributes, from, to) => {
     if (containment.has(attributes.kind)) return;
     const start = signatures.get(from) ?? parameterOwner.get(from) ?? structuralOwners.get(from);
     const end = signatures.get(to) ?? parameterOwner.get(to) ?? structuralOwners.get(to);
-    if (start !== undefined) graph.link(start, end);
+    if (start !== undefined) graph.link(start, end, attributes.kind);
   });
 
   for (const op of ir.operations) {
@@ -166,14 +182,14 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
   }
 
   const allProtocols = hub('protocols', ''), allOperations = hub('operations', ''), allTypes = hub('types', '');
-  for (const node of operations.values()) connected.link(allOperations, node);
-  for (const { id } of ir.types) graph.link(allTypes, definitions.get(id));
+  for (const node of operations.values()) connectedLink(allOperations, node, 'event');
+  for (const { id } of ir.types) graph.link(allTypes, definitions.get(id), 'type');
   const dataProtocols = hub('snapshots/protocols', 'data');
   let reservedData = false;
   for (const [name, node] of protocols) {
     const topology = topologies.get(name)!;
     local.link(allProtocols, node);
-    connected.link(allProtocols, topology);
+    connectedLink(allProtocols, topology, 'protocol');
     let parent = name;
     let localChild = node, connectedChild = topology;
     // Префикс хранит дочерние протоколы через соседние уровни, по одному ребру.
@@ -181,20 +197,20 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
       parent = parent.slice(0, end);
       const knownPrefix = hubs.has('protocol-prefix:' + parent);
       const prefix = hub('protocol-prefix', parent);
-      connected.link(prefix, connectedChild);
+      connectedLink(prefix, connectedChild, 'protocol-prefix');
       local.link(prefix, localChild);
       if (knownPrefix) break;
       connectedChild = localChild = prefix;
     }
     if (name === 'data' || name.startsWith('data.')) {
       reservedData = true;
-      connected.join(dataProtocols, topology);
+      connectedJoin(dataProtocols, topology, 'snapshot');
     }
   }
   function readProtocol(node: number, name: string) {
     const prefix = hubs.get('protocol-prefix:' + name);
     local.link(node, protocols.get(name) ?? prefix);
-    connected.link(node, topologies.get(name) ?? prefix);
+    connectedLink(node, topologies.get(name) ?? prefix, 'protocol-read');
   }
   function path(node: number, owner: string, value: unknown, history = false) {
     if (typeof value !== 'string') return false;
@@ -204,7 +220,7 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     const name = history ? value : dot === -1 ? '' : value.slice(dot + 1);
     const snapshot = (history || root !== 'state') && (!name || name === 'data' || name.startsWith('data.'));
     if (snapshot) local.link(node, snapshots.get(owner));
-    if (!name) graph.link(node, allProtocols);
+    if (!name) graph.link(node, allProtocols, 'protocol-read');
     else if (!snapshot || !snapshots.has(owner)) readProtocol(node, name);
     return true;
   }
@@ -222,7 +238,7 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
   }
   function event(node: number, name: string) {
     local.link(node, signatures.get(name));
-    connected.link(node, operations.get(name));
+    connectedLink(node, operations.get(name), 'event');
   }
   function expression(node: number, rule: Rule, value: unknown, captured = false) {
     const { owner } = rule;
@@ -233,19 +249,19 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
       if (historyOps.has(operator) && path(node, owner, operand, true)) statePath = true;
       if (temporalOps.has(operator)) {
         temporal = true;
-        connected.link(node, allOperations);
+        connectedLink(node, allOperations, 'event');
       }
       if (orderOps.has(operator) && Array.isArray(operand)) for (let i = 0; i < 2; i++) {
         const name = literal(own(operand, i));
         if (typeof name === 'string') event(node, name);
-        else connected.link(node, allOperations);
+        else connectedLink(node, allOperations, 'event');
       }
       if ((operator === 'is' || operator === 'isAssignable') && Array.isArray(operand)) {
         const type = literal(own(operand, 1));
         // Тип сравнивается по имени и наследованию. Здесь не проверяется
         // значение правого операнда на соответствие инвариантам этого типа.
         if (typeof type === 'string') typeLink(node, type, true);
-        else graph.link(node, allTypes);
+        else graph.link(node, allTypes, 'type');
       }
     });
     // На другом шаге event и old/new могут обратиться к чужой сигнатуре и
@@ -269,7 +285,7 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
         if (typeof state !== 'string') return;
         const name = protocolOf(state);
         local.link(node, protocols.get(name));
-        connected.join(node, topologies.get(name));
+        connectedJoin(node, topologies.get(name), kind);
       }
       transition(a);
       if (kind === 'transition') transition(b);
@@ -280,13 +296,13 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     if (kind === 'snapshot') {
       typeLink(node, a);
       typeLink(node, b);
-      if (typeof a === 'string') connected.join(node, hub('snapshot', a));
-      if (reservedData) connected.join(node, dataProtocols);
+      if (typeof a === 'string') connectedJoin(node, hub('snapshot', a), 'snapshot');
+      if (reservedData) connectedJoin(node, dataProtocols, 'snapshot');
     }
     if (kind === 'call') {
       typeLink(node, a);
       if (typeof b === 'string') {
-        connected.join(node, entity(b));
+        connectedJoin(node, entity(b), 'call', typeof a === 'string' ? a : undefined);
         local.link(node, signatures.get(b));
       }
       if (typeof a === 'string') operationGraphOwners.set(owner + '#' + a, subject);
@@ -298,11 +314,11 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
       expression(node, rule, collectionExpr(own(c, 'forEach')));
     }
     if (references.has(kind) && typeof a === 'string') {
-      connected.link(node, entity(a));
+      connectedLink(node, entity(a), kind);
       local.link(node, signatures.get(a));
     }
     if (kind === 'derive' && typeof e === 'string') {
-      connected.join(node, entity(e));
+      connectedJoin(node, entity(e), kind);
       local.link(node, signatures.get(e));
     }
     if (kind === 'returnFlow' || kind === 'inputFlow' || kind === 'flow' || kind === 'derive') {
@@ -317,7 +333,7 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
       typeLink(node, b);
     }
     if (resourceKinds.has(kind) && typeof a === 'string' && a && !['""', 'void', 'null', 'never'].includes(a)) {
-      connected.join(node, hub('resource', a));
+      connectedJoin(node, hub('resource', a), kind);
       typeLink(node, a);
     }
     expression(node, rule, timingPolicy(kind) ? a : predicate(rule), behavior?.hasNode(id) === true);
@@ -348,11 +364,11 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     // Графы разрешают скрытые в выражении ссылки на событие и владельца
     // фактического операнда. Обратная связь нужна у настоящей передачи,
     // но не при чтении типа, запрете входа или проверке его имени.
-    const resolve = attributes.kind === 'event' || attributes.kind === 'operand' ? connected.link :
-      dataConnections.has(attributes.kind) ? connected.join : undefined;
+    const resolve = attributes.kind === 'event' || attributes.kind === 'operand' ? connectedLink :
+      dataConnections.has(attributes.kind) ? connectedJoin : undefined;
     if (resolve) {
-      resolve(rule, graphOwner(from, fromAttrs));
-      resolve(rule, graphOwner(to, toAttrs));
+      resolve(rule, graphOwner(from, fromAttrs), attributes.kind);
+      resolve(rule, graphOwner(to, toAttrs), attributes.kind);
     }
   });
 
@@ -386,6 +402,6 @@ export function contractDependencies(ir: Spec, data?: MultiDirectedGraph, behavi
     if (data?.hasNode(id)) return graphOwner(id, data.getNodeAttributes(id));
     if (behavior?.hasNode(id)) return graphOwner(id, behavior.getNodeAttributes(id));
   }
-  return { connected, local, operations, types, definitions, protocols, topologies, signatures, rules,
+  return { connected, local, nodes, operations, types, definitions, protocols, topologies, signatures, rules,
     known, targets, ruleOwner, structuralOwners, graphOwner, graphTarget, shellKinds, containment };
 }

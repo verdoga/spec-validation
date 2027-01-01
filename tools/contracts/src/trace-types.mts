@@ -6,7 +6,7 @@ import { discriminatorKey, fixtureSubtypes } from './fixture-subtypes.mjs';
 import { explicitType, fixtureType, inferredType, isOpaque, opaqueValue, sameFixtureTypes, typedModel,
   type FixtureObject, type FixtureValue } from './fixture-values.mjs';
 import { projectOrigin, type Origin } from './trace-origin.mjs';
-import type { Constraints, Parameter, Spec, SpecType } from './model.mjs';
+import type { Constraints, Parameter, SourceLocation, Spec, SpecType } from './model.mjs';
 
 interface Ambiguity { message: string; path: string }
 type Decoded = { value: FixtureValue; ambiguity?: Ambiguity; error?: never; reason?: never; resource?: never };
@@ -18,6 +18,7 @@ export type Normalized = Omit<Decoded, 'ambiguity'> | Omit<Rejected, 'unknownFie
 type Normalize = (input: unknown, type: string, limit?: Constraints, path?: string, depth?: number,
   memo?: NormalizationMemo) => Normalized;
 export type TypeIndex = ReturnType<typeof typeIndex>;
+export type SelectFixtureSubtype = (id: string, source?: SourceLocation) => void;
 export type ResultValueKind = 'number' | 'string' | 'boolean' | 'null' | 'array' | 'object' | 'opaque';
 export const normalizationCaps = { work: 500_000, depth: 64 } as const;
 
@@ -139,7 +140,15 @@ class PatternLimit extends Error {
   constructor(readonly path: string) { super(path + ' превышен лимит проверки @pattern'); }
 }
 
-export function typeIndex(ir: Pick<Spec, 'types'>, selectSubtype?: (id: string) => void) {
+export function typeIndex(ir: Pick<Spec, 'types'>, selectSubtype?: SelectFixtureSubtype) {
+  let source: SourceLocation | undefined;
+  function atSource<T>(location: SourceLocation | undefined, check: () => T): T {
+    if (!selectSubtype) return check();
+    const previous = source;
+    source = location;
+    try { return check(); }
+    finally { source = previous; }
+  }
   const patterns = new Map<string, PatternTest>();
   const types = new Map(ir.types.map(type => [type.id, type]));
   const enums = new Map<SpecType, { members: Map<string, string | number>; values: Set<string | number> }>();
@@ -174,7 +183,8 @@ export function typeIndex(ir: Pick<Spec, 'types'>, selectSubtype?: (id: string) 
   const inferSubtype = fixtureSubtypes(subtypeTypes, subtypeAncestry, discriminator, literal, normalizationCaps.work);
   // В частичном прогоне выбор варианта видит все декларации, правила
   // по-прежнему берутся из проекции. Проверяем блокировку после декодирования.
-  const fullNormalize: Normalize | undefined = full && selectSubtype ? typeIndex({ types: full }, selectSubtype).normalize : undefined;
+  const fullNormalize: Normalize | undefined = full && selectSubtype ?
+    typeIndex({ types: full }, id => selectSubtype(id, source)).normalize : undefined;
   const fields = new Map<string, Map<string, Parameter>>(), unions = new Map<string, ReturnType<typeof expand>>();
   function properties(type: string) {
     if (!fields.has(type)) {
@@ -516,7 +526,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>, selectSubtype?: (id: string) 
         function inspect(item: object, level: number): boolean {
           if (level > normalizationCaps.depth) return false;
           const type = fixtureType(item);
-          if (type !== undefined) selectSubtype?.(type);
+          if (type !== undefined) selectSubtype?.(type, source);
           const children = Array.isArray(item) ? item : Object.values(item);
           if ((scanRemaining -= children.length) < 0) return false;
           for (let i = 0; i < children.length; i++) {
@@ -761,6 +771,6 @@ export function typeIndex(ir: Pick<Spec, 'types'>, selectSubtype?: (id: string) 
 
   return {
     known, accepts, normalize, mismatch, project, flowTypes, targetTypes, templateTargets, referenceType, assignable, types, variants, properties,
-    valueKind, memberValue, scalar,
+    valueKind, memberValue, scalar, atSource,
   };
 }
