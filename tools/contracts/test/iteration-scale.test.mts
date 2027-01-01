@@ -30,6 +30,34 @@ test('forEach обходит общие ветви и циклы объедин�
   assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['call.collection']);
 });
 
+test('forEach проверяет общий путь исходов шага одним обходом', () => {
+  const outcomes = Array.from({ length: 200 }, (_, i) => 'Loaded' + i);
+  const variants = Array.from({ length: 250 }, (_, i) => 'Bundle' + i);
+  const types = [
+    { id: 'Values', kind: 'Array', element: 'string' },
+    { id: 'Shared', kind: 'Union', variants: [...variants, 'Empty'] },
+    { id: 'Empty', kind: 'Model', properties: [] },
+    { id: 'NoKeys', kind: 'Model', properties: [{ name: 'payload', type: 'Empty' }] },
+    ...variants.map(id => ({ id, kind: 'Model', properties: [{ name: 'keys', type: 'Values' }] })),
+    ...outcomes.map(id => ({ id, kind: 'Model', properties: [{ name: 'payload', type: 'Shared' }] })),
+  ];
+  const source = { path: 'steps.S.load.result.payload.keys' };
+  const ir = { types, operations: [
+    { id: 'run', parameters: [], returns: ['void'] },
+    { id: 'load', parameters: [], returns: [...outcomes, 'NoKeys'] },
+    { id: 'save', parameters: [{ name: 'key', type: 'string' }], returns: ['void'] },
+  ], rules: [
+    { id: 'load-site', owner: 'run', kind: 'call', args: ['S.load', 'load', {}] },
+    { id: 'save-site', owner: 'run', kind: 'call', args: ['S.save', 'save', {
+      forEach: { if: [{ exists: source }, source, []] }, parameter: 'save::parameters.key',
+    }] },
+  ] };
+  const { data, diagnostics } = analyzeSpec(ir);
+  assert.deepEqual(diagnostics, []);
+  const origins = data.export().edges.filter(edge => edge.attributes.kind === 'produces').map(edge => edge.source);
+  assert.deepEqual(origins, outcomes.map(id => 'load::result:' + id));
+});
+
 test('тысячи равных результатов сохраняют отдельные источники вплоть до конца трассы', t => {
   const count = 3000;
   const op = (id: string, type: string, parameters: { name: string; type: string }[] = []) => ({ id, returns: [type], parameters });

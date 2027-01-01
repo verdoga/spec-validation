@@ -21,7 +21,8 @@ const eq = (name: string, value: string) => ({ eq: [path(name), value] });
 const choice = (condition: unknown, yes: unknown, no: unknown = []) => ({ if: [condition, yes, no] });
 
 function check(ir: Spec, operation: string, forEach: unknown, code?: string, missing?: string) {
-  const call = ir.rules.find(rule => rule.kind === 'call' && rule.owner === 'App.' + operation)!;
+  const call = ir.rules.find(rule => rule.kind === 'call' && rule.owner === 'App.' + operation &&
+    rule.args[0] === 'App.S.save')!;
   const rule = { ...call, args: [call.args[0], call.args[1], { ...call.args[2], forEach }] };
   const { diagnostics } = analyzeSpec({ ...ir, rules: ir.rules.map(current => current === call ? rule : current) });
   assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), code ? [[code, rule.id, rule.source]] : [],
@@ -94,6 +95,7 @@ test('forEach сохраняет проверку наличия полей те
     enum S { save }
     model Details { id: string; batch?: string; retry?: string; }
     model Row { details?: Details; }
+    model Separator { caption: string; }
     op save(id: string): void;
     const checkRow = #{and: #[#{exists: #{path: "row.details.batch"}}, #{exists: #{path: "row.details.retry"}}]};
     const selectIds = #{map: #[
@@ -108,9 +110,9 @@ test('forEach сохраняет проверку наличия полей те
           #[#{path: "details.id"}, #{path: "details.batch"}, #{path: "details.retry"}], #[]]}]}, #[]]}
     ]};
     @call(S.save, save, {forEach: typeof selectIds, parameter: save::parameters.id})
-    op select(rows: Row[]): void;
+    op select(rows: (Row | Separator)[]): void;
     @call(S.save, save, {forEach: typeof nestedIds, parameter: save::parameters.id})
-    op nested(rows: Row[]): void;`);
+    op nested(rows: (Row | Separator)[]): void;`);
 
   const rows = path('arg.rows');
   const batch = 'row.details.batch', retry = 'row.details.retry';
@@ -132,4 +134,82 @@ test('forEach сохраняет проверку наличия полей те
   check(ir, 'select', { map: [filteredPairs, 'pair', path('pair.0.details.batch')] });
   check(ir, 'select', { map: [filteredPairs, 'pair', path('pair.1.details.batch')] },
     'call.collection', 'arg.rows.0.details.batch');
+});
+
+test('forEach проверяет наличие полного пути в вариантах снимка и результата шага', async t => {
+  const ir = await fixture(t, `
+    enum S { load, save }
+    model Bundle { keys: string[]; codes: int32[]; spare?: string[]; }
+    model Entry { payload?: Bundle | false; }
+    model Label { payload: string; }
+    model State { target?: Entry | Label | false; other?: Entry | Label | false; }
+    model Loaded { entry: Entry | Label; }
+    model Failure { reason: string; }
+    op load(): Loaded | Failure;
+    op save(id: string): void;
+    const previous = #{old: "data.target.payload.keys"};
+    const loaded = #{path: "steps.App.S.load.result.entry.payload.keys"};
+    const previousKeys = #{\`if\`: #[#{exists: previous}, previous, #[]]};
+    const loadedKeys = #{\`if\`: #[#{exists: loaded}, loaded, #[]]};
+    @snapshot(State)
+    @call(S.save, save, {forEach: typeof previousKeys, parameter: save::parameters.id})
+    op resume(opaque: Entry | unknown, dictionary: Entry | Record<{keys: int32[]}>): void;
+    @call(S.load, load)
+    @call(S.save, save, {forEach: typeof loadedKeys, parameter: save::parameters.id})
+    op refresh(): void;`);
+
+  const snapshot = 'old.data.target.payload.', result = 'steps.App.S.load.result.entry.payload.';
+  for (const [operation, prefix] of [['resume', snapshot], ['refresh', result]]) {
+    const keys = prefix + 'keys', typo = prefix + 'kays', spare = prefix + 'spare', codes = prefix + 'codes';
+    check(ir, operation, choice({ absent: path(keys) }, [], path(keys)));
+    check(ir, operation, choice({ not: exists(keys) }, [], path(keys)));
+    check(ir, operation, choice(exists(codes), path(codes)), 'call.element');
+    check(ir, operation, choice(exists(typo), path(typo)), 'call.collection', typo);
+    check(ir, operation, choice(exists(keys), path(spare)), 'call.collection', spare);
+    check(ir, operation, choice(exists(keys), [], path(keys)), 'call.collection', keys);
+    check(ir, operation, path(keys), 'call.collection', keys);
+  }
+  for (const unchecked of ['old.data.other.payload.keys', 'arg.opaque.payload.keys', 'arg.dictionary.payload.keys']) {
+    const condition = unchecked.startsWith('arg.') ? unchecked : snapshot + 'keys';
+    check(ir, 'resume', choice(exists(condition), path(unchecked)), 'call.collection', unchecked);
+  }
+  const { data } = analyzeSpec(ir);
+  const origins = data.export().edges.filter(edge => edge.attributes.kind === 'produces').map(edge => edge.source);
+  assert.deepEqual(origins, ['App.load::result:App.Loaded']);
+
+  for (const [type, json, ids] of [
+    ['App.Loaded', '{"entry":{"payload":{"keys":["a","b"],"codes":[]}}}', ['a', 'b']],
+    ['App.Loaded', '{"entry":{"payload":"label"}}', []],
+    ['App.Failure', '{"reason":"offline"}', []],
+  ]) {
+    const feature = parseFeature([
+      'Feature: Loading', 'Scenario: Refresh', 'When I call App.refresh() as p',
+      'And I call App.load() as loaded at p.App.S.load', `Then loaded is ${type} = ${json}`,
+      ...ids.map(id => `When I call App.save(id="${id}") as ${id} at p.App.S.save`), 'Then p is void',
+    ].join('\n'));
+    assert.deepEqual(feature.diagnostics, []);
+    const execution = simulate(ir, feature.scenarios[0]);
+    assert.deepEqual(execution.diagnostics, []);
+    assert.equal(execution.scenario.hits.calls.length, ids.length + 1);
+  }
+});
+
+test('forEach учитывает типы всех объявленных вариантов и поля зарегистрированного подтипа', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Batch { keys: string[]; }
+    model Header { label: string; }
+    model Section extends Header { title: string; }
+    model Ranked extends Section { keys: int32[]; }
+    model Divider { caption: string; }
+    model Captioned extends Divider { title: string; }
+    op save(id: string): void;
+    @call(S.save, save, {forEach: "arg.ids", parameter: save::parameters.id})
+    op select(ids: string[], safe: Batch | Divider, unsafe: Batch | Header,
+      mixed: Batch | Ranked | Divider, registered: Captioned): void;`);
+
+  for (const [argument, code] of [['safe', undefined], ['unsafe', 'call.collection'], ['mixed', 'call.element']]) {
+    const keys = 'arg.' + argument + '.keys';
+    check(ir, 'select', choice(exists(keys), path(keys)), code, code === 'call.collection' ? keys : undefined);
+  }
 });

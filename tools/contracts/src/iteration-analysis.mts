@@ -22,6 +22,16 @@ interface Context extends Pick<TypeIndex, 'types' | 'properties' | 'accepts' | '
 }
 
 interface Schema { type: string; ids?: string[] }
+type Parents = Map<string, string[]>;
+interface Position { unions: Parents; fields?: Parents; fallback?: true }
+const descendants = new WeakMap<TypeIndex['types'], { children: Parents; fields: Map<string, Map<string, boolean>> }>();
+
+function remember(index: Parents, key: string, value: string) {
+  const entries = index.get(key);
+  if (entries) entries.push(value);
+  else index.set(key, [value]);
+}
+
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object';
 const index = (s: string) => /^(0|[1-9]\d*)$/.test(s) && Number(s) < 0xffffffff;
 
@@ -40,9 +50,35 @@ export function checkIteration(rule: Rule, context: Context) {
   const projection = { types, properties, base, accepts, memberValue };
   let bad: string | undefined, work = 100000;
 
+  function descendantField(id: string, field: string) {
+    let index = descendants.get(types);
+    if (!index) {
+      index = { children: new Map(), fields: new Map() };
+      for (const type of types.values()) if (type.base) remember(index.children, type.base, type.id);
+      descendants.set(types, index);
+    }
+    if (!index.children.has(id)) return false;
+    let fields = index.fields.get(id);
+    if (!fields) index.fields.set(id, fields = new Map());
+    const known = fields.get(field);
+    if (known !== undefined) return known;
+    const pending = new Set(index.children.get(id));
+    for (const child of pending) {
+      if (--work < 0) return true;
+      const model = types.get(child);
+      if (model?.kind === 'Model' && !model.anonymous && !model.template && properties(child).has(field)) {
+        fields.set(field, true);
+        return true;
+      }
+      for (const next of index.children.get(child) ?? []) pending.add(next);
+    }
+    fields.set(field, false);
+    return false;
+  }
+
   // Раскрываем объединения один раз на позицию пути, включая последнюю.
   // У общей ветви и у обратной ссылки повторного обхода не будет.
-  function alternatives(ids: Iterable<string>, guards?: PathGuard[]) {
+  function alternatives(ids: Iterable<string>, guards?: PathGuard[], position?: Position) {
     const pending = new Set(ids), leaves: string[] = [], fallback: string[] = [];
     const other = guards?.some(g => g.discriminator) ? guards.filter(g => !g.discriminator) : undefined;
     for (const id of pending) {
@@ -50,13 +86,43 @@ export function checkIteration(rule: Rule, context: Context) {
       const type = types.get(id);
       if (type?.kind === 'Union') {
         if (!type.variants.length || (work -= type.variants.length) < 0) return;
-        for (const variant of type.variants) pending.add(variant);
+        for (const variant of type.variants) {
+          pending.add(variant);
+          if (position) remember(position.unions, variant, id);
+        }
       } else if (!guards?.length || restrictVariants(pending, id, type, undefined, guards, projection)) leaves.push(id);
       else if (other && restrictVariants(pending, id, type, undefined, other, projection)) fallback.push(id);
     }
     // Если сравнение исключило все варианты, всё равно проверяем адрес и
     // схему в ветви по исходным типам на этой позиции пути.
-    if (leaves.length || fallback.length) return leaves.length ? leaves : fallback;
+    if (leaves.length) return leaves;
+    if (fallback.length) {
+      if (position) position.fallback = true;
+      return fallback;
+    }
+  }
+
+  // Возвращаемся от допустимых типов значения к исходам шага. Общий
+  // суффикс пути проверяется один раз независимо от числа исходов.
+  function resultOrigins(ids: string[], positions: Position[]) {
+    let reachable = new Set(ids);
+    for (let i = positions.length - 1; i >= 0; i--) {
+      const { unions, fields, fallback } = positions[i];
+      if (fallback) return;
+      for (const id of reachable) for (const parent of unions.get(id) ?? []) {
+        if (--work < 0) return;
+        reachable.add(parent);
+      }
+      if (fields) {
+        const previous = new Set<string>();
+        for (const id of reachable) for (const parent of fields.get(id) ?? []) {
+          if (--work < 0) return;
+          previous.add(parent);
+        }
+        reachable = previous;
+      }
+    }
+    return reachable;
   }
 
   // Только равенство дискриминатора текущей записи и литерала доказывает
@@ -82,7 +148,7 @@ export function checkIteration(rule: Rule, context: Context) {
       guards?: PathGuard[]): Schema | undefined {
     const [root, first, ...tail] = selector.split('.');
     const presentAt = (tail: number) => presence || guards?.some(guard => guard.present && guard.tail === tail);
-    let ids: string[] | undefined, parts: string[];
+    let ids: string[], parts: string[], results: Set<string> | undefined;
     if (root === 'arg') {
       const field = ops.get(rule.owner)?.parameters.find(p => p.name === first);
       if (!field || field.optional && !presentAt(tail.length)) return;
@@ -126,32 +192,56 @@ export function checkIteration(rule: Rule, context: Context) {
         const selected = history ? outcome : after === name ? on : undefined;
         ids = typeof selected === 'boolean' ? op.returns.filter(id => acceptsOutcome(selected, id))
           : selected === undefined ? op.returns : [selected];
-        for (const id of ids) output?.results?.add(id);
+        results = output?.results;
       } else return;
     }
     const at = (tail: number) => guards?.filter(guard => guard.tail === tail);
-    ids = alternatives(ids, at(parts.length));
+    const track = results && ids.length > 1 && (presence || guards?.some(guard => guard.present));
+    const positions: Position[] | undefined = track ? [{ unions: new Map() }] : undefined;
+    let current = alternatives(ids, at(parts.length), positions?.[0]), omitted = false;
     for (const [i, part] of parts.entries()) {
-      if (!ids) return;
+      if (!current) return;
+      const rest = parts.length - i - 1, present = presentAt(rest), numeric = index(part);
       const next = new Set<string>();
-      for (const id of ids) {
+      const position = positions && { unions: new Map<string, string[]>(), fields: new Map<string, string[]>() };
+      const add = (type: string, parent: string) => {
+        next.add(type);
+        if (position) remember(position.fields, type, parent);
+      };
+      for (const id of current) {
         const t = types.get(id);
-        if ((part === '*' || index(part)) && t?.kind === 'Array') next.add(t.element);
+        if ((part === '*' || numeric) && t?.kind === 'Array') add(t.element, id);
         else if (part === '*' && t?.kind === 'Tuple') {
           if ((work -= t.elements.length) < 0) return;
-          for (const element of t.elements) next.add(element);
-        } else if (index(part) && t?.kind === 'Tuple' && Number(part) < t.elements.length) next.add(t.elements[Number(part)]);
+          for (const element of t.elements) add(element, id);
+        } else if (numeric && t?.kind === 'Tuple' && Number(part) < t.elements.length) add(t.elements[Number(part)], id);
         else {
           const field = properties(id).get(part);
-          if (!field || field.optional && !presentAt(parts.length - i - 1)) return;
-          next.add(field.type);
+          if (field) {
+            if (field.optional && !present) return;
+            add(field.type, id);
+          } else {
+            // У открытых типов поле может существовать без объявления.
+            // Модель может получить поле от подтипа, выбранного через $type.
+            if (!present || t?.kind === 'Record' || /^(?:TypeSpec\.)?unknown$/.test(id) ||
+                part === 'length' && (t?.kind === 'Array' || t?.kind === 'Tuple') ||
+                t?.kind === 'Model' && descendantField(id, part)) return;
+            omitted = true;
+          }
         }
       }
-      ids = alternatives(next, at(parts.length - i - 1));
+      if (position) positions?.push(position);
+      current = alternatives(next, at(rest), position);
     }
-    if (!ids) return;
-    const kinds = new Set(ids.map(base));
-    return { type: kinds.size === 1 ? base(ids[0]) : 'dynamic', ids };
+    if (!current) return;
+    // Проверка пути создаёт зависимость от шага. Источниками значения
+    // считаются только исходы, в которых этот путь может существовать.
+    if (results && omitted && positions) {
+      const matched = resultOrigins(current, positions);
+      for (const id of ids) if (matched?.has(id)) results.add(id);
+    } else if (results) for (const id of ids) results.add(id);
+    const kinds = new Set(current.map(base));
+    return { type: kinds.size === 1 ? base(current[0]) : 'dynamic', ids: current };
   }
   function schema(path: string, selector = path, outcome?: string, presence = false, required = true,
       guards?: PathGuard[]) {
