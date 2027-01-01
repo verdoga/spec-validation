@@ -228,7 +228,11 @@ export function snapshotInputs(index: TypeIndex, stop: Stop, checkValue: VerifyV
     }
     schedule = scheduleSnapshots(calls, names, steps, pairs);
   }
-  return { observe, receiver, fixture, load, finish };
+
+  // После всех вызовов первым в стеке остаётся последний корневой
+  // снимок этой истории. Его итог следует за итогами вложенных снимков.
+  const lastSnapshot = (call: Call) => schedule.get(call)?.history.open[0]?.call;
+  return { observe, receiver, fixture, load, finish, lastSnapshot };
 }
 
 export function checkAtomic(call: Call, rule: Rule, index: TypeIndex, stop: Stop) {

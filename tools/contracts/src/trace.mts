@@ -12,6 +12,7 @@ import { fieldTemplate } from './field-bindings.mjs';
 import { transferOrigin } from './trace-origin.mjs';
 import { protocolIndex, traceState } from './trace-state.mjs';
 import { snapshotEdges, violationTarget } from './trace-snapshots.mjs';
+import { stateFlowOpenIssues } from './state-flow-assertion.mjs';
 import { stateFlowEdges, stateFlowFailures, verifyStateFlows } from './state-flow-trace.mjs';
 import { recoveryTrace } from './recovery-trace.mjs';
 import { protocolOf } from './termination.mjs';
@@ -507,11 +508,13 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
   // Парсер не пропускает промежуточный отказ. Прямой вызов API также
   // должен завершиться диагностикой, а не цепочкой рекурсивных повторов.
   const early = item.steps.find((s, i) => s.action === 'violation' && i !== item.steps.length - 1);
-  if (early) {
+  const openIssues = stateFlowOpenIssues(item.steps, item.id);
+  if (early || openIssues.length) {
     const scenario: EvaluatedScenario = { ...item, status: 'invalid', hits };
-    diagnostics.push({ code: 'VIOLATION_POSITION', severity: 'error', scenario: item.id,
+    if (early) diagnostics.push({ code: 'VIOLATION_POSITION', severity: 'error', scenario: item.id,
       source: early.source, message: 'Нарушение ожидается только в конце сценария' });
-    if (graph) graphTrace(graph, item, [], scenario.status);
+    for (const issue of openIssues) diagnostics.push(issue);
+    if (graph) graphTrace(graph, openIssues.length ? { ...item, steps: [] } : item, [], scenario.status);
     return { graph, diagnostics, scenario };
   }
   if (target && before?.some(s => s.action === 'call')) {
@@ -587,7 +590,8 @@ function execute<G extends ScenarioGraph | undefined>(runtime: Runtime, item: Sc
         resource: target ? undefined : resource });
       previous.add(call.op.id);
     }
-    stateFlows = verifyStateFlows(calls, item, index, (rule, call) => test(rule, call, 'new'), hit, stop, complete && !expected);
+    stateFlows = verifyStateFlows(calls, item, index, (rule, call) => test(rule, call, 'new'), hit, stop,
+      complete && !expected, states.lastSnapshot);
     if (expected) stop('VIOLATION_MISSING', 'Не получено нарушение ' + expected.code, expected);
     for (const c of calls) if (!c.parent && !checked.has(c)) {
       stop('UNCHECKED_CALL', 'Нет проверки вызова ' + c.step.alias, c.step);

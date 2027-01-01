@@ -81,7 +81,7 @@ export type { BlockedScenarioPath, BlockerExplanation, BlockingDiagnostic, Parti
 export type { ValidationSummary, VerificationCheck, VerificationFinding, VerificationSummary } from "./validation-summary.mjs";
 export type { ValidationOmission, ValidationOmissionKind } from "./validation-omissions.mjs";
 export type { Coverage, Metric, MetricCoverage } from "./coverage.mjs";
-export type { Scenario, ScenarioGraph, Step, ScenarioResult, EvaluatedScenario, ParsedScenario } from "./scenario-model.mjs";
+export type { Scenario, ScenarioGraph, Step, StateFlowOpenStep, ScenarioResult, EvaluatedScenario, ParsedScenario } from "./scenario-model.mjs";
 export type { DataFlowFinding, DataFlowReport } from "./dataflow.mjs";
 export type { ResourceEvent, ResourceFinding, ResourceReport } from "./resources.mjs";
 export type { SystemReport } from "./system-state.mjs";

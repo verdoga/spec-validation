@@ -8,7 +8,7 @@ export const stateReference = (target: string, parameter: string | undefined, re
 
 function evidence(graph: ScenarioGraph) {
   const incoming = new Map<string, Edge[]>(), outgoing = new Map<string, Edge[]>();
-  const steps = new Map<string, string[]>(), closes: Edge[] = [];
+  const steps = new Map<string, string[]>(), closes: Edge[] = [], opens: Edge[] = [];
   const references = new Map<string, number>();
   const key = (kind: string, node: string, rule?: string) => JSON.stringify([kind, node, rule]);
   function collect(map: Map<string, Edge[]>, key: string, edge: Edge) {
@@ -27,11 +27,12 @@ function evidence(graph: ScenarioGraph) {
       if (!steps.has(target)) steps.set(target, []);
       steps.get(target)!.push(JSON.stringify([source, attrs.site, rule, attrs.iteration,
         from.kind === 'invocation' ? from.operation : from.kind]));
-    } else if (kind === 'stateFlowStore' || kind === 'stateFlowCarry' || kind === 'stateFlowClose') {
+    } else if (kind === 'stateFlowStore' || kind === 'stateFlowCarry' || kind === 'stateFlowClose' || kind === 'stateFlowOpen') {
       const edge = { source, target, attrs };
       collect(incoming, key(kind, target, rule), edge);
       collect(outgoing, key(kind, source, kind === 'stateFlowCarry' ? rules?.[0] : rule), edge);
       if (kind === 'stateFlowClose') closes.push(edge);
+      if (kind === 'stateFlowOpen') opens.push(edge);
     }
   });
   const fingerprints = new Map<string, string | undefined>();
@@ -48,15 +49,17 @@ function evidence(graph: ScenarioGraph) {
     return fingerprint;
   }
   const exactlyOne = (edges?: Edge[]) => edges?.length === 1 ? edges[0] : undefined;
-  return { closes, references, node,
+  return { closes, opens, references, node,
     incoming: (kind: string, id: string, rule?: string) => exactlyOne(incoming.get(key(kind, id, rule))),
     outgoing: (kind: string, id: string, rule?: string) => exactlyOne(outgoing.get(key(kind, id, rule))),
+    hasIncoming: (kind: string, id: string, rule?: string) => incoming.has(key(kind, id, rule)),
+    hasOutgoing: (kind: string, id: string, rule?: string) => outgoing.has(key(kind, id, rule)),
   };
 }
 
 // Повтор сценария устанавливает ключ и происхождение независимо от
 // полученного от вызывающей стороны графа. Сверяем всю цепочку наблюдений.
-export function auditStateFlows(expectedGraph: ScenarioGraph, actualGraph: ScenarioGraph) {
+export function auditStateFlows(expectedGraph: ScenarioGraph, actualGraph: ScenarioGraph, selected?: ReadonlySet<string>) {
   const expected = evidence(expectedGraph), actual = expectedGraph === actualGraph ? expected : evidence(actualGraph);
   function matches(one: Edge | undefined, two: Edge | undefined) {
     if (!one || !two || one.source !== two.source || one.target !== two.target) return false;
@@ -79,11 +82,20 @@ export function auditStateFlows(expectedGraph: ScenarioGraph, actualGraph: Scena
       matches(close, actual.outgoing('stateFlowClose', close.source, rule)) &&
       matches(carry, actual.incoming('stateFlowCarry', close.source, rule)) &&
       !!carry && matches(carry, actual.outgoing('stateFlowCarry', carry.source, storeRule)) &&
-      matches(store, actual.incoming('stateFlowStore', carry.source, storeRule));
+      matches(store, actual.incoming('stateFlowStore', carry.source, storeRule)) &&
+      !actual.hasIncoming('stateFlowOpen', carry.source.slice(0, -4), storeRule);
     // Один аргумент по ссылке может закрывать несколько полей. В отчёте
     // ссылка учитывается один раз и требует подтверждения всех её закрытий.
     const previous = transfers.get(key);
     if (!previous || previous.verified && !verified) transfers.set(key, { rule, verified });
   }
-  return transfers;
+  const inSelectedScenario = (id: string) => selected?.has(id.slice(0, id.lastIndexOf('/')));
+  const opens = selected ? actual.opens.filter(open => inSelectedScenario(open.target) || inSelectedScenario(open.source)) : actual.opens;
+  const complete = opens.length === expected.opens.length && expected.opens.every(open => {
+    const { rule } = open.attrs, stored = open.target + ':new';
+    return matches(open, actual.incoming('stateFlowOpen', open.target, rule)) &&
+      matches(expected.incoming('stateFlowStore', stored, rule), actual.incoming('stateFlowStore', stored, rule)) &&
+      !actual.hasOutgoing('stateFlowCarry', stored, rule);
+  });
+  return { transfers, complete };
 }

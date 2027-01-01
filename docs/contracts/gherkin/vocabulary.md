@@ -26,6 +26,7 @@
 | `Then snapshot after x = V` | `Тогда снимок после x = V` | Данные после вызова `x` для `new.data` |
 | `Then state P.S` | `Тогда состояние P.S` | Проверка состояния, полученного после последнего вызова. В трассе переход связан с вызовом через `beforeState` и `afterState` |
 | `Then timing x = JSON` | `Тогда время вызова x = JSON` | [Период, длительность и повторы](timing.md) вызова `x` |
+| `Then state flow x.field remains open` | `Тогда передача x.field остаётся открытой` | [Проверка открытой передачи](../decorators/state-flow.md) из вызова `x` по итоговому снимку экземпляра. Связь `stateFlowOpen` |
 | `Then violation CODE` | `Тогда нарушение CODE` | Проверка [ожидаемого отказа](negative.md) на последнем действии. Подтверждает конкретное нарушение, без зачёта позитивного пути |
 
 В таблице `T` — тип или литерал TypeSpec, `O` — полное имя операции, `P.S` —
@@ -45,7 +46,7 @@ node tools/contracts/src/cli.mjs --vocabulary
 node tools/contracts/src/cli.mjs --vocabulary --format json
 ```
 
-Текстовая справка выводит девять основных пар шаблонов. В JSON у каждой
+Текстовая справка выводит десять основных пар шаблонов. В JSON у каждой
 записи есть `id`, `keyword`, `action`, `en`, `ru`, `relation`, `exampleEn`,
 `exampleRu`. Поле `alternatives` при наличии перечисляет дополнительные
 формы, включая снимки, измерения и ссылки. Поля `keyword` и `action`

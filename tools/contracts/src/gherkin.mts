@@ -9,6 +9,7 @@ import { json, forbiddenJsonNames } from './step-json.mjs';
 import { copyFixtureOptions, fixtureNamePattern, fixtureResolver, validFixtureName, type FixtureOptions } from './named-fixtures.mjs';
 import { createSimulator } from './trace.mjs';
 import { violationTarget } from './trace-snapshots.mjs';
+import { stateFlowOpenIssues, stepField as reference, stepIdentifier as id } from './state-flow-assertion.mjs';
 import { validTiming } from './timing.mjs';
 import type { FieldBinding } from './field-bindings.mjs';
 import { argumentReferences, resultReferences } from './trace-references.mjs';
@@ -35,9 +36,7 @@ const sourceAt = (file: string, { line, column = 1 }: Location = { line: 1 }): S
 
 // Только этот словарь связывает текст шага с исполнимым действием.
 // Cucumber раскрывает Background, Rule и Examples до проверки словаря.
-const id = String.raw`[\p{L}_][\p{L}\p{N}_]*`;
 const path = id + '(?:\\.' + id + ')*';
-const reference = id + '(?:\\.(?:' + id + '|[0-9]+))*';
 const argument = '(?:' + id + '::arg\\.)?' + reference;
 const givenPrefix = /^(?:a|an|значение) /u;
 const givenAlias = new RegExp(' (?:as|как) (' + id + ')$', 'u');
@@ -131,6 +130,8 @@ function readStep({ type: kind, text, argument }: PickleStep): Step {
       ...(m[5] ? { parent: m[5], site: m[6] } : {}) };
   }
   if (kind === 'Outcome') {
+    m = match(text, '(?:state flow (' + id + ')\\.(' + reference + ') remains open|передача (' + id + ')\\.(' + reference + ') остаётся открытой)');
+    if (m) return { action: 'stateFlowOpen', alias: m[1] ?? m[3], field: m[2] ?? m[4] };
     m = match(text, '(?:timing|время вызова) (' + id + ')\\s*=\\s*(.+)');
     if (m) {
       const value = json(m[2]);
@@ -265,8 +266,11 @@ function parseScenario(pickle: Pickle, file: string, locations: Map<string, Loca
     } else if (action.action === 'state' && !action.initial) {
       if (!calls) error('ORPHAN_STATE', 'Проверка состояния без вызова');
       checks++;
+    } else if (action.action === 'stateFlowOpen') {
+      checks++;
     }
   }
+  for (const issue of stateFlowOpenIssues(steps, id)) diagnostics.push(issue);
   for (const [alias, step] of beforeData) {
     if (bindings.get(alias)?.action !== 'call') fail('UNKNOWN_CALL', 'Не найден вызов ' + alias, step.source);
   }

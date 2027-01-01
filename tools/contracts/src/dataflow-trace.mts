@@ -307,7 +307,9 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
       if (evidence.order) reproduced = evidence;
     } else if ([...calls.values()].some(call => stateOwners.has(call.operation))) incomplete = true;
   }
-  const stateFlows = reproduced && stateOwners.size ? auditStateFlows(reproduced, graph) : undefined;
+  const stateAudit = reproduced && stateOwners.size ? auditStateFlows(reproduced, graph, selected) : undefined;
+  const stateFlows = stateAudit?.transfers;
+  if (stateAudit && !stateAudit.complete) incomplete = true;
   const seenStateFlows = new Set<string>();
   function finding(edge: Edge, from: Invocation, to: Invocation, rule: Rule, site: string, operation: string) {
     const { parameter, argument, field, targetField } = edge, { owner } = rule;

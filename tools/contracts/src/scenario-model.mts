@@ -38,7 +38,9 @@ export interface CallStep extends Located {
 export interface GivenStep extends Located { action: 'given'; alias: string; type: string; value: unknown; fixture?: FixtureSource }
 export interface SnapshotStep extends Located, Observation { action: 'snapshot'; initial: boolean; alias: string }
 export interface StateStep extends Located, Observation { action: 'state'; initial: boolean; state: string }
+export interface StateFlowOpenStep extends Located { action: 'stateFlowOpen'; alias: string; field: string }
 export type Step = CallStep | ResultStep | GivenStep | SnapshotStep | StateStep
+  | StateFlowOpenStep
   | (TimingStep & { action: 'timing' })
   | (Located & { action: 'time'; time: number })
   | (Located & { action: 'violation'; code: string });

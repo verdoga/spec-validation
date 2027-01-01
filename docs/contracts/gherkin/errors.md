@@ -25,6 +25,10 @@ node tools/contracts/src/cli.mjs --root /path/to/project --stage scenarios --for
 | `CALL_COUNT` | После выдачи наклейки должен быть один вызов `send` |
 | `STATE_MISMATCH` | После `send` ожидается `Parcel.Phase.Sent` |
 | `INVALID_OUTCOME` | У `prepare` допустимы `Parcel.Label` и литерал `"heavy"`. Тип `string` в список исходов не входит |
+| `STATE_FLOW_OPEN_POSITION` | Проверки открытых передач идут подряд в самом конце сценария |
+| `STATE_FLOW_OPEN_DUPLICATE` | Для пары из псевдонима вызова и поля допустима одна проверка |
+| `STATE_FLOW_OPEN_TARGET` | Укажите псевдоним вызова и конкретный путь к полю снимка |
+| `STATE_FLOW_NOT_OPEN` | Указанный вызов должен сохранить значение в поле, а передача должна оставаться открытой |
 | `CONDITION_UNKNOWN` | Если указаны `reason` и `limit`, проверьте достигнутый предел. Если нужны данные, проверьте пути условия. Для `result.id` дополните тип наклейки образцом результата |
 
 Трассы со статусом `invalid` или `unknown` остаются вне [покрытия](coverage.md).

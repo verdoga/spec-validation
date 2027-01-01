@@ -96,7 +96,7 @@ test('ошибки языка и ошибочная привязка диагн�
 test('машинный словарь содержит все формы, каждый пример принят настоящим парсером', () => {
   const all = new Map(vocabulary.map(row => [row.id, row]));
   assert.deepEqual([...all.keys()].sort(), [
-    'call', 'expected-state', 'initial-state', 'nested-call', 'outcome', 'outcome-data', 'time', 'value', 'violation',
+    'call', 'expected-state', 'initial-state', 'nested-call', 'outcome', 'outcome-data', 'state-flow-open', 'time', 'value', 'violation',
   ]);
   assert.equal(vocabulary.length, all.size);
   for (const lang of ['exampleEn', 'exampleRu']) {
@@ -106,6 +106,7 @@ test('машинный словарь содержит все формы, каж
     for (const sequence of [
       ['initial-state', 'value', 'time', 'call', null, 'outcome-data', 'nested-call', 'outcome', 'expected-state'],
       ['value', 'call', 'violation'],
+      ['value', 'call', 'state-flow-open'],
     ]) {
       const sample = sequence.map(name => name ? all.get(name)[lang] : context);
       const { scenarios, diagnostics } = parseFeature(title + '  ' + sample.join('\n  '));

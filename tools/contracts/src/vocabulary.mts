@@ -81,6 +81,13 @@ export const vocabulary: VocabularyEntry[] = [
       'Then snapshot after x = V', 'Тогда снимок после x = V'],
   },
   {
+    id: 'state-flow-open', keyword: 'Then', action: 'stateFlowOpen',
+    en: 'Then state flow x.field remains open', ru: 'Тогда передача x.field остаётся открытой',
+    relation: 'stateFlowOpen — проверка сохранённой передачи по итоговому снимку экземпляра',
+    exampleEn: 'Then state flow delivery.pending remains open',
+    exampleRu: 'Тогда передача delivery.pending остаётся открытой',
+  },
+  {
     id: 'violation', keyword: 'Then', action: 'violation',
     en: 'Then violation CODE', ru: 'Тогда нарушение CODE',
     relation: 'Ожидаемое нарушение контракта на последнем действии',

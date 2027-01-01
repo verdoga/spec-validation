@@ -146,6 +146,12 @@ console.log(checked.focus?.scope, checked.focus?.dependencyErrors);
 | `validateCondition`, `analyzeCondition`, `evaluateCondition` | [Проверки выражений](../conditions/README.md) |
 | `validateExpression`, `expressionType`, `evaluateExpression` | Ошибки, тип и значение выражения. Экспорт `unknown` позволяет отличить неизвестное значение от `null` |
 
+При передаче шагов напрямую в `simulate` тип `StateFlowOpenStep` задаёт
+[проверку открытой передачи](../decorators/state-flow.md). В конец `steps`
+добавьте `{action: 'stateFlowOpen', alias: 'first', field: 'pending'}` после
+наблюдений до и после вызовов. Для каждой записи укажите псевдоним вызова,
+где сработал `store`, и путь в снимке без префикса `new.data.`.
+
 Для выбора видов и бюджета мутаций в `runValidation` используйте `mutationKinds`
 и `mutationBudget`. Порог в 90% можно задать на отдельном этапе через
 `{root, stage: "mutations", thresholds: {mutations: 90}}`.

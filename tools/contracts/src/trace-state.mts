@@ -183,5 +183,6 @@ export function traceState(ir: Spec, index: TypeIndex, stop: Stop, checkValue: V
     inputs.finish(names, calls, steps);
   }
 
-  return { begin, end, current, advance, assertState, observe: inputs.observe, receiver: inputs.receiver, finish };
+  return { begin, end, current, advance, assertState, observe: inputs.observe, receiver: inputs.receiver,
+    finish, lastSnapshot: inputs.lastSnapshot };
 }
