@@ -18,6 +18,43 @@ Given a Parcel.Id from fixture sample-parcel as parcel
 "p"
 ```
 
+## Из командной строки
+
+`spec-contracts` и `spec-validate` принимают `--fixture NAME=FILE`.
+Путь отсчитывается от `--root`. Для разных имён повторите параметр.
+
+```sh
+spec-contracts --root ./project --stage scenarios \
+  --fixture sample-parcel=fixtures/parcel.json
+spec-validate --root ./project --stage scenarios \
+  --fixture sample-parcel=fixtures/parcel.json
+```
+
+Для общего CLI можно назначить имена в [наборе](../cli/suite.md#поля-и-замены).
+В этом случае пути отсчитываются от каталога файла `--suite`.
+
+```json
+{
+  "version": 1,
+  "contracts": {
+    "stage": "scenarios",
+    "fixtures": {"sample-parcel": "fixtures/parcel.json"}
+  }
+}
+```
+
+```sh
+spec-validate --root ./project --suite /path/to/validation/suite.json
+```
+
+В последней команде сценарии и TypeSpec ищутся в `./project`, а фикстура
+читается из `/path/to/validation/fixtures/parcel.json`. Используйте один
+источник имён на запуск. Одновременные `--fixture` и `contracts.fixtures`
+дают ошибку параметров. С `--prepared` укажите фикстуры снова через CLI
+или набор. Файлы читаются заново.
+
+## Через API
+
 При вызове [API](../cli/api.md) передайте имена и пути в `fixtures`.
 По умолчанию пути отсчитываются от `root`. При необходимости укажите доверенный
 каталог `fixtureRoot` абсолютным путём или путём относительно `root`.
@@ -31,8 +68,11 @@ await runValidation({
 });
 ```
 
+## Требования и диагностика
+
 Имя начинается с буквы или `_` и может содержать буквы, числа, `_` и `-`.
-Имена `constructor`, `prototype` и `__proto__` зарезервированы. Укажите
+Регистр учитывается, повтор имени отклоняется. Имена `constructor`,
+`prototype` и `__proto__` зарезервированы. Укажите
 относительный путь к обычному файлу `.json` с разделителем `/`. Переходы `..`
 и символические ссылки за пределы каталога отклоняются.
 
@@ -43,6 +83,12 @@ await runValidation({
 путь к её файлу и путь значения. Отказ инварианта указывает правило TypeSpec
 и значение, к которому оно применяется. Правило над целым массивом может
 указывать сам массив.
+
+Неверное объявление в команде или наборе даёт код выхода `2`. Неизвестное
+имя в шаге (`UNKNOWN_FIXTURE`), недоступный файл (`FIXTURE_FILE`) и ошибка
+его содержимого (`FIXTURE_JSON`) дают код `1`. В отчёте JSON поля
+`source`, `fixture`, `path` и, для нарушения инварианта, `rule` указывают
+позицию шага, имя и файл, путь к значению и правило.
 
 `parseFeature` разбирает имя без чтения файла. `runScenarios` и `runValidation`
 читают используемый файл один раз за запуск и связывают данные до отбора

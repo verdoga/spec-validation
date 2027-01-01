@@ -13,6 +13,7 @@ export interface Config {
   timeouts?: Timeouts;
   typespec?: TypeSpecOptions;
   contracts?: ContractSettings;
+  fixtureRoot?: string;
   structurizr?: StructurizrOptions;
   links?: true;
 }
@@ -87,6 +88,9 @@ export function plan(args: Args, root: string, config: Config): RunPlan {
   const skipReasons: Record<string, string> = {};
   if (args.clearCache !== undefined) return { checks: [["contracts", { clearCache: args.clearCache }]], skipReasons };
   const explicit = fromCli(args);
+  if (explicit.fixtures && config.contracts?.fixtures) {
+    throw new Error("Выберите один источник фикстур — --fixture или contracts.fixtures в --suite");
+  }
   const { selected, gherkin } = selection(args, root, config);
   for (const name of args.skipChecks ?? []) {
     if (selected.delete(name)) skipReasons[name] = "skip:" + name;
@@ -120,6 +124,7 @@ export function plan(args: Args, root: string, config: Config): RunPlan {
         }
         if (tsp.length) explicit.entries = tsp;
         const options = merge(inherited, explicit);
+        if (inherited.fixtures && config.fixtureRoot !== undefined) options.fixtureRoot = config.fixtureRoot;
         if (args.suite !== undefined && !isolated(args) && options.strong && args.feature) {
           throw new Error("Нельзя менять выбор сценариев набора через --feature при полном запуске strong");
         }

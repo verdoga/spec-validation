@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AnalysisFocus } from "@spec-validation/contracts/src/analysis-focus.mjs";
 import type { ComputeLimits } from "@spec-validation/contracts/src/compute-limits.mjs";
+import type { FixtureOptions } from "@spec-validation/contracts/src/named-fixtures.mjs";
 import type { Args } from "./options.mjs";
 import { contractSource } from "./runtime.mjs";
 import { buildSkipPlan, focusSelectors, validationMode, type SkipName, type SkipPlan } from "./skips.mjs";
@@ -9,7 +10,7 @@ const { analysisStages, graphPlan }: typeof import("@spec-validation/contracts/s
   await import(contractSource("stages"));
 
 // Числа набора уже прошли проверку схемы. Строки CLI разбирает сам инструмент контрактов.
-export interface ContractSettings<T extends number | string = number> {
+export interface ContractSettings<T extends number | string = number> extends Pick<FixtureOptions, "fixtures"> {
   stage?: string;
   strong?: boolean;
   requireFormalization?: boolean;
@@ -26,7 +27,7 @@ export interface ContractSettings<T extends number | string = number> {
   limits?: Partial<ComputeLimits>;
 }
 
-export interface ContractOptions extends ContractSettings<number | string>, AnalysisFocus {
+export interface ContractOptions extends ContractSettings<number | string>, AnalysisFocus, Pick<FixtureOptions, "fixtureRoot"> {
   prepare?: string;
   prepared?: string;
   clearCache?: string;
@@ -49,6 +50,7 @@ export function fromCli(args: Args): ContractOptions {
   if (args.specOnly) options.specOnly = true;
   if (args.requireFormalization) options.requireFormalization = true;
   if (args.feature) options.features = args.feature;
+  if (args.fixtures) options.fixtures = args.fixtures;
   if (args.target) options.targets = args.target;
   if (args.mutationKind) options.mutationKinds = args.mutationKind;
   if (args.depth !== undefined) options.depth = args.depth;

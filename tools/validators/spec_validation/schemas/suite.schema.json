@@ -41,6 +41,17 @@
         "explorationBudget": {"$ref": "#/definitions/budget"},
         "entries": {"$ref": "#/definitions/paths"},
         "features": {"$ref": "#/definitions/paths"},
+        "fixtures": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[\\p{L}_][\\p{L}\\p{N}_-]*$",
+            "not": {"enum": ["constructor", "prototype", "__proto__"]}
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^(?!/)(?!(?:[^/]*/)*\\.\\.(?:/|$))[^\\\\:\\u0000-\\u001f\\u007f]*\\.json$"
+          }
+        },
         "graphs": {"type": "boolean"},
         "limits": {
           "type": "object",

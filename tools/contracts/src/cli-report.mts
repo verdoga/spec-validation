@@ -355,9 +355,10 @@ function bridgeSummary(report: ValidationReport) {
     conditionGroups: report.conditionGroups,
     diagnostics: diagnostics.map(({severity, code, message, source, owner, id, dependsOn, conditionLimit, conditionOrigin, conditionPath,
       uncheckedPaths, stage, phase, timeoutSeconds, transitionOverlap, transitionMissing, witness, reason, limit, checked,
-      operation, protocol, state, value}) =>
+      operation, protocol, state, value, fixture, path, rule, scenario}) =>
       ({severity, code, message, source, owner, id, dependsOn, conditionLimit, conditionOrigin, conditionPath,
         uncheckedCount:uncheckedPaths?.length, stage, phase, timeoutSeconds, transitionOverlap, transitionMissing, witness, reason, limit, checked,
+        ...(fixture && {fixture, path, rule, scenario}),
         ...(transitionMissing && {operation, protocol, state}), ...(code === "transition.gap" && reason === "incomplete-input" && {value})})),
     cache: report.cache && counts(report.cache),
     gherkin: report.gherkin && counts(report.gherkin),
@@ -396,10 +397,20 @@ function bridgeSummary(report: ValidationReport) {
   };
 }
 
-async function writeReport(report: ValidationReport, output: Writable) {
+export interface ReportBridge {
+  format?: ReportFormat;
+  overrides?: string[];
+  fixtureRoot?: string;
+}
+
+export function readReportBridge(): ReportBridge | undefined {
   const bridge = process.env.SPEC_VALIDATION_BRIDGE;
-  if (!bridge) return writeJsonReport(report, output);
-  const {format, overrides}: {format: ReportFormat; overrides?: string[]} = JSON.parse(bridge);
+  return bridge ? JSON.parse(bridge) : undefined;
+}
+
+async function writeReport(report: ValidationReport, output: Writable) {
+  const {format, overrides} = readReportBridge() ?? {};
+  if (!format) return writeJsonReport(report, output);
   const summary = bridgeSummary(report);
   if (format === "text") return writeJsonReport({...summary, graphs:report.graphs}, output);
   if (overrides?.length) report.overrides = overrides;

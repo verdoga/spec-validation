@@ -64,6 +64,10 @@ node tools/validators/validate.mjs --root tools/contracts/examples/dispatch --su
 - `entries` и `features` — непустые списки путей или масок от `--root`.
   При отсутствии `contracts.entries` используются `typespec.entries`, затем
   автопоиск. Этап `gherkin` не принимает `entries` и требование формализации.
+- `fixtures` сопоставляет имена [JSON-фикстур](../gherkin/named-fixtures.md)
+  с путями от каталога набора. Например, `"fixtures": {"sample-parcel": "fixtures/parcel.json"}`.
+  При наличии поля `fixtures` указывать `--fixture` в команде нельзя.
+  При запуске с `--prepared` фикстуры сценариев читаются заново.
 - `graphs: true` добавляет [экспорт графов](../graphs/README.md).
   `targets`, `depth`, `explorationBudget` задают [цели и пределы поиска](README.md).
 - `thresholds` — непустой объект [порогов](report.md). `mutationKinds` —

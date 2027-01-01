@@ -34,6 +34,7 @@ node tools/validators/validate.mjs --root . --check links
 | Выбрать только [этап контрактов](../../docs/contracts/cli/stages.md) | `--stage NAME` |
 | [Проверить одну область контрактов](../../docs/contracts/cli/focus.md) | `--operation`, `--state`, `--outcome` или `--rule` |
 | Задать пути или маски от корня проекта | `--entry PATTERN` для входов, `--feature PATTERN` для сценариев |
+| Подключить [JSON-фикстуру сценария](../../docs/contracts/gherkin/named-fixtures.md) | Повторяемый `--fixture NAME=FILE` от корня проекта или `contracts.fixtures` в наборе |
 | Отключить часть [проверок](../../docs/contracts/cli/skips.md) | Повторяемый `--skip NAME`. Список даёт `--list-skips` |
 | Усилить выбранные контракты | `--strong` |
 | Проверить обязательства операций на отдельном этапе | `--require-formalization` |

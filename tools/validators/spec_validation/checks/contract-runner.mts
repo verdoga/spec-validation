@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { ReportBridge } from "@spec-validation/contracts/src/cli-report.mjs";
 import { progressPrefix, progressText, ValidationInterrupted, type ValidationProgress }
   from "@spec-validation/contracts/src/validation-progress.mjs";
 import type { Result } from "../cli.mjs";
@@ -82,6 +83,7 @@ function contractCommand(root: string, options: ContractOptions, limits: Timeout
   for (const [name, seconds] of phases) args.push("--timeout", `${name}=${seconds}`);
   for (const entry of options.entries ?? []) option("entry", entry);
   for (const feature of options.features ?? []) option("feature", feature);
+  for (const [name, file] of Object.entries(options.fixtures ?? {})) option("fixture", `${name}=${file}`);
   for (const kind of options.mutationKinds ?? []) option("mutation-kind", kind);
   if (options.strong) args.push("--strong");
   if (options.requireFormalization) args.push("--require-formalization");
@@ -177,9 +179,12 @@ export async function check(root: string, options: ContractOptions, text = false
     throw new Error(`Не найден ${cli}. Проверьте SPEC_VALIDATION_HOME.`);
   }
   const { args, timeout } = contractCommand(root, options, limits);
-  const bridge = text || reportPath !== undefined
-    ? JSON.stringify({ format: text ? "text" : "json", overrides: options.overrides }) : undefined;
-  const env = { SPEC_VALIDATION_PHASE_PROGRESS: "1", SPEC_VALIDATION_CHECKPOINTS: "1", SPEC_VALIDATION_BRIDGE: bridge };
+  const bridge: ReportBridge = {
+    format: text ? "text" : reportPath !== undefined ? "json" : undefined,
+    overrides: options.overrides, fixtureRoot: options.fixtureRoot,
+  };
+  const bridgeEnv = bridge.format || bridge.fixtureRoot ? JSON.stringify(bridge) : undefined;
+  const env = { SPEC_VALIDATION_PHASE_PROGRESS: "1", SPEC_VALIDATION_CHECKPOINTS: "1", SPEC_VALIDATION_BRIDGE: bridgeEnv };
   const observed = progress();
   let fd: number | undefined;
   try {

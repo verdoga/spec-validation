@@ -1,12 +1,15 @@
 import { parseArgs } from "node:util";
 import type { AnalysisFocus } from "@spec-validation/contracts/src/analysis-focus.mjs";
 import type { ComputeLimits } from "@spec-validation/contracts/src/compute-limits.mjs";
+import type { FixtureOptions } from "@spec-validation/contracts/src/named-fixtures.mjs";
 import { contractSource } from "./runtime.mjs";
 import { focusSelectors, skipCatalog, skipListing, skipNames, validationMode, type SkipName } from "./skips.mjs";
 import { MAX_SECONDS, NAMES, parseTimeouts, type Timeouts } from "./timeout-options.mjs";
 
 const { maxLimits, parseComputeLimits }: typeof import("@spec-validation/contracts/src/compute-limits.mjs") =
   await import(contractSource("compute-limits"));
+const { parseFixtureFlags }: typeof import("@spec-validation/contracts/src/fixture-cli.mjs") =
+  await import(contractSource("fixture-cli"));
 
 export const CHECKS = {
   typespec: "Компиляция TypeSpec и проверка контрактов",
@@ -18,7 +21,7 @@ export type Check = keyof typeof CHECKS;
 export const checkNames = Object.keys(CHECKS) as Check[];
 export type Format = "text" | "json";
 
-export interface Args extends AnalysisFocus {
+export interface Args extends AnalysisFocus, Pick<FixtureOptions, "fixtures"> {
   format: Format;
   timeouts: Timeouts;
   root?: string;
@@ -76,9 +79,10 @@ const options = {
   rule: parameter("ID", "проверить правило по точному идентификатору на этапе check"),
   limit: parameter("NAME=INTEGER", "лимит вычислений, можно повторить для разных имён — " + Object.keys(maxLimits).join(", ")),
   prepare: parameter("FILE", "создать кеш на этапе check или compile относительно текущего каталога"),
-  prepared: parameter("FILE", "использовать готовую модель из кеша. Без --check выполняются только контракты"),
+  prepared: parameter("FILE", "использовать готовую модель из кеша. Фикстуры читаются заново. Без --check только контракты"),
   "clear-cache": parameter("FILE", "удалить указанный кеш проекта, допустимы только --root, --format и --timeout"),
   feature: parameter("PATTERN", "файл или маска Gherkin от корня проекта, можно повторить"),
+  fixture: parameter("NAME=FILE", "JSON-фикстура от корня проекта. Повторите для разных имён. Несовместим с contracts.fixtures в --suite"),
   threshold: parameter("METRIC=PERCENT", "порог показателя, можно повторить для разных имён"),
   graphs: flag("включить графы в отчёт"),
   target: parameter("NAME", "цель для impact, можно повторить"),
@@ -243,5 +247,6 @@ export function parse(argv: readonly string[]): Args {
   if (values.skip) parseSkips(values.skip, args);
   args.timeouts = parseTimeouts(values.timeout ?? []);
   args.limits = parseComputeLimits(values.limit);
+  if (values.fixture) args.fixtures = parseFixtureFlags(values.fixture);
   return args;
 }

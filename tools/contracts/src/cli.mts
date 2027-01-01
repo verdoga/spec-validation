@@ -2,8 +2,9 @@
 import { writeSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { InputError, runValidation, mutationKinds, parseComputeLimits, vocabulary } from "./index.mjs";
-import { renderReport } from "./cli-report.mjs";
+import { readReportBridge, renderReport } from "./cli-report.mjs";
 import { comparisonCommand, printComparison, type ComparisonCommand } from "./compare-cli.mjs";
+import { parseFixtureFlags } from "./fixture-cli.mjs";
 import { parseTimeouts, phaseLimits, runTimed, timeoutPhases } from "./timeouts.mjs";
 
 import type { ValidationOptions, ReportFormat } from "./index.mjs";
@@ -17,7 +18,7 @@ const listing = analysisStages.map(row => row.id.padEnd(16) + row.description +
   "\n  " + row.example).join("\n");
 
 const help = `spec-contracts --root DIR [--prepared FILE] [--stage STAGE | --strong] [--skip NAME]
-               [--entry PATTERN] [--feature PATTERN | --spec-only]
+               [--entry PATTERN] [--feature PATTERN | --spec-only] [--fixture NAME=FILE]
                [--require-formalization] [--target NAME] [--depth N] [--exploration-budget N]
                [--mutation-kind KIND] [--mutation-budget N]
                [--threshold METRIC=PERCENT] [--limit NAME=INTEGER] [--timeout NAME=SECONDS] [--graphs] [--format text|json]
@@ -45,7 +46,7 @@ spec-contracts --list-skips [--format text|json]  что можно отключ
 Для --require-formalization и --limit при подготовке выберите этап check.
 --prepared использует сохранённую модель без повторной компиляции. Логическая проверка
 запускается при точечном запросе, других вычислительных лимитах или кеше этапа compile.
-Повторите исходный выбор --entry. Сценарии читаются заново. Этап gherkin не использует кеш.
+Повторите исходный выбор --entry. Сценарии и их фикстуры читаются заново. Этап gherkin не использует кеш.
 --clear-cache удаляет только указанный кеш проекта. Пути кеша задаются от текущего каталога.
 --compare читает два отчёта от текущего каталога. Для сравнения достаточно файлов отчётов.
 Успешное сравнение завершается кодом 0 независимо от ошибок в отчётах.
@@ -61,6 +62,8 @@ spec-contracts --list-skips [--format text|json]  что можно отключ
 выберите --skip strong, --stage all или подходящий отдельный этап.
 --depth и --exploration-budget задают глубину и число попыток поиска.
 --entry, --feature и --threshold можно повторять. Маски задаются от корня проекта.
+--fixture NAME=FILE связывает имя в шаге Gherkin с JSON-файлом от корня проекта.
+Для разных имён повторите --fixture.
 --mutation-kind можно повторять, по умолчанию проверяются все виды
 ${mutationKinds.join(", ")}.
 --mutation-budget ограничивает число повторов для mutations (в обычном режиме 1000).
@@ -93,7 +96,7 @@ function argumentsOfCommand(argv: readonly string[]) {
   }
   try {
     return parseArgs({args, options: {
-      root: many, stage: many, skip: many, format: str, entry: many, feature: many, threshold: many, timeout: many,
+      root: many, stage: many, skip: many, format: str, entry: many, feature: many, fixture: many, threshold: many, timeout: many,
       prepare: many, prepared: many, "clear-cache": many, operation: many, state: many, outcome: many, rule: many, limit: many,
       strong: {type:"boolean"}, "spec-only":{type:"boolean"}, "require-formalization":{type:"boolean"},
       target: many, depth: many, "exploration-budget": many,
@@ -154,6 +157,7 @@ function parse(args: readonly string[]): Command {
     return Number(list[0]);
   }
   const options: ValidationOptions = {root, stage, entries, features, graphs, prepare, prepared, clearCache, skip:values.skip,
+    fixtures:parseFixtureFlags(values.fixture), fixtureRoot:readReportBridge()?.fixtureRoot,
     operation:single("operation"), state:single("state"), outcome:single("outcome"), rule:single("rule"),
     limits:parseComputeLimits(values.limit),
     thresholds:values.threshold ? thresholds : undefined,

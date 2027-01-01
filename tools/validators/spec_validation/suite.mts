@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { localFile } from "./checks/files.mjs";
 import type { Config, TypeSpecOptions } from "./plan.mjs";
@@ -8,7 +8,7 @@ import { validateTimeouts } from "./timeout-options.mjs";
 import type { Examples, Patterns } from "./typespec-options.mjs";
 
 type RawOptions = Omit<TypeSpecOptions, "patterns" | "examples"> & { patterns?: string; examples?: string[] };
-type RawConfig = Omit<Config, "typespec"> & { version: 1; typespec?: RawOptions };
+type RawConfig = Omit<Config, "typespec" | "fixtureRoot"> & { version: 1; typespec?: RawOptions };
 interface Documents {
   suite: RawConfig;
   patterns: Patterns;
@@ -94,13 +94,15 @@ export async function load(path: string, schemaTimeout?: number, run = runNode):
   const input = read("suite", path);
   schemaTimeout ??= input.schemaTimeout;
   const [{ data: suite }] = await validate([input], schemaTimeout ?? 15, run);
-  const { typespec, ...config } = suite;
+  const { typespec, ...settings } = suite;
+  const directory = dirname(resolve(path));
+  const config: Config = settings;
+  if (config.contracts?.fixtures) config.fixtureRoot = directory;
   if (!typespec) return config;
   const { patterns, examples, ...rest } = typespec;
   const dependencies = rest.dependencies?.map(rule => rule.entry) ?? [];
   if (new Set(dependencies).size !== dependencies.length) throw new Error("Повтор точки входа в dependencies");
 
-  const directory = dirname(path);
   const related: Input<"patterns" | "examples">[] = [];
   if (patterns) related.push(read("patterns", localFile(directory, patterns), patterns));
   for (const name of examples ?? []) related.push(read("examples", localFile(directory, name), name));

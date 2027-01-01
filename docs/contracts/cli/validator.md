@@ -68,7 +68,11 @@ node tools/validators/validate.mjs --root tools/contracts/examples/counters \
 `--stage`, `--prepare`, `--prepared` или [селекторы](focus.md) без выбора
 других проверок. Селекторы выбирают `check` и без явного `--stage check`.
 Если в `contracts` не заданы `entries`, используются `typespec.entries`.
-Этап `gherkin` читает только сценарии.
+Этап `gherkin` проверяет сценарии и их JSON-фикстуры без TypeSpec.
+
+Задавайте [именованные JSON-фикстуры](../gherkin/named-fixtures.md) через
+повторяемый `--fixture NAME=FILE` от `--root` или через `contracts.fixtures`
+от каталога набора. Одновременное указание двух источников даёт ошибку.
 
 ### Если точка входа не найдена
 
