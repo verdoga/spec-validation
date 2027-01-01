@@ -220,7 +220,8 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
   // если активны оба места и результат производителя совпал с объявленным.
   function check(outcome: string) {
     let ctx: EvaluationContext | undefined;
-    const inputs = new Map<string, string | undefined>(), effects: Action[] = [], returns = new Map<string, string>();
+    const inputs = new Map<string, string | undefined>(), effects: Action[] = [];
+    const returns = new Map<string, { field: string; target: string }[]>();
     const invoked = new Set(Array.from(active.keys(), name => sites.get(name)!.op.id));
     const missing: Rule[] = [];
     const refs = new Map<string, Rule>();
@@ -238,7 +239,8 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
       if (!applies) continue;
       if (rule.kind === 'returnFlow') {
         if (outcomeType(active.get(a)) !== b) return;
-        returns.set(a, projection(d));
+        if (!returns.has(a)) returns.set(a, []);
+        returns.get(a)!.push({ field: projection(d), target: d?.targetField ? '.' + d.targetField : '' });
       } else if (rule.kind === 'finally') {
         if (!invoked.has(a)) missing.push(rule);
       } else if (rule.kind === 'forbids') {
@@ -326,10 +328,12 @@ function checkParent(env: Environment, parent: Operation, calls: Rule[], example
         else if (origin.startsWith('::')) exported.push({ rule: action.rule, input: origin.slice(2) });
       }
       for (const action of held.values()) {
-        const returned = returns.get(action.site.name), { suffix } = action;
-        if (returned !== undefined && suffix !== undefined && (suffix === returned || suffix.startsWith(returned + '.'))) {
+        const { suffix } = action;
+        const returned = suffix === undefined ? [] : (returns.get(action.site.name) ?? [])
+          .filter(({ field }) => suffix === field || suffix.startsWith(field + '.'));
+        if (returned.length) {
           report.contracts.delegated++;
-          exported.push({ rule: action.rule, suffix: suffix.slice(returned.length) });
+          for (const { field, target } of returned) exported.push({ rule: action.rule, suffix: target + suffix!.slice(field.length) });
           continue;
         }
         if ((env.remaining -= missing.length) < 0) return limit();

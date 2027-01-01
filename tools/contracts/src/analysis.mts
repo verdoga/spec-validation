@@ -16,7 +16,7 @@ import { checkSequences } from './sequence-analysis.mjs';
 import { checkRecoveryPlans, type RecoveryPlanResult } from './recovery-analysis.mjs';
 import { pathAnalysis } from './analysis-paths.mjs';
 import { checkStateFlows } from './state-flow-analysis.mjs';
-import { checkParentFlow, dynamicReturnIndex, parentFlow } from './parent-flow.mjs';
+import { checkParentFlow, dynamicReturnIndex, parentFlow, returnDestinations } from './parent-flow.mjs';
 import { checkTiming, timingPolicy } from './timing.mjs';
 import { behavioralRule } from './formalization.mjs';
 import { acceptsOutcome } from './call-outcomes.mjs';
@@ -81,7 +81,7 @@ const optionSchema = new Map<string, [number, ...string[]]>([
   ['stateFlow', [0, 'mode', 'state', 'value', 'key', 'when']],
   ['call', [2, 'after', 'on', 'count', 'always', 'when', 'forEach', 'parameter',
     'sequence', 'key', 'stopOn', 'pauseOn', 'observed']],
-  ['inputFlow', [3, 'field', 'each', 'when']], ['returnFlow', [3, 'field', 'index', 'when']],
+  ['inputFlow', [3, 'field', 'each', 'when']], ['returnFlow', [3, 'field', 'targetField', 'index', 'when']],
   ['flow', [4, 'field', 'when']], ['derive', [5, 'field', 'when']],
 ]);
 const flags = new Set(['async', 'cancellable', 'idempotent']);
@@ -272,6 +272,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     });
   };
   const missingOwners = new Map<Rule, SkipPath>();
+  const returnDestination = returnDestinations(report);
   function unknownOwner(rule: Rule, message: string) {
     const id = 'rule.owner:' + (missingOwners.size + 1), uncheckedPaths: UncheckedPath[] = [];
     report(rule, 'rule.owner', message, 'error', { id, uncheckedPaths });
@@ -784,11 +785,13 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     }
     if (parentFlow(kind)) {
       checkParentFlow(r, {
-        ops, lookup: name => calls.get(key(owner, name)), flowTypes, accepts, report,
+        ops, lookup: name => calls.get(key(owner, name)), flowTypes, targetTypes: index.targetTypes, accepts, report,
         link(name, details) {
           const site = key(owner, name), input = kind === 'inputFlow';
+          if (!input && !returnDestination(r, details.targetField)) return;
           const fromSite = input ? owner : site, toSite = input ? site : owner;
-          connect(behavior, fromSite, kind, toSite, r, dynamicReturnIndex(details.index) ? { index: details.index } : {});
+          connect(behavior, fromSite, kind, toSite, r, { ...(details.targetField !== undefined && { targetField: details.targetField }),
+            ...(dynamicReturnIndex(details.index) && { index: details.index }) });
           if (input) connect(data, site, 'supplies', details.target, r);
           else connect(data, details.origin, 'produces', site, r);
           connect(data, input ? details.origin : site, kind, input ? site : details.target, r,

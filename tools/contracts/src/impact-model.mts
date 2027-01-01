@@ -28,6 +28,7 @@ export interface Transfer {
   source?: SourceLocation;
   parameter?: string;
   field?: string;
+  targetField?: string;
   argument?: string;
   result?: string;
 }
@@ -45,6 +46,7 @@ export interface ImpactFlow {
   target: string;
   result?: string;
   field?: string;
+  targetField?: string;
   via?: string;
   each?: boolean;
   index?: ReturnIndex;

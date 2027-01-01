@@ -1,3 +1,5 @@
+import { hasReturnReferences } from './trace-references.mjs';
+import { transferOrigin } from './trace-origin.mjs';
 import type { Call, Entry, Metadata, Site, Unavailable, Values } from './scenario-model.mjs';
 
 // Уникальные имена в сценарии появляются только один раз. Снимок хранит
@@ -27,9 +29,10 @@ export function variables(values: Values, metadata: Metadata, unavailable: Unava
       if (typeof key !== 'string') return;
       const record = values.get(key);
       if (!record || record.position >= size || blocked(key)) return;
-      const { value, type, origin } = record;
+      const { value, type } = record;
       // is и sameOrigin запрашивают метаданные после чтения операнда.
-      metadata['vars.' + key] ??= { type, origin };
+      const path = 'vars.' + key;
+      metadata[path] ??= { type, ...transferOrigin(record) };
       return value;
     },
   });
@@ -58,7 +61,7 @@ export function registerCall(call: Call) {
   const index = site.all.length;
   context.iteration = { index };
   const record = { arg: context.arg, result, type };
-  if (step.expected?.ref) call.entry = record;
+  if (hasReturnReferences(step.expected)) call.entry = record;
   site.history.push(record);
   site.all.push(call);
   if (!site.outcomes.has(type)) site.outcomes.set(type, []);

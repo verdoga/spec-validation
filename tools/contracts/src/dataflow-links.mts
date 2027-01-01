@@ -2,7 +2,7 @@ import { pathAnalysis } from './analysis-paths.mjs';
 import { predicate } from './coverage.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
-import { dynamicReturnIndex, parameterName } from './parent-flow.mjs';
+import { checkParentFlow, dynamicReturnIndex, parameterName, returnDestinations } from './parent-flow.mjs';
 import { checkStateFlows, type StateFlowLink } from './state-flow-analysis.mjs';
 import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import { validateCondition } from './conditions.mjs';
@@ -51,6 +51,7 @@ export function indexDataFlow(ir: Spec) {
   const scopes = new Map<string, Scope>(), signatures = new Map<string, Signature>();
   const rules = new Map<string, Rule>(), snapshots = new Map<string, Rule>();
   const flows = new Map<string, NonNullable<ReturnType<typeof flowOutcomes>>>();
+  const returnFlows = new Set<string>();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
   function get(name: string) {
     const op = ops.get(name);
@@ -82,6 +83,7 @@ export function indexDataFlow(ir: Spec) {
   const report: ReportRule = (r, code, message, severity = 'error', details) => diagnostics.push({
     ...details, code, severity, owner: r.owner, rule: r.id, source: r.source, message: r.owner + ' — ' + message,
   });
+  const returnDestination = returnDestinations(report);
   // Преобразователь с множеством исходов и вычисляемый обход могут
   // повторно раскрывать широкие типы. Не выдаём усечение за доказательство.
   let remaining = 250_000, limited = false;
@@ -126,10 +128,28 @@ export function indexDataFlow(ir: Spec) {
       if (!child?.signature.parameters.has(c) || !get(owner)?.parameters.has(a)) continue;
       connect(child, 'inputs', parameterName(c), conditional);
     } else if (kind === 'returnFlow') {
-      const child = sites.get(a), parent = get(owner);
-      if (!child?.signature.results.has(b) || !parent?.results.has(c)) continue;
-      if (dynamicReturnIndex(d?.index)) child.dynamicReturn = true;
-      connect(child, 'results', b, conditional || parent.op.returns.length > 1);
+      if (d?.targetField === undefined) {
+        const child = sites.get(a), parent = get(owner);
+        if (!child?.signature.results.has(b) || !parent?.results.has(c) || !returnDestination(rule)) continue;
+        returnFlows.add(rule.id);
+        if (dynamicReturnIndex(d?.index)) child.dynamicReturn = true;
+        connect(child, 'results', b, conditional || parent.op.returns.length > 1);
+        scope.connected = true;
+        continue;
+      }
+      checkParentFlow(rule, { ...index(), ops, lookup: name => sites.get(name)?.rule, report,
+        link(name, details) {
+          if (!returnDestination(rule, details.targetField)) return;
+          const child = sites.get(name)!;
+          returnFlows.add(rule.id);
+          if (dynamicReturnIndex(details.index)) child.dynamicReturn = true;
+          if (details.field === undefined) {
+            connect(child, 'results', b, conditional || get(owner)!.op.returns.length > 1);
+          }
+          scope.connected = true;
+        },
+      });
+      continue;
     } else if (kind === 'flow' || kind === 'derive') {
       const source = sites.get(a), target = sites.get(c);
       const expected = target?.signature.parameters.get(d);
@@ -210,5 +230,5 @@ export function indexDataFlow(ir: Spec) {
       scope.connected = true;
     },
   });
-  return { scopes, rules, accepts, limited, diagnostics, stateFlows, flows };
+  return { scopes, rules, accepts, limited, diagnostics, stateFlows, flows, returnFlows };
 }

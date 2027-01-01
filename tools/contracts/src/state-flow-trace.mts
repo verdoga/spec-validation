@@ -1,6 +1,7 @@
 import { budget, missing, read, unavailable, unknown } from './expression-values.mjs';
 import { stateFlow, stateFlowSlot, stateFlowTypes, stateFlowValue, type StateFlow, type ValuePath } from './state-flow.mjs';
 import { suppliedReference } from './trace-references.mjs';
+import { projectOrigin } from './trace-origin.mjs';
 import type { Rule } from './model.mjs';
 import type { AddEdge, Call, Hit, NodeKey, Scenario, Stop, TestRule } from './scenario-model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
@@ -80,8 +81,7 @@ export function verifyStateFlows(calls: readonly Call[], item: Scenario, index: 
       'Ключ передачи уже закрыт после сохранения в ' + entry.owner.step.alias, target.step, rule);
     const root = access.root === 'arg' ? 'arg.' + access.parameter : 'result';
     const suffix = access.fields.length ? '.' + access.fields.join('.') : '';
-    const origin = target.context.metadata[root]?.origin;
-    const reference = origin === undefined ? undefined : origin + suffix;
+    const reference = projectOrigin(target.context.metadata[root], access.fields).origin;
     const actual = read(target.context, root + suffix), state = read(owner.context, flow.state);
     if (unavailable(actual) || state === unknown) {
       stop('CONDITION_UNKNOWN', 'Недостаточно наблюдений для ' + flow.value + ' и ' + flow.state, target.step, rule);

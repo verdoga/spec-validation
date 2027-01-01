@@ -31,6 +31,7 @@ export interface DataFlowFinding {
   to?: string;
   argument?: string;
   field?: string;
+  targetField?: string;
 }
 
 export interface DataFlowReport {

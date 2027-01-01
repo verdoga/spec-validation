@@ -236,6 +236,7 @@ function observations(scenarios: Observed[], trace?: ScenarioGraph) {
     if (attr.kind !== "dataFlow") return;
     for (const id of attr.rules ?? []) append(transfers, id, {
       scenario:from.slice(0,from.lastIndexOf("/")), from, to, parameter:attr.parameter, field:attr.field,
+      ...(attr.targetField && {targetField:attr.targetField}),
       ...(attr.argument && {argument:attr.argument}), ...(attr.result && {result:attr.result}),
       source:attr.source ?? trace.getNodeAttribute(to, "source")});
   });

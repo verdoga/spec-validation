@@ -1,6 +1,6 @@
 import { dynamicReturnIndex, inputElements, parameterName, projection, returnPosition, type ReturnIndex } from './parent-flow.mjs';
 import { firstStop, positions } from './trace-iterations.mjs';
-import { suppliedReference } from './trace-references.mjs';
+import { resultReferences, suppliedReference } from './trace-references.mjs';
 
 import type { Rule } from './model.mjs';
 import type { Call, Hit, Site, Stop } from './scenario-model.mjs';
@@ -43,7 +43,8 @@ function returnCount(site: Site, before: number | undefined) {
 
 export function checkReturn(rule: Rule, call: Call, hit: Hit, stop: Stop, index: TypeIndex, replace: boolean) {
   const [source, type]: string[] = rule.args;
-  const options: { field?: string; index?: ReturnIndex } | undefined = rule.args[3];
+  const options: { field?: string; index?: ReturnIndex; targetField?: string } | undefined = rule.args[3];
+  const targetField = options?.targetField ?? '';
   const site = call.sites!.get(source)!;
   const count = returnCount(site, call.returnAt);
   const first = options?.index === 'firstOutcome' ? site.outcomes.get(type)?.[0]?.context.iteration?.index : undefined;
@@ -52,11 +53,18 @@ export function checkReturn(rule: Rule, call: Call, hit: Hit, stop: Stop, index:
   const valid = child && child.type === type;
   if (replace && (!valid || (child.outcomeOrder ?? -1) >= call.outcomeOrder! || options?.field &&
     index.project({ type, value: child.result, origin: child.step.alias }, options.field.split('.')).error)) return;
-  if (!valid || call.step.expected?.ref !== child.step.alias + projection(options)) {
+  const actual = resultReferences(call.step.expected).find(binding => binding.targetField === targetField);
+  if (!valid || actual?.ref !== child.step.alias + projection(options)) {
     const selection = position ?? options?.index ?? 0;
-    stop('FLOW_ORIGIN', 'Нужен результат шага ' + source + '[' + selection + ']', call.step.expected ?? call.step, rule);
+    stop('FLOW_ORIGIN', 'Нужен результат шага ' + source + '[' + selection + ']' +
+      (targetField ? ' для result.' + targetField : ''), call.step.expected ?? call.step, rule);
   }
-  if (dynamicReturnIndex(options?.index)) call.returnCount = count;
-  (call.returnRules ??= []).push(rule.id);
+  const examples = call.returns ??= new Map();
+  const proof = examples.get(targetField);
+  if (targetField && proof) stop('FLOW_ORIGIN', 'Несколько источников для result.' + targetField, call.step.expected ?? call.step, rule);
+  const evidence = proof ?? { rules: [] };
+  evidence.rules.push(rule.id);
+  if (dynamicReturnIndex(options?.index)) evidence.count = count;
+  examples.set(targetField, evidence);
   hit('flows', rule.id);
 }

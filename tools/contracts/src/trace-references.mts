@@ -1,10 +1,19 @@
-import type { AddEdge, Call, NodeKey, ResultStep, Scenario, Step, Stop, Unavailable, Values, VerifyValue } from './scenario-model.mjs';
-import type { TypeIndex } from './trace-types.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { fieldTemplate } from './field-bindings.mjs';
+import { transferOrigin } from './trace-origin.mjs';
+import type { AddEdge, Call, ExpectedResult, NodeKey, ResultStep, Scenario, Step, Stop, Unavailable, Values, VerifyValue } from './scenario-model.mjs';
+import type { Binding, TypeIndex } from './trace-types.mjs';
 
 // В нескольких @flow одного получателя обращаемся к параметрам по имени.
 export function suppliedReference(call: Call, name: string) {
   call.references ??= new Map(call.step.parameters.map(p => [p.name, p.ref]));
   return call.references.get(name);
+}
+
+export const hasReturnReferences = (expected?: ExpectedResult) => Boolean(expected?.ref || expected?.bindings?.length);
+
+export function resultReferences(expected?: ExpectedResult) {
+  return expected?.ref ? [{ ref: expected.ref, targetField: '' }] : expected?.bindings ?? [];
 }
 
 interface Node { start: number; end: number; children: Node[] }
@@ -53,7 +62,7 @@ export function argumentReference(ref: string, parent: Call | undefined, values:
   if (!Object.hasOwn(arg, key)) stop('INVALID_REFERENCE', 'Нет аргумента ' + ref);
   const record = metadata[`arg.${key}`];
   const origin = record.origin ??= name + '.' + key;
-  return index.project({ type: record.type, origin, value: arg[key] }, field);
+  return index.project({ ...record, origin, value: arg[key] }, field);
 }
 
 // Результат по ссылке становится доступен только на шаге Then. Это
@@ -73,31 +82,47 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
   }
 
   function publish(call: Call) {
-    // В очередь попадают только ожидаемые результаты с прямой ссылкой.
     const { alias } = call.step, expected = call.step.expected!;
-    const [name, ...path] = expected.ref!.split('.');
-    const child = names.get(name), source = values.get(name);
-    if (child?.parent !== call) stop('FLOW_ORIGIN', 'Нужен результат дочернего шага ' + name, expected);
-    if (!source || waiting.has(name)) stop('INVALID_REFERENCE', 'Результат ещё недоступен ' + name, expected);
-    const record = index.project(source, path);
-    if (record.error !== undefined) stop('INVALID_REFERENCE', record.error, expected);
     const type = call.type;
-    if (!type || type === 'void' || record.type === 'void' || !index.referenceType(type, record)) {
-      const actual = record.alternatives?.join(' | ') ?? record.type;
-      stop('TYPE_MISMATCH', 'Возврат ' + actual + ' несовместим с ' + type, expected);
+    if (!type || type === 'void') stop('TYPE_MISMATCH', 'Нельзя связать результат ' + type, expected);
+    function resolve(ref: string) {
+      const [name, ...path] = ref.split('.');
+      const child = names.get(name), source = values.get(name);
+      if (child?.parent !== call) stop('FLOW_ORIGIN', 'Нужен результат дочернего шага ' + name, expected);
+      if (!source || waiting.has(name)) stop('INVALID_REFERENCE', 'Результат ещё недоступен ' + name, expected);
+      const record = index.project(source, path);
+      if (record.error !== undefined) stop('INVALID_REFERENCE', record.error, expected);
+      if (record.type === 'void') stop('TYPE_MISMATCH', 'Нельзя использовать результат void', expected);
+      return record;
     }
-    const { value, origin } = record;
+    let value: unknown, origin = alias, origins: Binding['origins'];
+    if (expected.ref) {
+      const record = resolve(expected.ref);
+      if (!index.referenceType(type, record)) {
+        const actual = record.alternatives?.join(' | ') ?? record.type;
+        stop('TYPE_MISMATCH', 'Возврат ' + actual + ' несовместим с ' + type, expected);
+      }
+      ({ value, origin, origins } = record);
+    } else {
+      const expanded = fieldTemplate(expected.value, expected.bindings!, type, index, resolve,
+        (code, message) => stop(code, message, expected));
+      const fixture = index.normalize(expanded.value, type, {}, 'result');
+      if (fixture.error !== undefined) stop('RESULT_VALUE', fixture.error, expected);
+      value = fixture.value;
+      origins = expanded.origins;
+    }
     checkValue(value, type, 'result', expected);
     call.result = call.context.result = value;
     if (call.entry) call.entry.result = value;
-    call.context.metadata.result.origin = origin;
+    const provenance = transferOrigin({ origin, origins });
+    Object.assign(call.context.metadata.result, provenance);
     call.returnAt = calls.length;
     call.outcomeOrder = outcomeOrder++;
     if (call.parent) {
       const site = call.parent.sites!.get(call.step.site!)!;
       site.availableAt = calls.length;
     }
-    values.set(alias, { type, value, origin, position: values.size });
+    values.set(alias, { type, value, ...provenance, origin, position: values.size });
     pending.delete(alias);
   }
 
@@ -124,9 +149,11 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
       }
       const call = pending.get(step.alias);
       if (call) {
-        if (call.step.expected?.ref !== step.ref) stop('INVALID_REFERENCE', 'Ожидалась прямая ссылка', step);
+        const expected = call.step.expected!;
+        if (expected.ref !== step.ref || expected.bindings && (!isDeepStrictEqual(expected.bindings, step.bindings) ||
+            !isDeepStrictEqual(expected.value, step.value))) stop('INVALID_REFERENCE', 'Ссылки результата не совпадают', step);
         publish(call);
-      } else if (step.ref) stop('INVALID_REFERENCE', 'Ссылка не привязана к вызову ' + step.alias, step);
+      } else if (hasReturnReferences(step)) stop('INVALID_REFERENCE', 'Ссылка не привязана к вызову ' + step.alias, step);
     },
     finish() {
       if (pending.size) for (const call of [...pending.values()].reverse()) publish(call);
@@ -135,13 +162,15 @@ export function returnReferences(item: Scenario, calls: Call[], names: Map<strin
 }
 
 export function returnEdges(calls: readonly Call[], confirmed: boolean, edge: AddEdge, key: NodeKey) {
-  for (const { step, returnRules, returnCount } of calls) {
+  for (const { step, returns, type } of calls) {
     const expected = step.expected;
-    if (!expected?.ref) continue;
-    const [name, ...field] = expected.ref.split('.');
-    edge(key(name), 'dataFlow', key(step.alias), { field: field.join('.'), parameter: 'result',
-      result: expected.type, source: expected.source,
-      ...(confirmed && returnRules && { rule: returnRules[0], rules: returnRules }),
-      ...(confirmed && returnCount !== undefined && { returnCount }) });
+    for (const { ref, targetField } of resultReferences(expected)) {
+      const [name, ...field] = ref.split('.');
+      const proof = confirmed ? returns?.get(targetField) : undefined;
+      edge(key(name), 'dataFlow', key(step.alias), { field: field.join('.'), parameter: 'result',
+        result: type, source: expected?.source, ...(targetField && { targetField }),
+        ...(proof && { rule: proof.rules[0], rules: proof.rules }),
+        ...(proof?.count !== undefined && { returnCount: proof.count }) });
+    }
   }
 }

@@ -3,6 +3,7 @@ import {
   compareNumbers, decimalForTruncation, isNumeric, numberSize, safeInteger, type DecimalTruncation, type Numeric,
 } from './exact.mjs';
 import { fixtureType, isOpaque, type FixtureValue } from './fixture-values.mjs';
+import { nestedOrigin } from './trace-origin.mjs';
 import { inherits } from './ancestry.mjs';
 import { conditionDag } from './condition-dag.mjs';
 import { currentLimits } from './compute-limits.mjs';
@@ -130,7 +131,8 @@ function meta(ctx: EvaluationContext, vars: Variables, expr: unknown, value: unk
   if (key === 'type' && fixtureType(value)) return fixtureType(value);
   if (key === 'instance' && isOpaque(value)) return value;
   const source = address(ctx, vars, expr);
-  const external = source && own(source.metadata, source.path) ? source.metadata[source.path] : undefined;
+  const external = !source ? undefined : own(source.metadata, source.path) ? source.metadata[source.path] :
+    key === 'type' || key === 'origin' ? nestedOrigin(source.metadata, source.path) : undefined;
   for (const obj of [external, value]) {
     if (own(obj, key)) return obj[key];
     if (key === 'instance' && own(obj, 'id')) return obj.id;

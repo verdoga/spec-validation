@@ -194,6 +194,37 @@ And w is void`);
   assert.equal(report.contracts.released, 1);
 });
 
+test('ресурс во вложенном возврате сохраняет источник захвата', async t => {
+  const ir = await fixture(t, `
+    model Ticket { id: string; }
+    model Envelope { ticket: Ticket; }
+    enum S { take, drop }
+    @acquires(Ticket) op open(): Ticket;
+    @releases(Ticket) op close(ticket: Ticket): void;
+    @acquires(Ticket)
+    @call(S.take, open)
+    @returnFlow(S.take, Ticket, Envelope, { targetField: "ticket" })
+    op get(): Envelope;
+    @call(S.drop, close)
+    @inputFlow(put::parameters.envelope, S.drop, close::parameters.ticket, { field: "ticket" })
+    op put(envelope: Envelope): void;
+  `);
+  const body = `When I call App.get() as p
+And I call App.open() as a at p.App.S.take
+Then a is App.Ticket = {"id":"one"}
+And p is App.Envelope = {"ticket":$a}
+When I call App.put(envelope=$p) as q
+And I call App.close(ticket=$q::arg.envelope.ticket) as c at q.App.S.drop
+Then c is void
+And q is void`;
+  const report = run(ir, body);
+  assert.deepEqual(report.diagnostics, []);
+  assert.deepEqual(report.events.map(e => e.instance), ['a', 'a', 'a']);
+  const swapped = run(ir, ('Given a App.Envelope {"ticket":{"id":"one"}} as other\n' + body)
+    .replace('put(envelope=$p)', 'put(envelope=$other)'));
+  assert.deepEqual(swapped.findings.map(f => f.code), ['resource.unmatched-release', 'resource.leak']);
+});
+
 test('происхождение ключа ресурса определяется по фактическому исходу группы', async t => {
   const ir = await fixture(t, `scalar Ticket;
     enum S { take, drop }

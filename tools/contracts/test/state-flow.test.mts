@@ -140,6 +140,51 @@ test('аудит учитывает ссылку на объект при зак
   assert.equal(audit.transfers.linked, 1);
 });
 
+test('сохранение через поле результата использует источник вложенного возврата', async t => {
+  const ir = await compile(t, (await source()) + `
+    model Packet { token: Ticket; }
+    model Envelope { info: Issued; }
+    enum Transfer { pack, take }
+    op pack(): Packet;
+    @snapshot(Reservations, OpeningId)
+    @call(Transfer.pack, pack)
+    @returnFlow(Transfer.pack, Packet, Envelope, { field: "token", targetField: "info.ticket" })
+    @stateFlow(#{
+      mode: "store", state: "new.data.pending", value: "result.info.ticket", key: #["arg.opening", "arg.request"],
+    })
+    op reserveNested(opening: OpeningId, request: string): Envelope;
+    @snapshot(Reservations, OpeningId)
+    @call(Transfer.take, release)
+    @stateFlow(#{
+      mode: "close", state: "old.data.pending", value: "steps.TicketDesk.Transfer.take.arg.ticket",
+      key: #["arg.opening", "arg.request"],
+    })
+    op confirmNested(opening: OpeningId, request: string, envelope: Envelope): void;
+  `);
+  assert.deepEqual(analyzeSpec(ir).diagnostics, []);
+  const initial = `Given snapshot before first = {}
+When I call TicketDesk.reserveNested(opening="A", request="one") as first
+And I call TicketDesk.pack() as packet at first.TicketDesk.Transfer.pack
+Then packet is TicketDesk.Packet = {"token":${ticket}}
+And first is TicketDesk.Envelope = {"info":{"ticket":$packet.token}}
+And snapshot after first = ${pending}`;
+  const direct = replay(ir, initial + '\n' + confirm('$first.info.ticket'));
+  const store = direct.graph.findEdge((_, { kind }) => kind === 'stateFlowStore');
+  assert.ok(store);
+  assert.ok(direct.graph.source(store).endsWith('/packet'));
+  assert.equal(direct.graph.getEdgeAttribute(store, 'field'), 'token');
+  assert.equal(analyzeDataFlow(ir, { graph: direct.graph, scenarios: [direct.scenario] }).transfers.linked, 2);
+  const nested = `${initial}
+Given snapshot before confirmed = ${pending}
+When I call TicketDesk.confirmNested(opening="A", request="one", envelope=$first) as confirmed
+And I call TicketDesk.release(ticket=$confirmed::arg.envelope.info.ticket) as released at confirmed.TicketDesk.Transfer.take
+Then released is void
+And confirmed is void
+And snapshot after confirmed = {}`;
+  replay(ir, nested);
+  replay(ir, nested.replace('$confirmed::arg.envelope.info.ticket', ticket), ['STATE_FLOW_ORIGIN']);
+});
+
 test('одна ссылка на объект подтверждает несколько закрытий при наличии всех рёбер', async t => {
   const changed = (await source()).replace('model Issued { ticket: Ticket; }', 'model Issued { ticket: Ticket; spare: Ticket; }')
     .replace('pending?: Ticket;', 'pending?: Ticket; spare?: Ticket;')

@@ -1,7 +1,7 @@
 import { evaluateCondition } from './conditions.mjs';
 import type { ConditionEvaluation } from './expression-run.mjs';
 import { arrayType, type NormalizationMemo, type TypeIndex } from './trace-types.mjs';
-import { explicitType } from './fixture-values.mjs';
+import { fixtureType } from './fixture-values.mjs';
 import type { Diagnostic, Rule, RuleSubject, Spec } from './model.mjs';
 
 type Invariant = Rule & { subject: RuleSubject };
@@ -218,7 +218,10 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
     if (!direct?.length && !possible(type)) return;
     const visited = new Map<string, Map<unknown, Result>>(), matches: NormalizationMemo = new Map();
     function visit(self: unknown, id: string, at: string, depth: number): Result {
-      id = explicitType(self) ?? id;
+      // Метка конкретной модели сохраняется при передаче по ссылке.
+      // Неявная фикстура с несколькими подходящими формами помечена типом объединения.
+      const actual = fixtureType(self);
+      if (actual && actual !== id && types.get(actual)?.kind === 'Model' && index.accepts(id, actual)) id = actual;
       if (!possible(id) || self === undefined && !relevant(id)) return success();
       if (self === undefined || depth > 64) return unknown(at);
       if (!visited.has(id)) visited.set(id, new Map());

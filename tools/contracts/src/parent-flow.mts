@@ -1,5 +1,6 @@
 import { collectionExpr, repeating, type CallOptions } from './iterations.mjs';
-import { validPath } from './expression-values.mjs';
+import { validFieldPath } from './field-bindings.mjs';
+import { predicate } from './rule-predicate.mjs';
 
 import type { Operation, ReportRule, Rule } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
@@ -12,11 +13,12 @@ interface Flow {
   producer: string;
   consumer: string;
   field?: string;
+  targetField?: string;
   each?: boolean;
   result?: string;
   index?: ReturnIndex;
 }
-interface Context extends Pick<TypeIndex, 'flowTypes' | 'accepts'> {
+interface Context extends Pick<TypeIndex, 'flowTypes' | 'targetTypes' | 'accepts'> {
   ops: ReadonlyMap<string, Operation>;
   lookup(site: string): Rule | undefined;
   report: ReportRule;
@@ -26,6 +28,25 @@ interface Context extends Pick<TypeIndex, 'flowTypes' | 'accepts'> {
 export const parentFlow = (kind: string) => kind === 'inputFlow' || kind === 'returnFlow';
 export const parameterName = (id: string) => id.split('::parameters.').at(-1)!;
 export const projection = (options?: { field?: string }) => options?.field ? '.' + options.field : '';
+
+export function returnDestinations(report: ReportRule) {
+  const declarations = new Map<string, Map<string, Rule>>();
+  return (rule: Rule, field = '') => {
+    if (predicate(rule) !== undefined) return true;
+    const key = JSON.stringify([rule.owner, rule.args[2]]);
+    if (!declarations.has(key)) declarations.set(key, new Map());
+    const fields = declarations.get(key)!;
+    for (const [previous, other] of fields) {
+      if (!field && !previous) continue;
+      if (field && previous && field !== previous && !field.startsWith(previous + '.') && !previous.startsWith(field + '.')) continue;
+      report(rule, 'flow.target-conflict', 'Пересекаются пути назначения result' + (field ? '.' + field : '') +
+        ' и result' + (previous ? '.' + previous : ''), 'error', { otherRule: other.id });
+      return false;
+    }
+    fields.set(field, rule);
+    return true;
+  };
+}
 
 export const dynamicReturnIndex = (index: unknown): index is 'last' | 'firstOutcome' =>
   index === 'last' || index === 'firstOutcome';
@@ -49,7 +70,7 @@ export function inputElements(rule: Rule, call: Rule) {
     collectionExpr(forEach)?.path === 'arg.' + parameterName(source) + projection(options);
 }
 
-export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, accepts, report, link }: Context) {
+export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, targetTypes, accepts, report, link }: Context) {
   const { kind, owner, args } = rule;
   const [a, b, c, options = {}] = args;
   const input = kind === 'inputFlow', name = input ? b : a;
@@ -59,11 +80,12 @@ export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, accepts, r
   if (!parent || !child || !call) return fail('site', 'Неизвестный шаг ' + name);
   const field = options.field;
   if (field !== undefined && typeof field !== 'string') return fail('field', 'В field нужен путь в виде строки');
-  if (field !== undefined && (!validPath(field) || field.split('.').length > 64)) {
+  if (field !== undefined && !validFieldPath(field)) {
     return fail('field', 'Неизвестный путь ' + field);
   }
   const parameter = (op: Operation, key: string) => op.parameters.find(p => op.id + '::parameters.' + p.name === key);
   let provided: string, expected: string, optional: boolean | undefined, each = false;
+  const targetField = input ? undefined : options.targetField;
   if (input) {
     const source = parameter(parent, a), target = parameter(child, c);
     if (!source || !target) return fail('parameter', 'Проверьте параметры родителя и шага ' + name);
@@ -87,15 +109,17 @@ export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, accepts, r
     provided = b;
     expected = c;
   }
+  const targets = targetField === undefined ? [expected] : validFieldPath(targetField) ? targetTypes(expected, targetField) : undefined;
+  if (!targets?.length) return fail('target-field', 'Неизвестный путь назначения ' + String(targetField) + ' в ' + expected);
   const sources = flowTypes(provided, field, { parent: true, each, optional });
   if (!sources && field === undefined) return fail('type', 'Нет вариантов для передачи из ' + provided);
   if (!sources) return fail('field', 'Неизвестный или необязательный путь ' + field);
   if (!sources.length) return fail('type', 'Для each нужен массив');
-  if (!sources.every(id => accepts(expected, id))) {
-    return fail('type', 'Нельзя передать ' + sources.join(' | ') + ' в ' + expected);
+  if (!sources.every(id => targets.every(target => accepts(target, id)))) {
+    return fail('type', 'Нельзя передать ' + sources.join(' | ') + ' в ' + expected + (targetField === undefined ? '' : '.' + targetField));
   }
   link(name, input
     ? { origin: a, target: c, producer: owner, consumer: child.id, field, each }
     : { origin: child.id + '::result:' + b, target: owner + '::result:' + c, producer: child.id,
-      consumer: owner, field, result: b, index: options.index ?? 0 });
+      consumer: owner, field, ...(targetField !== undefined && { targetField }), result: b, index: options.index ?? 0 });
 }

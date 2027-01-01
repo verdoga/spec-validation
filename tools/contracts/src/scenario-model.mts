@@ -3,11 +3,13 @@ import type { AncestorTable } from './ancestry.mjs';
 import type { Hits, Metric } from './coverage.mjs';
 import type { Numeric } from './exact.mjs';
 import type { EvaluationObserver } from './expression-run.mjs';
+import type { FieldBinding } from './field-bindings.mjs';
 import type { EvaluationContext } from './expression-time.mjs';
 import type { FixtureValue } from './fixture-values.mjs';
 import type { Diagnostic, Operation, Parameter, Rule, SourceLocation } from './model.mjs';
 import type { TimingCall, TimingStep, TimingValue } from './timing.mjs';
 import type { Binding } from './trace-types.mjs';
+import type { Origin } from './trace-origin.mjs';
 import type { CheckValue } from './value-invariants.mjs';
 
 /** Через API можно передать шаги без файла и без отдельного Then. */
@@ -19,6 +21,7 @@ export interface ExpectedResult extends Located, Observation {
   type?: string;
   action?: 'result';
   alias?: string;
+  bindings?: FieldBinding[];
 }
 export interface ResultStep extends ExpectedResult { action: 'result'; alias: string; type: string }
 export interface CallStep extends Located {
@@ -84,6 +87,7 @@ interface EdgeAttributes extends Located {
   rules?: string[];
   argument?: string;
   field?: string;
+  targetField?: string;
   parameter?: string;
   reference?: string;
   slot?: string;
@@ -135,8 +139,8 @@ export type VerifyValue = CheckValue<Step | ExpectedResult>;
 export type Unavailable = (name: string, parent?: string, position?: number) => boolean;
 export type Values = Map<string, Binding & { position: number }>;
 export interface Metadata {
-  [path: string]: { type?: string; origin?: string };
-  [arg: `arg.${string}`]: { type: string; origin?: string };
+  [path: string]: Origin;
+  [arg: `arg.${string}`]: Origin & { type: string };
 }
 export interface Entry {
   arg: Record<string, unknown>;
@@ -190,10 +194,9 @@ export interface Call extends TimingCall<CallStep> {
   entry?: Entry;
   references?: Map<string, string | undefined>;
   returnAt?: number;
-  returnCount?: number;
   confirmedAt?: number;
   outcomeOrder?: number;
-  returnRules?: string[];
+  returns?: Map<string, { rules: string[]; count?: number }>;
   comparisons?: Map<string, Comparisons>;
   keys?: Map<string, string | undefined>;
   instances?: Map<string, number>;

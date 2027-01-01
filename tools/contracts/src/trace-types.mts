@@ -4,6 +4,7 @@ import { ancestorTable, inherits } from './ancestry.mjs';
 import { compareNumbers, isNumeric, parseInteger, parseIntegerObject, type Numeric } from './exact.mjs';
 import { explicitType, fixtureType, isOpaque, opaqueValue, sameFixtureTypes, typedModel,
   type FixtureObject, type FixtureValue } from './fixture-values.mjs';
+import { projectOrigin, type Origin } from './trace-origin.mjs';
 import type { Constraints, Parameter, Spec, SpecType } from './model.mjs';
 
 type Decoded = { value: FixtureValue; ambiguity?: string; error?: never; reason?: never; resource?: never };
@@ -16,7 +17,7 @@ export type TypeIndex = ReturnType<typeof typeIndex>;
 export type ResultValueKind = 'number' | 'string' | 'boolean' | 'null' | 'array' | 'object' | 'opaque';
 export const normalizationCaps = { work: 500_000, depth: 64 } as const;
 
-export interface Binding {
+export interface Binding extends Origin {
   type: string;
   origin: string;
   value?: unknown;
@@ -313,6 +314,10 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         return value === expected ? { value: value as typeof expected } : bad;
       }
       if (def?.kind === 'Union') {
+        const normalized = fixtureType(value);
+        if (normalized && types.get(normalized)?.kind === 'Model' && accepts(type, normalized)) {
+          return check(value, normalized, null, at, level + 1);
+        }
         const key = level + ':' + type;
         if (!memo.has(key)) memo.set(key, new Map());
         const cache = memo.get(key)!;
@@ -342,6 +347,11 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
       if (def?.kind === 'Model' || def?.kind === 'Record') {
         if (!object) return bad;
         const record = def.kind === 'Record', fields = properties(type);
+        const normalized = fixtureType(value);
+        if (!record && normalized && normalized !== type &&
+            types.get(normalized)?.kind === 'Model' && accepts(type, normalized)) {
+          return check(value, normalized, null, at, level + 1);
+        }
         const tagged = !record && !fields.has('$type') && Object.hasOwn(value, '$type');
         const selected = tagged ? value.$type : explicitType(value);
         if (tagged || selected !== undefined) {
@@ -471,15 +481,16 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   // Для ссылки с несколькими возможными типами проверим их у получателя.
   function project(binding: Binding, fields: readonly string[]): Projection {
     if (fields.length > 64) return { error: 'Слишком глубокая ссылка на ' + binding.origin };
-    const { ids, value, origin, error } = walk(binding, fields, 'reference');
+    const { ids, value, error } = walk(binding, fields, 'reference');
     if (error !== undefined) return { error };
+    const { origin = binding.origin, origins } = projectOrigin(binding, fields);
     const type = ids.length === 1 ? ids[0] : 'unknown';
     if (fields.length && (ids.length > 1 || types.get(type)?.kind === 'Union')) {
       const { leaves } = expand(ids, true);
       if (!leaves.length) return { error: 'Нет вариантов для ' + origin };
-      return { type, value, origin, alternatives: leaves };
+      return { type, value, origin, origins, alternatives: leaves };
     }
-    return { type, value, origin };
+    return { type, value, origin, origins };
   }
 
   function referenceType(expected: string, record: Pick<Binding, 'type' | 'alternatives'>) {
@@ -487,8 +498,12 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     if (record.alternatives?.length && record.alternatives.every(id => accepts(expected, id))) return expected;
   }
 
+  function targetTypes(type: string, field: string) {
+    return walk({ type, origin: '' }, field.split('.'), 'parent').ids;
+  }
+
   return {
-    known, accepts, normalize, mismatch, project, flowTypes, referenceType, assignable, types, variants, properties,
+    known, accepts, normalize, mismatch, project, flowTypes, targetTypes, referenceType, assignable, types, variants, properties,
     valueKind, memberValue,
   };
 }

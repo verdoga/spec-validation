@@ -4,6 +4,7 @@ import { isOpaque } from './fixture-values.mjs';
 import { record, resourceIndex, type ResourceEvent, type ResourceIndex, type ResourceReport } from './resources-model.mjs';
 import { checkResourceContracts } from './resources-static.mjs';
 import { createSimulator } from './trace.mjs';
+import { projectOrigin } from './trace-origin.mjs';
 import type { Rule, Spec } from './model.mjs';
 import type { Call, Scenario, ScenarioGraph } from './scenario-model.mjs';
 
@@ -50,7 +51,8 @@ function trace(report: ResourceReport, index: ResourceIndex, scenario: string, a
     if (!pools.has(resource)) pools.set(resource, { open: new Map(), closed: new Map(), keys: new Map(),
       results: new Map(), uncertainKeys: new Map(), uncertainRelease: -1, uncertainAcquire: false });
     const pool = pools.get(resource)!;
-    const key = system ? '' : binding.kind === 'result' ? call.context.metadata.result.origin + binding.suffix
+    const key = system ? '' : binding.kind === 'result' ?
+      projectOrigin(call.context.metadata.result, binding.suffix ? binding.suffix.slice(1).split('.') : []).origin
       : binding.kind === 'input' ? inputKey(call, binding.name, pool) : undefined;
     const event: ResourceEvent = { scenario, resource, operation: call.op.id, alias: call.step.alias,
       source: call.step.source ?? rule.source, rule: rule.id, scope: system ? 'system' : 'instance',

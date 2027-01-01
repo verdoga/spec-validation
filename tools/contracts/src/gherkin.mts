@@ -7,6 +7,7 @@ import { measure, type Thresholds } from './coverage.mjs';
 import { createSimulator } from './trace.mjs';
 import { violationTarget } from './trace-snapshots.mjs';
 import { validTiming } from './timing.mjs';
+import { validFieldPath, type FieldBinding } from './field-bindings.mjs';
 import type { Diagnostic, SourceLocation, Spec } from './model.mjs';
 import type {
   Argument, CallStep, GivenStep, ParsedScenario, Scenario, ScenarioGraph, SnapshotStep, Step,
@@ -47,23 +48,30 @@ function match(str: string, regex: string) {
 }
 const forbidden = new Set(['constructor', 'prototype', '__proto__']);
 
-function json(text: string): unknown {
+function json(text: string, nested?: { pattern: string; bindings: FieldBinding[] }): unknown {
   // До создания объектов ограничиваем вложенность и число значений.
   // Храним только ключи открытых объектов. Для массива достаточно одного
   // маркера даже на 500 тысяч элементов. Синтаксис проверяет JSON.parse.
-  const scopes: (Set<string> | null)[] = [];
-  let size = 0, first = false;
+  const scopes: { names?: Set<string>; key?: string; index: number }[] = [];
+  const reference = nested && new RegExp('\\$(' + nested.pattern + ')(?=\\s*[,}\\]])', 'uy');
+  const pieces: string[] = [];
+  let size = 0, first = false, previous = 0;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch <= ' ' || ch === ':') continue;
     if (ch === '}' || ch === ']') { scopes.pop(); continue; }
-    if (ch === ',') { first = true; continue; }
+    const scope = scopes.at(-1);
+    if (ch === ',') {
+      if (scope) { scope.key = undefined; scope.index++; }
+      first = true;
+      continue;
+    }
     if (scopes.length > 64) throw Error('Глубина JSON превышает 64');
     if (first && ++size > 500_000) throw Error('Слишком много полей и элементов JSON');
-    const names = first && scopes.at(-1);
+    const names = first && scope?.names;
     first = false;
     if (ch === '{' || ch === '[') {
-      scopes.push(ch === '{' ? new Set() : null);
+      scopes.push({ ...(ch === '{' && { names: new Set<string>() }), index: 0 });
       first = true;
     } else if (ch === '"') {
       const start = i;
@@ -73,6 +81,20 @@ function json(text: string): unknown {
       if (forbidden.has(key)) throw Error('Запрещённое имя свойства ' + key);
       if (names.has(key)) throw Error('Повтор ключа JSON ' + key);
       names.add(key);
+      scope!.key = key;
+    } else if (ch === '$' && reference && scopes.length) {
+      reference.lastIndex = i;
+      const ref = reference.exec(text);
+      if (!ref) throw Error('Некорректная вложенная ссылка');
+      const parts = scopes.map(scope => scope.names ? scope.key : String(scope.index));
+      const targetField = parts.join('.');
+      if (parts.some(part => !part || part.includes('.')) || !validFieldPath(targetField)) {
+        throw Error('Недопустимый путь назначения ' + targetField);
+      }
+      nested!.bindings.push({ targetField, ref: ref[1] });
+      pieces.push(text.slice(previous, i), 'null');
+      previous = reference.lastIndex;
+      i = previous - 1;
     } else if (ch === '-' || ch >= '0' && ch <= '9') {
       const start = i;
       while (i + 1 < text.length && /[0-9eE+.-]/.test(text[i + 1])) i++;
@@ -82,7 +104,7 @@ function json(text: string): unknown {
       }
     }
   }
-  return JSON.parse(text);
+  return JSON.parse(pieces.length ? pieces.join('') + text.slice(previous) : text);
 }
 
 // Запятые в JSON и экранированные кавычки не разделяют аргументы.
@@ -112,6 +134,14 @@ function parameters(text: string) {
 function observation(text: string) {
   const ref = match(text, '\\$(' + reference + ')');
   return ref ? { ref: ref[1] } : { value: json(text) };
+}
+
+function structuredObservation(text: string, pattern: string) {
+  const ref = match(text, '\\$(' + pattern + ')');
+  if (ref) return { ref: ref[1] };
+  const bindings: FieldBinding[] = [];
+  const value = json(text, { pattern, bindings });
+  return bindings.length ? { value, bindings } : { value };
 }
 
 function readStep({ type: kind, text, argument }: PickleStep): Step {
@@ -146,7 +176,7 @@ function readStep({ type: kind, text, argument }: PickleStep): Step {
     }
     m = match(text, '(' + id + ') (?:is|имеет тип) (' + type + ')(?:\\s+=\\s+(.+))?');
     if (m) {
-      return { action: 'result', alias: m[1], type: m[2], ...(m[3] ? observation(m[3]) : {}) };
+      return { action: 'result', alias: m[1], type: m[2], ...(m[3] ? structuredObservation(m[3], reference) : {}) };
     }
     m = match(text, '(?:violation|нарушение) ([A-Za-z][A-Za-z0-9_.-]*)');
     if (m) return { action: 'violation', code: m[1] };
@@ -248,10 +278,10 @@ function parseScenario(pickle: Pickle, file: string, locations: Map<string, Loca
       if (owner?.action !== 'call') error('UNKNOWN_CALL', 'Не найден вызов ' + action.alias);
       else if (owner.expected) error('DUPLICATE_RESULT', 'Повтор проверки ' + action.alias);
       else {
-        if (action.ref) {
-          const child = bindings.get(action.ref.split('.', 1)[0]);
-          if (!child) error('UNKNOWN_ALIAS', 'Нет результата ' + action.ref);
-          else if (child.action !== 'call' || child.parent !== owner.alias) error('FLOW_ORIGIN', 'Нужен результат дочернего шага ' + action.ref);
+        for (const ref of action.ref ? [action.ref] : action.bindings?.map(binding => binding.ref) ?? []) {
+          const child = bindings.get(ref.split('.', 1)[0]);
+          if (!child) error('UNKNOWN_ALIAS', 'Нет результата ' + ref);
+          else if (child.action !== 'call' || child.parent !== owner.alias) error('FLOW_ORIGIN', 'Нужен результат дочернего шага ' + ref);
         }
         owner.expected = action;
       }

@@ -5,7 +5,8 @@ import { typeIndex, type TypeIndex } from './trace-types.mjs';
 import { invariantIndex, valueInvariants } from './value-invariants.mjs';
 import { verifyRelations } from './trace-relations.mjs';
 import { registerCall, variables } from './trace-children.mjs';
-import { argumentReference, returnEdges, returnReferences } from './trace-references.mjs';
+import { argumentReference, hasReturnReferences, returnEdges, returnReferences } from './trace-references.mjs';
+import { transferOrigin } from './trace-origin.mjs';
 import { protocolIndex, traceState } from './trace-state.mjs';
 import { snapshotEdges, violationTarget } from './trace-snapshots.mjs';
 import { stateFlowEdges, stateFlowFailures, verifyStateFlows } from './state-flow-trace.mjs';
@@ -102,7 +103,7 @@ function params(step: CallStep, { fields, required }: Signature, { values, index
       }
       type = actual;
       value = record.value;
-      metadata[key] = { type, origin: record.origin };
+      metadata[key] = { type, ...transferOrigin(record) };
     } else metadata[key] = { type };
     if (value !== undefined) {
       // Повторные ссылки на одни данные в рамках сценария. Ограничения
@@ -252,15 +253,18 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
     if (!type && (!negative || item.steps.at(-2) !== step)) fail('RESULT_REQUIRED', 'Укажите исход для ' + step.alias);
     if (type && !signature.outcomes.has(type)) fail('INVALID_OUTCOME', 'У ' + op.id + ' нет результата ' + type);
     let result = step.expected?.value;
+    const returning = hasReturnReferences(step.expected);
     if (step.expected?.ref) {
       if (result !== undefined) fail('INVALID_REFERENCE', 'У результата одновременно ссылка и значение');
-    } else if (step.expected && result !== undefined) {
+      if (step.expected.bindings?.length) fail('INVALID_REFERENCE', 'У результата одновременно прямая и вложенные ссылки');
+    } else if (returning) result = undefined;
+    else if (step.expected && result !== undefined) {
       // При единственном исходе API может передать только данные.
       const fixture = index.normalize(result, type!, {}, 'result');
       if (fixture.error !== undefined) stop('RESULT_VALUE', fixture.error, step.expected);
       result = fixture.value;
     } else if (type && isLiteral(type)) result = JSON.parse(type);
-    if (type && !negative && !step.expected?.ref) checkValue(result, type, 'result', step.expected ?? step);
+    if (type && !negative && !returning) checkValue(result, type, 'result', step.expected ?? step);
     metadata.result = { type, origin: step.alias };
     const vars = variables(values, metadata, returns.unavailable, step.parent, calls.length);
     let rules = byOwner.get(op.id) ?? [];
@@ -278,7 +282,7 @@ function prepare(runtime: Runtime, item: Scenario, stop: Stop, checkValue: Verif
     calls.push(call);
     time = undefined;
     names.set(step.alias, call);
-    if (step.expected?.ref) returns.add(call);
+    if (returning) returns.add(call);
     else if (type !== undefined) values.set(step.alias, { type, value: result, origin: step.alias, position: values.size });
   }
   returns.finish();

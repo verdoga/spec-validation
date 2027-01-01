@@ -2,6 +2,7 @@ import { contractGraph } from './contract-graph.mjs';
 import { dynamicReturnIndex, inputElements, parameterName, returnPosition } from './parent-flow.mjs';
 import { repeating, stopOutcomes } from './iterations.mjs';
 import { createSimulator } from './trace.mjs';
+import { resultReferences } from './trace-references.mjs';
 import { matchesOutcome, type CallOutcome } from './call-outcomes.mjs';
 import { flowSelector } from './flow-outcomes.mjs';
 import { auditStateFlows, stateReference } from './state-flow-audit.mjs';
@@ -98,10 +99,11 @@ function matches(index: DataFlowIndex, calls: ReadonlyMap<string, Invocation>, r
   }
   if (argument !== undefined) return false;
   if (kind === 'returnFlow') {
-    return from.parent === to.id && to.operation === owner && source === a && from.outcome === b &&
+    return index.returnFlows.has(rule.id) && from.parent === to.id && to.operation === owner && source === a && from.outcome === b &&
       to.outcome === c && parameter === 'result' && (edge.result ?? c) === c &&
-      field === (d?.field ?? '') && matchesReturnIndex(d?.index, edge, from, to);
+      field === (d?.field ?? '') && edge.targetField === d?.targetField && matchesReturnIndex(d?.index, edge, from, to);
   }
+  if (edge.targetField !== undefined) return false;
   if (from.parent !== to.parent || owner !== from.site?.rule.owner || owner !== to.site?.rule.owner) return false;
   const producer = source === a && from.outcome === b;
   const consumer = target === c && d === to.operation + '::parameters.' + parameter;
@@ -154,9 +156,9 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
     selected!.add(scenario.id);
     for (const step of scenario.steps) if (step.action === 'call') {
       expectedCalls++;
-      if (step.expected?.ref) {
+      for (const { ref, targetField } of resultReferences(step.expected)) {
         expectedEdges++;
-        expectedReturns!.set(scenario.id + '/' + step.alias, scenario.id + '/' + step.expected.ref);
+        expectedReturns!.set(JSON.stringify([scenario.id + '/' + step.alias, targetField]), scenario.id + '/' + ref);
       }
       for (const parameter of step.parameters) if (parameter.ref) expectedEdges++;
     }
@@ -211,11 +213,12 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
   const stateFlows = reproduced && stateOwners.size ? auditStateFlows(reproduced, graph) : undefined;
   const seenStateFlows = new Set<string>();
   function finding(edge: Edge, from: Invocation, to: Invocation, rule: Rule, site: string, operation: string) {
-    const { parameter, argument, field } = edge, { owner } = rule;
+    const { parameter, argument, field, targetField } = edge, { owner } = rule;
     record({ code: 'DATAFLOW_UNDECLARED', owner, site, operation, rule: rule.id, scenario: scenarioId(to.id),
       from: from.id, to: to.id, parameter, ...(argument !== undefined ? { argument } : { outcome: from.outcome }),
-      ...(field && { field }), source: edge.source ?? to.source ?? rule.source,
-      message: owner + ' — нет правила для передачи ' + from.id + ' → ' + to.id + ' (' + site + ', ' + parameter + ')' });
+      ...(field && { field }), ...(targetField && { targetField }), source: edge.source ?? to.source ?? rule.source,
+      message: owner + ' — нет правила для передачи ' + from.id + ' → ' + to.id + ' (' + site + ', ' + parameter +
+        (targetField ? '.' + targetField : '') + ')' });
   }
   let seenEdges = 0;
   graph.forEachEdge((_, edge, source, target, node) => {
@@ -247,8 +250,9 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
     let observed = true;
     if (returning && expectedReturns) {
       const reference = source + (edge.field ? '.' + edge.field : '');
-      observed = expectedReturns.get(target) === reference;
-      if (observed) expectedReturns.delete(target);
+      const destination = JSON.stringify([target, edge.targetField ?? '']);
+      observed = expectedReturns.get(destination) === reference;
+      if (observed) expectedReturns.delete(destination);
       else incomplete = true;
     }
     total++;

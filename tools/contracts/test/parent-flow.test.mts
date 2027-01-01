@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { analyzeBoundaries, analyzeDataFlow, analyzeFormalization, analyzeSpec, assessMutations,
   compileSpec, parseFeature, runValidation, simulate } from '../src/index.mjs';
+import { fieldTemplate } from '../src/field-bindings.mjs';
+import { typeIndex } from '../src/trace-types.mjs';
 
 const program = `
   model Request { id:string; }
@@ -119,6 +121,180 @@ test('словарь связывает непосредственного ро�
     Тогда p имеет тип string = $x.token`);
   assert.deepEqual(ru.diagnostics, []);
   assert.equal(ru.scenarios[0].steps[0].expected.ref, 'x.token');
+});
+
+test('вложенный возврат связывает отдельные пути и проверяет их в графах и аудите', async t => {
+  const { ir } = await fixture(t, `
+    model Token { value: string; }
+    model Detail { token: string; }
+    model Reply { detail: Detail; label: string; quoted: string; }
+    enum S { read, other, name }
+    op read(): Token;
+    op name(): string;
+    @call(S.read, read)
+    @call(S.other, read)
+    @call(S.name, name)
+    @returnFlow(S.read, Token, Reply, { field: "value", targetField: "detail.token" })
+    @returnFlow(S.name, string, Reply, { targetField: "label" })
+    op run(): Reply | void;
+    @requires(#{eq: #[#{path: "arg.value"}, "same"]})
+    @requires(#{eq: #[#{path: "arg.quoted"}, "$x.value"]})
+    op use(value: string, quoted: string): void;
+  `);
+  const content = `Feature: Transfer
+  Scenario: Fields
+    When I call App.run() as p
+    And I call App.read() as x at p.App.S.read
+    Then x is App.Token = {"value":"same"}
+    When I call App.read() as y at p.App.S.other
+    Then y is App.Token = {"value":"same"}
+    When I call App.name() as n at p.App.S.name
+    Then n is string = "name"
+    And p is App.Reply = {"detail":{"token":$x.value},"label":$n,"quoted":"$x.value"}
+    When I call App.use(value=$p.detail.token, quoted=$p.quoted) as u
+    Then u is void`;
+  const { scenario, graph } = run(ir, content);
+  const { data } = analyzeSpec(ir);
+  const declaration = data.findEdge((_, attr) => attr.kind === 'returnFlow' && attr.targetField === 'detail.token');
+  assert.ok(declaration);
+  assert.equal(data.getEdgeAttribute(declaration, 'field'), 'value');
+  assert.equal(data.target(declaration), 'App.run::result:App.Reply');
+  const observed = graph.findEdge((_, attr) => attr.kind === 'dataFlow' && attr.targetField === 'detail.token');
+  assert.ok(observed);
+  assert.equal(graph.getEdgeAttribute(observed, 'rule'), data.getEdgeAttribute(declaration, 'rule'));
+  assert.equal(graph.getEdgeAttribute(observed, 'field'), 'value');
+  const report = analyzeDataFlow(ir, { graph, scenarios: [scenario] });
+  assert.equal(report.results.total, 3);
+  assert.equal(report.results.linked, 1);
+  assert.equal(report.transfers.total, 2);
+  assert.equal(report.transfers.linked, 2);
+  assert.deepEqual(analyzeDataFlow(ir, { scenarios: [scenario] }), report);
+  graph.setEdgeAttribute(observed, 'targetField', 'label');
+  const changed = analyzeDataFlow(ir, { graph, scenarios: [scenario] });
+  assert.equal(changed.transfers.status, 'partial');
+  assert.equal(changed.transfers.linked, 1);
+  assert.ok(changed.findings.some(row => row.code === 'DATAFLOW_UNDECLARED' && row.targetField === 'label'));
+
+  run(ir, content.replace('"token":$x.value', '"token":"same"'), 'FLOW_ORIGIN');
+  run(ir, content.replace('"token":$x.value', '"token":$y.value'), 'FLOW_ORIGIN');
+  run(ir, content.replace('"token":$x.value', '"token":$x'), 'TYPE_MISMATCH');
+  const late = content.replace('    Then x is App.Token = {"value":"same"}\n', '')
+    .replace('    When I call App.use', '    And x is App.Token = {"value":"same"}\n    When I call App.use');
+  run(ir, late, 'INVALID_REFERENCE');
+  for (const replacement of ['"token":$x.value,"token":"same"', '"constructor":$x.value', '"dot.token":$x.value']) {
+    assert.equal(parseFeature(content.replace('"token":$x.value', replacement)).diagnostics[0]?.code, 'GHERKIN_STEP');
+  }
+});
+
+test('путь назначения проверяется во всех ветвях составного исхода', async t => {
+  const { ir } = await fixture(t, `
+    model A { token: string; }
+    model B { token: string; count: int32; }
+    model Reply { info: A | B; }
+    enum S { read, other }
+    op read(): string;
+    @call(S.read, read)
+    @call(S.other, read)
+    @returnFlow(S.read, string, Reply, { targetField: "info.token" })
+    op run(): Reply;
+  `);
+  for (const [path, expected] of [['info.count', 'flow.target-field'], ['info', 'flow.type'],
+    ['info.token.next', 'flow.target-field'], ['info.__proto__', 'flow.target-field']]) {
+    const changed = { ...ir, rules: structuredClone(ir.rules) };
+    const rule = changed.rules.find(rule => rule.kind === 'returnFlow');
+    rule.args[3].targetField = path;
+    assert.deepEqual(analyzeSpec(changed).diagnostics.map(d => d.code), [expected]);
+    assert.equal(analyzeDataFlow(changed).results.linked, 0);
+  }
+  const first = ir.rules.find(rule => rule.kind === 'returnFlow');
+  const duplicate = { ...first, id: 'duplicate' };
+  assert.deepEqual(analyzeSpec({ ...ir, rules: [...ir.rules, duplicate] }).diagnostics.map(d => d.code),
+    ['rule.duplicate', 'flow.target-conflict']);
+  const competing = { ...first, id: 'competing', args: ['App.S.other', ...first.args.slice(1)] };
+  assert.deepEqual(analyzeSpec({ ...ir, rules: [...ir.rules, competing] }).diagnostics.map(d => d.code), ['flow.target-conflict']);
+});
+
+test('вложенный возврат сохраняет проверенный подтип и источник через аргументы', async t => {
+  const { ir } = await fixture(t, `
+    model Base { name: string; }
+    model Child extends Base { extra: string; }
+    model Detail { item: Base; }
+    model Reply { detail: Detail; }
+    enum S { make, use }
+    op make(): Child;
+    @call(S.make, make)
+    @returnFlow(S.make, Child, Reply, { targetField: "detail.item" })
+    op run(): Reply;
+    @requires(#{sameOrigin: #[#{path: "arg.item"}, #{path: "arg.expected"}]})
+    op use(item: Child, expected: Child): void;
+    @call(S.use, use)
+    @requires(#{sameOrigin: #[#{path: "arg.reply.detail.item"}, #{path: "arg.expected"}]})
+    @requires(#{sameOrigin: #[#{path: "vars.p.detail.item"}, #{path: "arg.expected"}]})
+    op relay(reply: Reply, expected: Child): void;
+  `);
+  const content = `Feature: Transfer
+  Scenario: Subtypes
+    When I call App.run() as p
+    And I call App.make() as x at p.App.S.make
+    Then x is App.Child = {"name":"one","extra":"two"}
+    And p is App.Reply = {"detail":{"item":$x}}
+    When I call App.make() as y
+    Then y is App.Child = {"name":"one","extra":"two"}
+    When I call App.relay(reply=$p, expected=$x) as q
+    And I call App.use(item=$q::arg.reply.detail.item, expected=$x) as z at q.App.S.use
+    Then z is void
+    And q is void`;
+  run(ir, content);
+  run(ir, content.replace('detail.item, expected=$x', 'detail.item, expected=$y'), 'PRECONDITION_FAILED');
+  run(ir, content.replace('"item":$x', '"item":{"type":"App.Child","name":"one","extra":"two"}'), 'RESULT_VALUE');
+});
+
+test('инвариант объединения использует тип результата, переданного во вложенное поле', async t => {
+  const { ir } = await fixture(t, `
+    @invariant(#{eq: #[#{path: "self.label"}, "first"]})
+    model A { label: string; type: string; }
+    @invariant(#{eq: #[#{path: "self.label"}, "second"]})
+    model B { label: string; type: string; }
+    model Other { label: string; type: string; }
+    model Reply { item: A | B; }
+    enum S { load }
+    op load(): B;
+    @call(S.load, load)
+    @returnFlow(S.load, B, Reply, { targetField: "item" })
+    op run(): Reply;
+    op inspect(reply: Reply): void;
+  `);
+  const content = `Feature: Transfer
+  Scenario: Union member
+    When I call App.run() as p
+    And I call App.load() as x at p.App.S.load
+    Then x is App.B = {"label":"second","type":"App.A"}
+    And p is App.Reply = {"item":$x}
+    When I call App.inspect(reply=$p) as q
+    Then q is void`;
+  run(ir, content);
+  run(ir, content.replace('"second"', '"first"'), 'INVARIANT_FAILED');
+  const literal = `Feature: Transfer
+  Scenario: Untagged fixture
+    When I call App.inspect(reply={"item":{"label":"second","type":"App.B"}}) as q
+    Then q is void`;
+  run(ir, literal, 'CONDITION_UNKNOWN');
+  run(ir, literal.replace('"label":"second"', '"$type":"App.Other","label":"second"'), 'TYPE_MISMATCH');
+});
+
+test('составные ссылки повторно используют поддерево происхождения', () => {
+  const index = typeIndex({ types: [{ kind: 'Array', id: 'Row', element: 'string' },
+    { kind: 'Array', id: 'Rows', element: 'Row' }] });
+  const make = (type: string, resolve: Parameters<typeof fieldTemplate>[4]) => fieldTemplate(
+    Array(512).fill(null), Array.from({ length: 512 }, (_, i) => ({ targetField: String(i), ref: 'x' + i })),
+    type, index, resolve, (code, message) => assert.fail(code + ' ' + message));
+  const child = make('Row', ref => ({ type: 'string', origin: ref, value: 'one' }));
+  const parent = make('Rows', ref => ({ type: 'Row', origin: ref, ...child }));
+  assert.equal(parent.origins.get('511')?.origins, child.origins);
+  const binding = { type: 'Rows', origin: 'p', ...parent };
+  assert.equal(index.project(binding, ['511']).origins, child.origins);
+  assert.equal(index.project(binding, ['511', '17']).origin, 'x17');
+  assert.ok(index.project(binding, ['511', '512']).error);
 });
 
 test('при повторе равные элементы и результаты различаются по индексу', async t => {

@@ -30,7 +30,10 @@ Parcel.prepare::result:Parcel.Label
 
 [Потоки с родителем](../decorators/parent-flow.md) представлены рёбрами
 `inputFlow` от параметра родителя к месту вызова и `returnFlow` от места
-вызова к результату родителя. У [снимка](../decorators/snapshots.md)
+вызова к результату родителя. При вложенном возврате `targetField`
+задаёт путь внутри указанного исхода родителя, а `field` — внутри исхода
+дочернего вызова. Ребро `dataFlow` в графе сценария хранит оба пути.
+У [снимка](../decorators/snapshots.md)
 ребро `snapshot` ведёт от модели к узлу `Snapshot`, `observes` — от него
 к операции, `snapshotValue` — к операнду условия.
 
