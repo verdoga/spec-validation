@@ -196,6 +196,16 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
   const live = typeResolver(resolve(options.resolvePath), collectPath, options, undefined, () => activePath, observe);
   const inactive = typeResolver(resolve(options.resolvePath), undefined, options, 'kinds', () => activePath, observe);
   const meter = budget();
+  const membershipValues = new WeakMap<unknown[], ReadonlySet<string> | undefined>();
+  function stringMembers(values: unknown): ReadonlySet<string> | undefined {
+    if (!Array.isArray(values)) return;
+    if (!membershipValues.has(values)) {
+      const members = values.length && values.every(value => typeof value === 'string')
+        ? new Set(values.map(value => JSON.stringify(value))) : undefined;
+      membershipValues.set(values, members);
+    }
+    return membershipValues.get(values);
+  }
   // Проверка наличия и чтение значения могут по-разному разрешать один
   // и тот же путь. У каждой проекции свой кеш, список путей общий.
   const presence = options.resolvePresence
@@ -604,8 +614,9 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     if (op === 'filter' && names && options.refineFilter && !scope.inactive && diagnostics.length === before) {
       observe();
       const source = options.refineFilter(element(inputs[0]), names[0], args[1], wrong);
-      return array(item ? refineElement(source, item, names[0], equalities(inputs[1]), branchPresence(inputs[1].presenceTest, true))
-        : source);
+      const predicate = inputs[1];
+      return array(item ? refineElement(source, item, names[0], equalities(predicate),
+        branchPresence(predicate.presenceTest, true), predicate.membership) : source);
     }
     let info = branches ? branchResult(branches, inputs, options.discriminatorPaths) : result(op, type, inputs, args, wrong, scope.presence);
     const condition = known(inputs[0]);
@@ -613,6 +624,13 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       info = selectedType(info, inputs[condition ? 1 : 2]);
     }
     if ((options.variantPath || options.discriminatorPaths) && (!scope.unreachable || scope.position)) {
+      if (op === 'contains' && options.discriminatorPaths && own(args[1], 'path')) {
+        const { presencePath: access, unchecked } = inputs[1];
+        if (access && !unchecked) {
+          const values = stringMembers(known(inputs[0]));
+          if (values) info = { ...info, membership: { access, values } };
+        }
+      }
       if (op === 'eq') {
         const test = equality(args, inputs, scope.vars);
         if (scope.position && test?.selector === 'event' && test.binding === scope.position && options.validEvent) {

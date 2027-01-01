@@ -1,7 +1,7 @@
 import { blocked, own, validPath } from './expression-values.mjs';
 import type {
-  ElementGuard, EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, PathGuard, PathMode, PresencePath,
-  ResolvePath, TypeBranches,
+  ElementGuard, EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, MembershipTest, PathGuard, PathMode,
+  PresencePath, ResolvePath, TypeBranches,
 } from './expression-model.mjs';
 import type { SpecType } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
@@ -36,7 +36,10 @@ export function restrictVariants(current: Set<string>, id: string, t: SpecType |
         if (guard.discriminator) {
           const member = memberValue?.(field.type);
           const value = typeof member === 'string' ? JSON.stringify(member) : stringLiteral.test(field.type) ? field.type : undefined;
-          if (value !== undefined && (value === JSON.stringify(guard.value)) !== guard.equal) return false;
+          if (value !== undefined) {
+            const match = guard.values ? guard.values.has(value) : value === JSON.stringify(guard.value);
+            if (match !== guard.equal) return false;
+          }
         } else if (field.type.startsWith('"') && (field.type === JSON.stringify(guard.value)) !== guard.equal) return false;
       }
     }
@@ -100,15 +103,17 @@ function presenceGuards(selector: string, binding: object | undefined, facts: re
 }
 
 export function refineElement(source: ExpressionInfo, item: ExpressionInfo, name: string,
-    equalities: readonly EqualityTest[], presence: readonly PresencePath[]): ExpressionInfo {
+    equalities: readonly EqualityTest[], presence: readonly PresencePath[], membership?: MembershipTest): ExpressionInfo {
   const root = name + '.';
   const refinements: ElementGuard[] = [];
-  for (const { access, value } of equalities) {
-    if (access?.binding !== item || !access.selector.startsWith(root)) continue;
+  function discriminator(access: PresencePath | undefined, values: Pick<PathGuard, 'value' | 'values'>) {
+    if (access?.binding !== item || !access.selector.startsWith(root)) return;
     const end = access.selector.lastIndexOf('.');
-    const guard = { field: access.selector.slice(end + 1), equal: true, value, discriminator: true };
+    const guard = { field: access.selector.slice(end + 1), equal: true, ...values, discriminator: true };
     refinements.push({ path: access.selector.slice(root.length, end), guard });
   }
+  for (const { access, value } of equalities) discriminator(access, { value });
+  if (membership) discriminator(membership.access, { values: membership.values });
   for (const fact of presence) {
     if (fact.binding !== item || !fact.selector.startsWith(root)) continue;
     const parts = fact.selector.slice(root.length).split('.');

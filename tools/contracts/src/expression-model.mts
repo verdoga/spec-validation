@@ -10,6 +10,7 @@ export interface PathGuard {
   field?: string;
   equal?: boolean;
   value?: string;
+  values?: ReadonlySet<string>;
   models?: Set<string>;
   joined?: boolean;
   discriminator?: boolean;
@@ -35,6 +36,11 @@ export interface EqualityTest {
 export interface PresencePath {
   selector: string;
   binding?: object;
+}
+
+export interface MembershipTest {
+  access: PresencePath;
+  values: ReadonlySet<string>;
 }
 
 export type PresenceTest = { op: 'exists' | 'absent'; field: PresencePath } |
@@ -76,6 +82,7 @@ export interface ExpressionInfo {
   branches?: TypeBranches;
   test?: EqualityTest;
   trueEqualities?: EqualityTest[];
+  membership?: MembershipTest;
   presencePath?: PresencePath;
   presenceTest?: PresenceTest;
   choice?: { test: EqualityTest; yes: ExpressionInfo; no: ExpressionInfo };
