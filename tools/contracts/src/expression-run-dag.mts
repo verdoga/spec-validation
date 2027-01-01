@@ -2,7 +2,7 @@ import { types } from 'node:util';
 import { conditionArgumentLimits, conditionDag } from './condition-dag.mjs';
 import { missing, primitive, read, unknown } from './expression-values.mjs';
 import type { Numeric } from './exact.mjs';
-import type { EvaluationObserver } from './expression-run.mjs';
+import type { EvaluationObserver, SourceSlot } from './expression-run.mjs';
 
 type Observe = (path: string, expr: object, left: Numeric, right: Numeric) => void;
 const observers = new WeakMap<EvaluationObserver, Observe>();
@@ -121,6 +121,7 @@ export function replay(root: Occurrence, observe: Observe) {
 
 interface Reused {
   value: unknown;
+  provenance?: SourceSlot;
   tracePath?: string;
   journal?: Journal;
 }

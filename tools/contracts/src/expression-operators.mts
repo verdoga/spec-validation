@@ -1,13 +1,14 @@
 import { collectionOps } from './collections.mjs';
 import { exactOps } from './exact.mjs';
 import { stringOps } from './string-ops.mjs';
-import { and, negate, or, own, unknown, validName, type Budget, type Truth } from './expression-values.mjs';
+import { and, negate, or, own, unavailable, unknown, validName, type Budget, type Truth } from './expression-values.mjs';
 import type { ExpressionFailure, ExpressionInfo, ExpressionOptions } from './expression-model.mjs';
 
 type Kind = 'array' | 'object' | 'boolean' | 'string' | 'number' | 'dynamic';
 export type OperandType = Kind | Kind[];
 export type ResultType = (types: string[], args: unknown[], fail: ExpressionFailure) => string;
-export type BoundBody = (item: unknown, accumulator?: unknown) => unknown;
+export type BoundBody = (item: unknown, index: number, accumulator?: unknown) => unknown;
+export type ProjectedElement = (destination: number, nestedIndex?: number) => void;
 
 export interface Descriptor {
   args: OperandType[];
@@ -16,7 +17,7 @@ export interface Descriptor {
   variadic?: boolean;
   bind?: true | 'reduce';
   // При вызове run количество и типы значений уже проверены по args.
-  run?(values: unknown[], meter: Budget): unknown;
+  run?(values: unknown[], meter: Budget, projected?: ProjectedElement): unknown;
 }
 
 interface Parsed {
@@ -59,10 +60,12 @@ function contains([items, target]: [unknown[], unknown], { key }: Budget): Truth
 
 function quantifier(op: 'forAll' | 'anyOf' | 'noneOf'): Descriptor {
   const all = op === 'forAll';
-  return { args: ['array', 'boolean'], type: 'boolean', bind: true, run([items, body]: [unknown[], BoundBody], { exhausted }) {
+  return { args: ['array', 'boolean'], type: 'boolean', bind: true, run([items, body]: [unknown[], BoundBody], { exhausted, spend }) {
     let value: Truth = all;
-    for (const item of items) {
-      value = (all ? and : or)(value, body(item));
+    for (let i = 0; i < items.length; i++) {
+      const item = Object.hasOwn(items, i) ? items[i] : undefined;
+      if (unavailable(item) && !spend()) return unknown;
+      value = (all ? and : or)(value, body(item, i));
       if (exhausted()) return unknown;
       if (value === !all) break;
     }

@@ -17,7 +17,7 @@ import {
   type EvaluationMemo, type Occurrence,
 } from './expression-run-dag.mjs';
 import {
-  allowed, historyOps, operation, operands, orderOps, stateOps, temporalOps, type BoundBody,
+  allowed, historyOps, operation, operands, orderOps, stateOps, temporalOps, type BoundBody, type ProjectedElement,
 } from './expression-operators.mjs';
 import {
   history, order, orderCache, state, temporal, type EvaluationContext, type TemporalMeter,
@@ -73,11 +73,12 @@ interface Definition {
   body: unknown;
 }
 
-interface Source {
-  path: string;
-  metadata: Record<string, unknown>;
+type Source = { path: string; metadata: EvaluationContext['metadata'] } | { items: (Source | undefined)[] };
+export interface SourceSlot {
+  source?: Source;
 }
-type Variables = Map<string, { value: unknown; source?: Source }>;
+interface Binding extends SourceSlot { value: unknown }
+type Variables = Map<string, Binding>;
 interface Environment {
   vars: Variables;
   functions: Map<string, Environment & Pick<Definition, 'params' | 'body'> & { path?: string }>;
@@ -98,41 +99,85 @@ interface ValidatedOperands extends Record<string, unknown> {
   or: unknown[];
 }
 
-// Путь и таблица метаданных принадлежат записи, где прочитано значение.
-// У связанной переменной без источника его нет и после смены записи.
-function address(ctx: EvaluationContext, vars: Variables, expr: unknown, memo?: EvaluationMemo): Source | undefined {
-  if (!own(expr, 'path') || typeof expr.path !== 'string') return;
-  const [name] = expr.path.split('.');
-  const binding = vars.get(name);
-  if (!binding) {
-    if (memo) watchEvaluationAccess(memo, ctx, 'metadata');
-    return ctx.metadata && { path: expr.path, metadata: ctx.metadata };
-  }
-  const { source } = binding;
-  if (source) return { path: source.path + expr.path.slice(name.length), metadata: source.metadata };
+// У построенного массива есть источники элементов. Адрес исходного
+// контейнера остаётся ссылкой на таблицу метаданных его записи.
+function elementSource(source: Source | undefined, index: number): Source | undefined {
+  if (!source) return;
+  if ('items' in source) return Object.hasOwn(source.items, index) ? source.items[index] : undefined;
+  return { path: source.path + '.' + index, metadata: source.metadata };
 }
 
-function lookup(ctx: EvaluationContext, path: string, vars: Variables, meter: Meter) {
+function projectSource(source: Source | undefined, path: string): Source | undefined {
+  while (source) {
+    if ('path' in source) return { path: source.path + '.' + path, metadata: source.metadata };
+    const dot = path.indexOf('.');
+    const key = dot === -1 ? path : path.slice(0, dot);
+    const index = Number(key);
+    if (!Number.isSafeInteger(index) || index < 0 || String(index) !== key) return;
+    source = elementSource(source, index);
+    if (dot === -1) return source;
+    path = path.slice(dot + 1);
+  }
+}
+
+function lookup(ctx: EvaluationContext, path: string, vars: Variables, meter: Meter, output?: SourceSlot) {
   const { memo, sequenceInput } = meter;
   const get = (value: unknown, name: string, root = true) => memo
     ? readDuringEvaluation(memo, value, name, root) : read(value, name, root);
-  const [root] = path.split('.');
+  const dot = path.indexOf('.');
+  const root = dot === -1 ? path : path.slice(0, dot);
   const binding = vars.get(root);
   if (!binding) {
     const value = get(ctx, path);
     sequenceInput?.(value);
+    if (output) {
+      if (memo) watchEvaluationAccess(memo, ctx, 'metadata');
+      output.source = { path, metadata: ctx.metadata };
+    }
     return value;
   }
-  const { value } = binding;
-  return path === root ? value : get(value, path.slice(root.length + 1), false);
+  const value = dot === -1 ? binding.value : get(binding.value, path.slice(dot + 1), false);
+  if (output) {
+    output.source = dot === -1 ? binding.source : projectSource(binding.source, path.slice(dot + 1));
+  }
+  return value;
 }
 
-function meta(ctx: EvaluationContext, vars: Variables, expr: unknown, value: unknown, key: string): unknown {
+function externalMetadata(source: Source | undefined, nested = false, memo?: EvaluationMemo): unknown {
+  if (!source || !('path' in source) || !source.metadata) return;
+  const { metadata, path } = source;
+  if (memo) watchEvaluationAccess(memo, metadata, path);
+  if (own(metadata, path)) return metadata[path];
+  if (nested && path.includes('.')) {
+    // Поиск может обратиться к изменяемым записям и картам предков.
+    memo?.invalidate();
+    return nestedOrigin(metadata, path);
+  }
+}
+
+function bindable({ value, source }: Binding, memo?: EvaluationMemo) {
+  if (value !== unknown) return true;
+  // Явная запись метаданных остаётся доступна через привязку без значения.
+  const external = externalMetadata(source, true, memo);
+  if (!external || typeof external !== 'object') return false;
+  for (const key of ['type', 'instance', 'id', 'version', 'origin']) {
+    if (memo) watchEvaluationAccess(memo, external, key);
+    if (!own(external, key)) continue;
+    const observed = external[key];
+    if (key === 'type' ? typeof observed === 'string' : observed !== null && !unavailable(observed)) return true;
+  }
+  return false;
+}
+
+function withoutMetadata(source: Source | undefined): boolean {
+  return !!source && 'path' in source && source.metadata === undefined;
+}
+
+function meta(source: Source | undefined, value: unknown, key: string, inlineOrigin = false): unknown {
   if (key === 'type' && fixtureType(value)) return fixtureType(value);
   if (key === 'instance' && isOpaque(value)) return value;
-  const source = address(ctx, vars, expr);
-  const external = !source ? undefined : own(source.metadata, source.path) ? source.metadata[source.path] :
-    key === 'type' || key === 'origin' ? nestedOrigin(source.metadata, source.path) : undefined;
+  const external = externalMetadata(source, key === 'type' || key === 'origin');
+  if (key === 'origin' && !inlineOrigin) return own(external, key) ? external[key] : unknown;
   for (const obj of [external, value]) {
     if (own(obj, key)) return obj[key];
     if (key === 'instance' && own(obj, 'id')) return obj.id;
@@ -225,67 +270,81 @@ function decimalProduct(args: unknown[]): DecimalProduct | undefined {
 }
 
 function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number,
-    trace?: ConditionEvaluation, occurrence?: Occurrence, truncation?: DecimalProduct): unknown {
+    trace?: ConditionEvaluation, occurrence?: Occurrence, truncation?: DecimalProduct, output?: SourceSlot): unknown {
+  if (output) output.source = undefined;
   if (!meter.spend()) return unknown;
   if (depth > conditionEvaluationCaps.depth) { meter.hitLimit?.('evaluation-depth'); return unknown; }
   const { memo } = meter;
-  if (!memo) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation);
+  if (!memo) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation, output);
   if (trace && !dataAccess(trace, 'path')) {
     memo.invalidate();
-    return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation);
+    return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation, output);
   }
   const depths = memo.node(expr, ctx, scope);
-  if (!depths) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation);
+  if (!depths) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation, output);
   const reused = depths.get(depth);
   // Обычный разбор может вернуть unknown без причины для длинной строки
   // с неверной записью. При усечении сначала проверяем предел длины.
-  if (reused && (!truncation || reused.value !== unknown)) {
+  if (reused && (!output || reused.provenance) && (!truncation || reused.value !== unknown)) {
     applyPath(trace, reused.tracePath);
     if (occurrence && reused.journal) occurrence.journal = reused.journal;
+    if (output) output.source = reused.provenance?.source;
     return reused.value;
   }
   const { generation, limits } = memo;
   const branch: ConditionEvaluation = { path: inheritedPath };
-  const value = computeNode(expr, ctx, scope, meter, depth, branch, occurrence, truncation);
+  const value = computeNode(expr, ctx, scope, meter, depth, branch, occurrence, truncation, output);
   applyPath(trace, branch.path);
   // Укороченное значение пригодно только для выбранного родительского trunc.
   if (!truncation?.used && generation === memo.generation && limits === memo.limits && !meter.limited() && scalar(value)) {
-    depths.set(depth, { value, tracePath: branch.path, journal: occurrence?.journal });
+    const provenance = output && { source: output.source };
+    depths.set(depth, { value, provenance, tracePath: branch.path, journal: occurrence?.journal });
   }
   return value;
 }
 
 function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number,
-    trace?: ConditionEvaluation, occurrence?: Occurrence, truncation?: DecimalProduct): unknown {
+    trace?: ConditionEvaluation, occurrence?: Occurrence, truncation?: DecimalProduct, output?: SourceSlot): unknown {
   const { vars, functions, calls } = scope;
   const { memo } = meter;
   const run = (x: unknown, suffix: string, context = ctx, binding = scope, branch?: ConditionEvaluation, absolute = false,
-      decimal?: DecimalProduct) => {
+      decimal?: DecimalProduct, provenance?: SourceSlot) => {
     const limitCount = meter.limits?.length ?? 0;
     const child = occurrence && atOccurrence(absolute ? suffix : occurrence.path + suffix, occurrence.recording);
-    const result = compute(x, context, binding, meter, depth + 1, branch, child, decimal);
+    const result = compute(x, context, binding, meter, depth + 1, branch, child, decimal, provenance);
     if (occurrence && child) attach(occurrence, child, suffix, absolute);
     // Разрешившийся терм отменяет только свои наблюдения. Потраченная работа остаётся списанной.
     if (meter.limits && result !== unknown && result !== undefined) meter.limits.length = limitCount;
     return result;
   };
+  const bind = (expr: unknown, suffix: string): Binding => {
+    const binding: Binding = { value: undefined };
+    binding.value = run(expr, suffix, ctx, scope, undefined, false, undefined, binding);
+    return binding;
+  };
   const checked = (x: unknown) => x === missing || meter.fits(x) ? x : unknown;
   if (primitive(expr)) return checked(expr);
   if (Array.isArray(expr)) {
     const values: unknown[] = [];
+    const sources: (Source | undefined)[] | undefined = output && [];
+    const provenance: SourceSlot | undefined = sources && {};
     let i = 0;
     for (const x of expr) {
-      const value = run(x, `[${i++}]`);
+      const value = run(x, `[${i}]`, ctx, scope, undefined, false, undefined, provenance);
       if (unavailable(value)) return unknown;
       if (!scalar(value)) memo?.invalidate();
+      if (sources && provenance?.source) sources[i] = provenance.source;
       values.push(value);
+      i++;
     }
-    return checked(values);
+    const value = checked(values);
+    if (output && sources?.length && value !== unknown) output.source = { items: sources };
+    return value;
   }
   const node = expr as ValidatedOperands;
   const [op] = Object.keys(node);
   if (op === 'literal') return checked(node[op]);
-  if (op === 'path') return lookup(ctx, node[op], vars, meter);
+  if (op === 'path') return lookup(ctx, node[op], vars, meter, output);
   if (op === 'if') {
     const a = node[op], condition = bool(run(a[0], '.if[0]', ctx, scope, trace));
     if (condition === unknown) {
@@ -294,31 +353,32 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
     }
     const branch = condition ? 1 : 2;
     if (trace) trace.path = undefined;
-    const value = run(a[branch], `.if[${branch}]`, ctx, scope, trace);
+    const value = run(a[branch], `.if[${branch}]`, ctx, scope, trace, false, undefined, output);
     if (trace) trace.path = `.if[${branch}]` + (trace.path ?? '');
     return value;
   }
   if (op === 'let') {
-    const a = node[op], value = run(a[1], '.let[1]');
-    if (value === unknown) return unknown;
-    const nested = new Map(vars).set(a[0], { value, source: address(ctx, vars, a[1], memo) });
-    return run(a[2], '.let[2]', ctx, { ...scope, vars: nested });
+    const a = node[op], binding = bind(a[1], '.let[1]');
+    if (!bindable(binding, memo)) return unknown;
+    const nested = new Map(vars).set(a[0], binding);
+    return run(a[2], '.let[2]', ctx, { ...scope, vars: nested }, undefined, false, undefined, output);
   }
   if (op === 'define') {
     const a = node[op], { name, params, body } = a[0], nested = new Map(functions);
     nested.set(name, { params, body, vars, functions: nested,
       path: occurrence && occurrence.path + '.define[0].body' });
-    return run(a[1], '.define[1]', ctx, { ...scope, functions: nested });
+    return run(a[1], '.define[1]', ctx, { ...scope, functions: nested }, undefined, false, undefined, output);
   }
   if (op === 'call') {
     if (calls >= conditionEvaluationCaps.calls) { meter.hitLimit?.('evaluation-calls'); return unknown; }
     const a = node[op], fn = functions.get(a[0])!, nested = new Map(fn.vars);
     for (const [i, name] of fn.params.entries()) {
-      const value = run(a[i + 1], `.call[${i + 1}]`);
-      if (value === unknown) return unknown;
-      nested.set(name, { value, source: address(ctx, vars, a[i + 1], memo) });
+      const binding = bind(a[i + 1], `.call[${i + 1}]`);
+      if (!bindable(binding, memo)) return unknown;
+      nested.set(name, binding);
     }
-    return run(fn.body, fn.path ?? '', ctx, { vars: nested, functions: fn.functions, calls: calls + 1 }, undefined, true);
+    return run(fn.body, fn.path ?? '', ctx, { vars: nested, functions: fn.functions, calls: calls + 1 }, undefined, true,
+      undefined, output);
   }
   if (op === 'and' || op === 'or') {
     const all = op === 'and';
@@ -362,9 +422,12 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
   const suffix = (i: number) => unary ? `.${op}` : `.${op}[${i}]`;
   const decimal = op === 'trunc' ? decimalProduct(args) : undefined;
   const product = op === 'mul' && truncation?.product === expr ? truncation : undefined;
-  const runOperand = (i: number) => run(args[i], suffix(i), ctx, scope, undefined, false,
-    product?.operand === i ? product : i === 0 ? decimal : undefined);
-  const left = runOperand(0);
+  const runOperand = (i: number, provenance?: SourceSlot) => run(args[i], suffix(i), ctx, scope, undefined, false,
+    product?.operand === i ? product : i === 0 ? decimal : undefined, provenance);
+  const same = op.startsWith('same');
+  const typeCheck = op === 'is' || op === 'isAssignable';
+  const leftSource: SourceSlot | undefined = names || same || typeCheck || (output && op === 'at') ? {} : undefined;
+  const left = runOperand(0, leftSource);
   if (op === 'not') return negate(left);
   if (op === 'exists' || op === 'absent') {
     if (left === unknown) return unknown;
@@ -380,17 +443,25 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
 
   if (descriptor.run) {
     const values: unknown[] = [left];
+    const sources: (Source | undefined)[] | undefined = output &&
+      (op === 'filter' || op === 'map' || op === 'flatMap') ? [] : undefined;
+    const bodySource: SourceSlot | undefined = sources && op !== 'filter' ? {} : undefined;
+    let itemSource: Source | undefined;
+    const projected: ProjectedElement | undefined = sources && ((destination, nestedIndex) => {
+      const source = op === 'filter' ? itemSource : nestedIndex === undefined ? bodySource?.source :
+        elementSource(bodySource?.source, nestedIndex);
+      if (source) sources[destination] = source;
+    });
     for (let i = 0; i < args.length; i++) {
       const expected = descriptor.args[i];
       if (names && i === args.length - 1) {
-        const list = address(ctx, vars, args[0], memo);
-        let index = 0;
-        const body: BoundBody = (item, acc) => {
+        const body: BoundBody = (item, index, acc) => {
           if (unavailable(item)) return unknown;
-          const source = list && { path: list.path + '.' + index++, metadata: list.metadata };
-          const nested = new Map(vars).set(names[0], { value: item, source });
+          itemSource = elementSource(leftSource?.source, index);
+          const nested = new Map(vars).set(names[0], { value: item, source: itemSource });
           if (names.length === 2) nested.set(names[1], { value: acc });
-          const value = run(args[i], suffix((a as unknown[]).length - 1), ctx, { ...scope, vars: nested });
+          const value = run(args[i], suffix((a as unknown[]).length - 1), ctx, { ...scope, vars: nested }, undefined,
+            false, undefined, bodySource);
           if (!scalar(value)) memo?.invalidate();
           return unavailable(value) || !allowed(expected, valueType(value)) ? unknown : value;
         };
@@ -415,22 +486,30 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
       if (!meter.fits(left)) return unknown;
       value = decimalForTruncation(left, meter, truncation) ?? unknown;
     } else {
-      value = descriptor.run(values, meter);
+      value = descriptor.run(values, meter, projected);
     }
     if (!scalar(value)) memo?.invalidate();
-    return checked(value);
+    value = checked(value);
+    if (output && !unavailable(value)) {
+      if (sources?.length) output.source = { items: sources };
+      if (op === 'at') output.source = elementSource(leftSource?.source, safeInteger(values[1])!);
+    }
+    return value;
   }
 
-  const right = run(args[1], suffix(1));
+  const rightSource: SourceSlot | undefined = same ? {} : undefined;
+  const right = runOperand(1, rightSource);
   if (op === 'xor') return bool(left) === unknown || bool(right) === unknown ? unknown : left !== right;
-  if (op === 'is' || op === 'isAssignable') {
+  if (typeCheck) {
     memo?.invalidate();
-    return instance(op, meta(ctx, vars, args[0], left, 'type'), right, left, ctx);
+    return instance(op, meta(leftSource?.source, left, 'type'), right, left, ctx);
   }
-  if (op.startsWith('same')) {
+  if (same) {
     memo?.invalidate();
     const key = op.slice(4).toLowerCase();
-    const l = meta(ctx, vars, args[0], left, key), r = meta(ctx, vars, args[1], right, key);
+    const leftAddress = leftSource?.source, rightAddress = rightSource?.source;
+    const inlineOrigin = key === 'origin' && withoutMetadata(leftAddress) && withoutMetadata(rightAddress);
+    const l = meta(leftAddress, left, key, inlineOrigin), r = meta(rightAddress, right, key, inlineOrigin);
     return unavailable(l) || unavailable(r) || l === null || r === null ? unknown : meter.equal(l, r);
   }
   if (unavailable(left) || unavailable(right)) return unknown;

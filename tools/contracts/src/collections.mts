@@ -1,6 +1,6 @@
 import { compareNumbers, isNumeric, numberSize, safeInteger, type Numeric } from './exact.mjs';
 import { graphOps, matrixType } from './graph-ops.mjs';
-import type { BoundBody, Descriptor, OperandType, ResultType } from './expression-operators.mjs';
+import type { BoundBody, Descriptor, OperandType, ProjectedElement, ResultType } from './expression-operators.mjs';
 import type { Budget } from './expression-values.mjs';
 import type { OperatorContext } from './value-operators.mjs';
 
@@ -8,7 +8,7 @@ interface Group {
   key: unknown;
   items: unknown[];
 }
-type Projection = (args: [unknown, BoundBody], meter: Budget) => unknown;
+type Projection = (args: [unknown, BoundBody], meter: Budget, projected?: ProjectedElement) => unknown;
 type OperatorBudget = Budget & Pick<OperatorContext, 'hitLimit'>;
 export const maxCollectionCells = 0xffffffff;
 
@@ -53,11 +53,13 @@ function at([items, index]: unknown[], { missing, unknown }: Budget) {
 
 // Списываем весь отрезок до копирования. Не передаём его через spread:
 // число элементов корректного результата может превышать лимит аргументов JS.
-function append(result: unknown[], items: unknown[], start: number, end: number, { spend, fitsItems }: Budget) {
+function append(result: unknown[], items: unknown[], start: number, end: number, { spend, fitsItems }: Budget,
+    projected?: ProjectedElement) {
   if (!fitsItems(result.length + end - start) || !spend(end - start)) return false;
   for (let i = start; i < end; i++) {
     const value = element(items, i);
     if (value === undefined) return false;
+    projected?.(result.length, i);
     result.push(value);
   }
   return true;
@@ -122,21 +124,22 @@ function cartesian([axes]: unknown[], { spend, fitsItems, unknown, hitLimit }: O
 }
 
 function project(op: 'filter' | 'map' | 'flatMap'): Projection {
-  return ([items, body], meter) => {
+  return ([items, body], meter, projected) => {
     const { spend, fitsItems, unknown } = meter;
     if (!Array.isArray(items) || !spend(items.length)) return unknown;
     const result: unknown[] = [];
     for (let i = 0; i < items.length; i++) {
       const item = element(items, i);
       if (item === undefined) return unknown;
-      const value = body(item);
+      const value = body(item, i);
       if (value === unknown) return unknown;
       if (op === 'flatMap') {
-        if (!Array.isArray(value) || !append(result, value, 0, value.length, meter)) return unknown;
+        if (!Array.isArray(value) || !append(result, value, 0, value.length, meter, projected)) return unknown;
       } else {
         if (op === 'filter' && typeof value !== 'boolean') return unknown;
         if (op === 'filter' && !value) continue;
         if (!fitsItems(result.length + 1)) return unknown;
+        projected?.(result.length);
         result.push(op === 'map' ? value : item);
       }
     }
@@ -150,7 +153,7 @@ function reduce([items, initial, body]: [unknown, unknown, BoundBody], { spend, 
   for (let i = 0; i < items.length; i++) {
     const item = element(items, i);
     if (item === undefined) return unknown;
-    acc = body(item, acc);
+    acc = body(item, i, acc);
     if (acc === unknown) return unknown;
   }
   return acc;
@@ -163,7 +166,7 @@ function byKey(unique: boolean): Projection {
     for (let i = 0; i < items.length; i++) {
       const item = element(items, i);
       if (item === undefined) return unknown;
-      const value = body(item);
+      const value = body(item, i);
       if (value === unknown) return unknown;
       const id = key(value);
       if (id === unknown) return unknown;
@@ -190,7 +193,7 @@ function sortBy([items, body]: [unknown, BoundBody], { fits, fitsItems, spend, u
   for (let i = 0; i < n; i++) {
     const item = element(items, i);
     if (item === undefined) return unknown;
-    const value = body(item);
+    const value = body(item, i);
     if (typeof value !== 'string' && !isNumeric(value)) return unknown;
     const type = typeof value === 'string' ? 'string' : 'number';
     if (kind && kind !== type || !fits(value)) return unknown;
