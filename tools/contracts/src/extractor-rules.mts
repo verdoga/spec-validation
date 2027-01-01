@@ -8,7 +8,7 @@ import { functionParameterLimit } from "./expression-check.mjs";
 import { bindingNames, operands, orderOps, temporalOps } from "./expression-operators.mjs";
 import { record as expressionRecord, validName } from "./expression-values.mjs";
 import { conditionSources } from "./extractor-conditions.mjs";
-import { relatedDeclaration, TypeLimit, typeName, type SourceOf } from "./extractor-typespec.mjs";
+import { operationFromParameters, relatedDeclaration, TypeLimit, typeName, type SourceOf } from "./extractor-typespec.mjs";
 import { optionPositions, predicatePosition } from "./rule-predicate.mjs";
 import { timingPolicy } from "./timing.mjs";
 import type { FormalizationException, Rule, RuleSubject, Spec } from "./model.mjs";
@@ -18,6 +18,7 @@ interface Context {
   reach(type?: tsp.Entity): boolean;
   opNames: Map<string, string>;
   parameterTypes: Map<tsp.Type, string>;
+  propertyType(property: tsp.ModelProperty): tsp.Type;
   source: SourceOf;
   visit(type: tsp.Type, fallback?: Node): string;
   reference(type: tsp.Type, fallback?: Node): string;
@@ -196,7 +197,7 @@ function normalize({kind, args}: CapturedRule, reference: Context["reference"]) 
 }
 
 export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
-  const { owners, opNames, parameterTypes, reach, visit, source, reference, typeArguments, edge } = context;
+  const { owners, opNames, parameterTypes, propertyType, reach, visit, source, reference, typeArguments, edge } = context;
   const captured: Map<tsp.Type, CapturedRule[]> = program.stateMap(ruleKey);
   const origins = conditionSources(program, source);
   // Компилятор выполняет декораторы и на промежуточных копиях, и на
@@ -217,7 +218,7 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
     } else if (type.kind === "Model") {
       reach(type.baseModel);
       reach(type.indexer?.value);
-      for (const p of type.properties.values()) reach(p.type);
+      for (const p of type.properties.values()) reach(propertyType(p));
       for (const src of type.sourceModels) if (src.usage === "intersection") {
         intersections.add(type);
         reach(src.model);
@@ -260,12 +261,13 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
       for (const src of type.sourceModels) if (src.usage === "intersection") depends(src.model);
       if (!type.name) {
         depends(type.indexer?.value);
-        for (const p of type.properties.values()) depends(p.type);
+        for (const p of type.properties.values()) depends(propertyType(p));
       }
     }
     if (type.kind === "Tuple") for (const value of type.values) depends(value);
     if (type.kind === "Union" && !type.name) for (const v of type.variants.values()) depends(v.type);
-    if (type.kind === "ModelProperty" || type.kind === "UnionVariant") depends(type.type);
+    if (type.kind === "ModelProperty") depends(propertyType(type));
+    if (type.kind === "UnionVariant") depends(type.type);
   }
   for (const type of open) for (const user of users.get(type)!) open.add(user);
   const modelOwner = (model: tsp.Model) => owners.has(model) && !open.has(model);
@@ -318,17 +320,13 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
   function resolveParameter(arg: tsp.ModelProperty, ref?: Node, input?: {target: tsp.Operation; record: CapturedRule}) {
     const field = aliasTarget(ref?.kind === SyntaxKind.TypeReference ? ref.target : undefined);
     const member = aliasTarget(field?.kind === SyntaxKind.MemberExpression ? field.base : undefined);
-    const op = member?.kind === SyntaxKind.MemberExpression && member.selector === "::" && member.id.sv === "parameters"
-      ? program.checker.getTypeForNode({
-          kind: SyntaxKind.TypeReference, target: member.base, arguments: [],
-          parent: member.parent, pos: member.pos, end: member.base.end, flags: member.flags,
-        }) : undefined;
-    const parameter = op?.kind === "Operation" ? op.parameters.properties.get(arg.name) : arg;
+    const op = operationFromParameters(program, member);
+    const parameter = op ? op.parameters.properties.get(arg.name) : arg;
     if (input?.target.sourceOperation && parameter && inputOrigin(input.target, input.record, arg.name) === parameter) {
       return visit(input.target) + "::parameters." + arg.name;
     }
     if (parameter?.model && parameterTypes.has(parameter.model)) return reference(parameter.model) + "." + arg.name;
-    return op?.kind === "Operation" ? visit(op) + "::parameters." + arg.name : typeName(arg);
+    return op ? visit(op) + "::parameters." + arg.name : typeName(arg);
   }
 
   const rules = new Map<string, Rule>(), exceptions = new Map<string, FormalizationException>();
@@ -347,7 +345,7 @@ export function extractRules(program: tsp.Program, ir: Spec, context: Context) {
       if (sourceProperty && intersections.has(model)) {
         inherited = new Set(captured.get(sourceProperty)?.map(r => r.node));
       }
-      subject = { kind: target.kind, name, model: reference(model), type: reference(target.type) };
+      subject = { kind: target.kind, name, model: reference(model), type: reference(propertyType(target)) };
     }
     const owner = subject?.model ? subject.model + "." + subject.name :
       subject?.type ?? opNames.get(reference(target)) ?? reference(target);

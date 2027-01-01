@@ -158,6 +158,54 @@ interface Box<T> { get(x:T): T; } interface Words extends Box<string> {} interfa
   }
 });
 
+test("структурный граф связывает поля и псевдонимы с параметрами импортированной специализации", async t => {
+  const ir = await fixture(t, `import "./format.tsp";
+    namespace Dispatch;
+    alias SendArgs = Transport.Writer.send::parameters;
+    alias SendParams = SendArgs;
+    model Send { args:SendParams; }
+    model Store { args:Transport.Writer.store::parameters; }
+  `, {"format.tsp": `namespace Transport;
+    model StoreInput { id:string; }
+    model SendInput { body:string; }
+    op Write<T>(payload:T, channel?:string):void;
+    interface Writer { store is Write<StoreInput>; send is Write<SendInput>; }
+  `});
+  assert.deepEqual(ir.diagnostics, []);
+  const graph = ir.structural;
+  for (const [row, method, input] of [["Store", "store", "StoreInput"], ["Send", "send", "SendInput"]]) {
+    const params = "Transport.Writer." + method + "::parameters";
+    const payload = "Transport." + input;
+    const property = "Dispatch." + row + ".args";
+    assert.equal(graph.getNodeAttribute(property, "type"), params);
+    assert.ok(graph.hasDirectedEdge(JSON.stringify([property, "hasType", params])));
+    assert.ok(graph.hasDirectedEdge(JSON.stringify([params + ".payload", "hasType", payload])));
+    assert.deepEqual(ir.types.find(t => t.id === params)?.properties?.map(p => [p.name, p.type, p.optional]),
+      [["payload", payload, false], ["channel", "string", true]]);
+  }
+  for (const name of ["SendArgs", "SendParams"]) {
+    const alias = graph.findNode((_, a) => a.kind === "Alias" && a.name === name);
+    assert.ok(alias && graph.hasDirectedEdge(JSON.stringify([alias, "references", "Transport.Writer.send::parameters"])));
+  }
+});
+
+test("отдельный псевдоним модели параметров сохраняет узел параметра операции", async t => {
+  const ir = await fixture(t, `namespace Dispatch;
+    op Write<T>(payload:T):void;
+    interface Format { send is Write<string>; }
+    alias Args = Format.send::parameters;
+  `);
+  assert.deepEqual(ir.diagnostics, []);
+  const { structural: graph } = ir;
+  const operation = "Dispatch.Format.send", params = operation + "::parameters", payload = params + ".payload";
+  assert.equal(graph.getNodeAttribute(payload, "kind"), "Parameter");
+  assert.ok(graph.hasDirectedEdge(JSON.stringify([operation, "hasParameter", payload])));
+  assert.ok(graph.hasDirectedEdge(JSON.stringify([params, "hasProperty", payload])));
+  assert.ok(graph.hasDirectedEdge(JSON.stringify([payload, "hasType", "string"])));
+  const alias = graph.findNode((_, a) => a.kind === "Alias" && a.name === "Args");
+  assert.ok(alias && graph.hasDirectedEdge(JSON.stringify([alias, "references", params])));
+});
+
 test("ссылка parameter в шаге forEach принадлежит конкретной специализации", async t => {
   const src = `import "@spec-validation/contracts";
     using Spec; namespace Picking;

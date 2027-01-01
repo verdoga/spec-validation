@@ -7,7 +7,7 @@ import { SyntaxKind, visitChildren, type AliasStatementNode, type Node } from "@
 import { restoreConditionDag } from "./condition-dag.mjs";
 import { contractGraph } from "./contract-graph.mjs";
 import { extractRules } from "./extractor-rules.mjs";
-import { constraintReader, location, TypeLimit, typeName, typeNames, unix } from "./extractor-typespec.mjs";
+import { constraintReader, location, parameterModelReader, TypeLimit, typeName, typeNames, unix } from "./extractor-typespec.mjs";
 import type { CompiledSpec, Diagnostic, Operation, Parameter, SpecType, StructuralNode, TypeDescription } from "./model.mjs";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -54,7 +54,12 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
   const source = (target: tsp.DiagnosticTarget) => location(root, target);
   const local = (type: tsp.Type) => type.node && tsp.getLocationContext(program, type).type === "project";
   const checked = constraintReader(program, source, ir.diagnostics);
+  const parameterModel = parameterModelReader(program);
   const { names, reference, joined, typeArguments, nameInterfaces } = typeNames(program, source, parameterTypes);
+
+  function propertyType(p: tsp.ModelProperty) {
+    return parameterModel(p.type, p.node?.kind === SyntaxKind.ModelProperty ? p.node.value : undefined);
+  }
 
   function node(id: string, kind: string, attrs: Partial<StructuralNode> = {}) {
     if (id) graph.mergeNode(id, {kind, ...attrs});
@@ -109,7 +114,7 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
     while (pending.length) {
       const n = pending.pop()!;
       if (n.kind === SyntaxKind.AliasStatement && !n.templateParameters.length) {
-        const symbol = program.checker.getTypeForNode(n);
+        const symbol = parameterModel(program.checker.getTypeForNode(n), n.value);
         if (!symbol?.kind) continue;
         const id = "alias:" + n.id.sv + "@" + unix(relative(root, script.file.path)) + "#" + n.pos;
         aliases.push({id, node: n, symbol});
@@ -203,7 +208,10 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
     const key = owner + (isArg ? "::parameters." : ".") + p.name;
     const details: Parameter = { name: p.name, optional: p.optional, type, ...checked(p, key) };
     if (inherited) details.inherited = true;
-    node(key, isArg ? "Parameter" : "Property", {...details, source: source(p)});
+    // Поле модели ::parameters использует тот же узел, что и параметр операции.
+    if (isArg || !graph.hasNode(key) || graph.getNodeAttribute(key, "kind") !== "Parameter") {
+      node(key, isArg ? "Parameter" : "Property", {...details, source: source(p)});
+    }
     edge(owner, isArg ? "hasParameter" : "hasProperty", key);
     edge(key, "hasType", details.type);
     return details;
@@ -290,7 +298,7 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
         if (item.kind !== "Array") {
           item.properties = [];
           for (const p of tsp.walkPropertiesInherited(type)) {
-            item.properties.push(parameter(p, id, false, yield [p.type, p.node], !type.properties.has(p.name)));
+            item.properties.push(parameter(p, id, false, yield [propertyType(p), p.node], !type.properties.has(p.name)));
           }
           if (tsp.isErrorModel(program, type)) item.error = true;
         }
@@ -371,10 +379,10 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
   for (const op of [...templates.values(), ...concrete]) {
     const id = reference(op), template = templates.get(op.node);
     if (template === op) {
-      for (const p of op.parameters.properties.values()) reach(p.type);
+      for (const p of op.parameters.properties.values()) reach(propertyType(p));
       reach(op.returnType);
     }
-    const parameters = [...op.parameters.properties.values()].map(p => parameter(p, id, true, visit(p.type, p.node)));
+    const parameters = [...op.parameters.properties.values()].map(p => parameter(p, id, true, visit(propertyType(p), p.node)));
     const returns = [...new Set(outcomes(op.returnType).map(type => visit(type, op.node)))];
     const record: Operation = {id, parameters, returns, source: source(op)};
     if (template !== op) {
@@ -395,7 +403,7 @@ function extract(program: tsp.Program, root: string, ir: CompiledSpec) {
     reach(symbol);
   }
 
-  extractRules(program, ir, {owners, reach, opNames, parameterTypes, source, visit, reference, typeArguments, edge});
+  extractRules(program, ir, {owners, reach, opNames, parameterTypes, propertyType, source, visit, reference, typeArguments, edge});
   ir.types = [...descriptions.values()];
 }
 

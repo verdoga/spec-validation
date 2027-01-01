@@ -18,6 +18,9 @@ node tools/contracts/src/cli.mjs --root /path/to/project --stage scenarios --gra
 
 В примере можно записать текст или скрыть запись. Обе операции участвуют
 в одном плане. Для каждой команды `args` повторяет параметры своей операции.
+Если метод объявлен через `send is Write<Payload>`, ссылка
+`Service.send::parameters` использует типы полей и их обязательность
+из сигнатуры `Service.send` после подстановки `Payload`.
 
 ```typespec
 import "@spec-validation/contracts";

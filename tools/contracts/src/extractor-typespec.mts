@@ -35,6 +35,48 @@ export function relatedDeclaration(program: tsp.Program, target: IdentifierNode 
   return symbols?.length === 1 ? symbols[0].declarations[0] : undefined;
 }
 
+export function operationFromParameters(program: tsp.Program, target?: IdentifierNode | MemberExpressionNode) {
+  if (target?.kind !== SyntaxKind.MemberExpression || target.selector !== "::" || target.id.sv !== "parameters") return;
+  const op = program.checker.getTypeForNode({
+    kind: SyntaxKind.TypeReference, target: target.base, arguments: [],
+    parent: target.parent, pos: target.pos, end: target.base.end, flags: target.flags,
+  });
+  if (op.kind === "Operation") return op;
+}
+
+export function parameterModelReader(program: tsp.Program) {
+  type Target = IdentifierNode | MemberExpressionNode;
+  const models = new Map<Target, tsp.Model | undefined>();
+  return function parameterModel(type: tsp.Type, use?: Node): tsp.Type {
+    if (type.kind !== "Model" || type.name || use?.kind !== SyntaxKind.TypeReference || use.arguments.length) return type;
+    let target = use.target;
+    if (models.has(target)) return models.get(target) ?? type;
+    const path = new Set<Target>();
+    let model: tsp.Model | undefined;
+    while (!path.has(target)) {
+      if (models.has(target)) {
+        model = models.get(target);
+        break;
+      }
+      path.add(target);
+      if (target.kind === SyntaxKind.MemberExpression && target.selector === "::") {
+        // TypeSpec 1.19 может вернуть модель с параметрами исходного шаблона
+        // для op is. Разрешаем саму операцию в месте ссылки. У нескольких
+        // специализаций может быть одна исходная модель, поэтому ключ — узел ссылки.
+        const op = operationFromParameters(program, target);
+        if (op?.sourceOperation && op.isFinished) model = op.parameters;
+        break;
+      }
+      const decl = relatedDeclaration(program, target);
+      if (decl?.kind !== SyntaxKind.AliasStatement || decl.templateParameters.length ||
+          decl.value.kind !== SyntaxKind.TypeReference || decl.value.arguments.length) break;
+      target = decl.value.target;
+    }
+    for (const ref of path) models.set(ref, model);
+    return model ?? type;
+  };
+}
+
 function declarationNode(type: tsp.Type) {
   const mapper: (tsp.TypeMapper & { source?: { node?: Node } }) | undefined =
     "templateMapper" in type ? type.templateMapper : undefined;

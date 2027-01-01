@@ -91,6 +91,25 @@ test('правила конкретных специализаций, анони
   }
 });
 
+test('self на поле с ::parameters использует тип конкретной операции', async t => {
+  const { ir, run } = await fixture(t, `
+    model Payload { key?:string; }
+    op Write<T>(payload:T):void;
+    interface Format { send is Write<Payload>; }
+    model Row {
+      @invariant(#{exists: #{path:"self.payload.key"}})
+      args:Format.send::parameters;
+    }
+    op run(row:Row):void;`);
+  const rule = ir.rules.find(r => r.owner === 'App.Row.args');
+  assert.deepEqual(rule?.subject, {
+    kind: 'ModelProperty', model: 'App.Row', name: 'args', type: 'App.Format.send::parameters',
+  });
+  const scenario = 'When I call App.run(row={"args":{"payload":{"key":"valid"}}}) as x\nThen x is void';
+  run(scenario);
+  run(scenario.replace('"key":"valid"', ''), 'INVARIANT_FAILED', 'App.Row.args');
+});
+
 test('необязательное поле, кортеж, словарь и выбранный вариант объединения', async t => {
   const { run } = await fixture(t, `
   model Row { @invariant(#{gt: #[#{path:"self"}, 0]}) n?: int32; }

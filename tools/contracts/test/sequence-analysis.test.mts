@@ -72,6 +72,49 @@ test('объединение команд, Op::parameters, наблюдение,
   assert.ok(plan.paths.some(p => p.operation === 'App.edit' && p.steps.some(s => s.kind === 'sequence')));
 });
 
+test('план различает параметры двух специализаций одной операции', async t => {
+  const invalidRows = {
+    Crossed: 'Format.note::parameters',
+    Wrong: '{payload:string;}',
+    Missing: '{destination?:string;}',
+    Optional: '{payload?:Card;}',
+    Extra: '{payload:Card; copies:int32;}',
+  };
+  const ir = await fixture(t, `
+    enum S { card, note }
+    model Card { id:string; }
+    model Note { body:string; }
+    op Write<T>(payload:T, destination?:string):void;
+    interface Format { card is Write<Card>; note is Write<Note>; }
+    model CardRow { key:"card"; args:Format.card::parameters; }
+    alias NoteArgs = Format.note::parameters;
+    model NoteRow { key:"note"; args:NoteArgs; }
+    model ExplicitRow { key:"card"; args:{payload:Card;}; }
+    @call(S.card,Format.card,{sequence:"arg.rows",key:"card"})
+    @call(S.note,Format.note,{sequence:"arg.rows",key:"note"})
+    op run(rows:(CardRow|NoteRow|ExplicitRow)[]):void;
+    ` + Object.entries(invalidRows).map(([name, args]) => `
+    model ${name}Row { key:"card"; args:${args}; }
+    @call(S.card,Format.card,{sequence:"arg.rows",key:"card"})
+    op reject${name}(rows:${name}Row[]):void;
+    `).join(''));
+  const { diagnostics, data } = analyzeSpec(ir);
+  assert.equal(diagnostics.length, Object.keys(invalidRows).length);
+  for (const name of Object.keys(invalidRows)) {
+    const owner = 'App.reject' + name;
+    const rule = ir.rules.find(r => r.owner === owner)!;
+    const diagnostic = diagnostics.find(d => d.owner === owner)!;
+    assert.deepEqual([diagnostic.code, diagnostic.rule, diagnostic.source], ['call.sequence', rule.id, rule.source]);
+    assert.match(diagnostic.message, /\.args несовместимы с параметрами App\.Format\.card/);
+  }
+  const targets = data.export().edges.filter(e => e.attributes.kind === 'sequence' &&
+    e.source === 'App.run::parameters.rows').map(e => e.target).sort();
+  assert.deepEqual(targets, [
+    'App.Format.card::parameters.destination', 'App.Format.card::parameters.payload',
+    'App.Format.note::parameters.destination', 'App.Format.note::parameters.payload',
+  ]);
+});
+
 test('план подготовки задаёт порядок ровно один раз, after/on сужает допустимые исходы', async t => {
   const ir = await fixture(t, definitions + `
     op prepare():Batch | Failure;
