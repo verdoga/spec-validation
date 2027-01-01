@@ -79,13 +79,36 @@ export function parseIntegerObject(value: unknown) {
   }
 }
 
-function decimal(text: string, { spend, hitLimit }: OperatorContext) {
-  if (text.length > digits + 2 && !hitLimit) return;
+export interface DecimalTruncation {
+  shift: number;
+  used: boolean;
+}
+
+function decimal(text: string, { spend, hitLimit }: OperatorContext, truncation?: DecimalTruncation) {
+  if (text.length > digits + 2 && !hitLimit && !truncation) return;
   const parsed = /^(-?(?:0|[1-9]\d*))(?:\.(\d+))?$/.exec(text);
   if (!parsed) return;
-  const [, whole, tail = ''] = parsed;
-  if (whole.length + tail.length - Number(whole.startsWith('-')) > digits) { hitLimit?.('exact-digits'); return; }
+  const [matched, whole, tail = ''] = parsed;
+  const units = whole.length - Number(whole.startsWith('-'));
+  if (units + tail.length > digits) {
+    if (matched.length !== text.length) return;
+    if (!truncation || units + truncation.shift > digits) {
+      hitLimit?.('exact-digits');
+      return;
+    }
+    // При сдвиге на заданное число знаков и усечении к нулю остальная дробная
+    // часть исчезнет. Синтаксис всей строки уже проверен.
+    const fractional = tail.slice(0, truncation.shift).padEnd(truncation.shift, '0');
+    truncation.used = true;
+    return reduce(BigInt(whole + fractional), 1n);
+  }
   return reduce(BigInt(whole + tail), 10n ** BigInt(tail.length), spend, hitLimit);
+}
+
+const parseCost = (text: string) => 1 + Math.floor(text.length / 16);
+
+export function decimalForTruncation(text: string, context: OperatorContext, truncation: DecimalTruncation) {
+  if (context.spend(parseCost(text))) return decimal(text, context, truncation);
 }
 
 function rational(text: string, context: OperatorContext) {
@@ -212,7 +235,7 @@ function operator<R>(args: Operand[], fn: (values: unknown[], context: OperatorC
 
 type Parser = (text: string, context: OperatorContext) => Numeric | undefined;
 const parse = (fn: Parser) => operator(['string'], ([text], context) => {
-  if (typeof text === 'string' && context.spend(1 + Math.floor(text.length / 16))) return fn(text, context);
+  if (typeof text === 'string' && context.spend(parseCost(text))) return fn(text, context);
 });
 const binary = (op: Binary) => operator(['number', 'number'], ([a, b], context) => combine(op, a, b, context));
 const list = (op: Aggregate) => operator(['array'], ([values], context) => aggregate(op, values, context));

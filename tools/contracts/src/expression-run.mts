@@ -1,4 +1,7 @@
-import { compareNumbers, isNumeric, numberSize, type Numeric } from './exact.mjs';
+import { types } from 'node:util';
+import {
+  compareNumbers, decimalForTruncation, isNumeric, numberSize, safeInteger, type DecimalTruncation, type Numeric,
+} from './exact.mjs';
 import { fixtureType, isOpaque, type FixtureValue } from './fixture-values.mjs';
 import { inherits } from './ancestry.mjs';
 import { conditionDag } from './condition-dag.mjs';
@@ -162,42 +165,77 @@ function applyPath(trace: ConditionEvaluation | undefined, path: string | undefi
   trace.path = path?.endsWith(inheritedPath) ? path.slice(0, -1) + (trace.path ?? '') : path;
 }
 
+interface DecimalProduct extends DecimalTruncation {
+  product: unknown;
+  decimal: unknown;
+  operand: number;
+  factor: number;
+}
+
+function dataProperty(value: unknown, key: string): unknown {
+  if (!value || typeof value !== 'object' || types.isProxy(value)) return;
+  const property = Object.getOwnPropertyDescriptor(value, key);
+  if (property && 'value' in property) return property.value;
+}
+
+function numericLiteral(value: unknown) {
+  return safeInteger(typeof value === 'number' ? value : dataProperty(value, 'literal'));
+}
+
+function decimalProduct(args: unknown[]): DecimalProduct | undefined {
+  if (numericLiteral(dataProperty(args, '1')) !== 0) return;
+  const product = dataProperty(args, '0');
+  const factors = dataProperty(product, 'mul');
+  if (!Array.isArray(factors)) return;
+  for (const operand of [0, 1]) {
+    const decimal = dataProperty(factors, String(operand));
+    const factor = numericLiteral(dataProperty(factors, String(1 - operand)));
+    if (factor === undefined || dataProperty(decimal, 'decimal') === undefined) continue;
+    const text = String(factor);
+    if (/^10*$/.test(text)) return { product, decimal, operand, factor, shift: text.length - 1, used: false };
+  }
+}
+
 function compute(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number,
-    trace?: ConditionEvaluation, occurrence?: Occurrence): unknown {
+    trace?: ConditionEvaluation, occurrence?: Occurrence, truncation?: DecimalProduct): unknown {
   if (!meter.spend()) return unknown;
   if (depth > conditionEvaluationCaps.depth) { meter.hitLimit?.('evaluation-depth'); return unknown; }
   const { memo } = meter;
-  if (!memo) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence);
+  if (!memo) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation);
   if (trace && !dataAccess(trace, 'path')) {
     memo.invalidate();
-    return computeNode(expr, ctx, scope, meter, depth, trace, occurrence);
+    return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation);
   }
   const depths = memo.node(expr, ctx, scope);
-  if (!depths) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence);
+  if (!depths) return computeNode(expr, ctx, scope, meter, depth, trace, occurrence, truncation);
   const reused = depths.get(depth);
-  if (reused) {
+  // Обычный разбор может вернуть unknown без причины для длинной строки
+  // с неверной записью. При усечении сначала проверяем предел длины.
+  if (reused && (!truncation || reused.value !== unknown)) {
     applyPath(trace, reused.tracePath);
     if (occurrence && reused.journal) occurrence.journal = reused.journal;
     return reused.value;
   }
   const { generation, limits } = memo;
   const branch: ConditionEvaluation = { path: inheritedPath };
-  const value = computeNode(expr, ctx, scope, meter, depth, branch, occurrence);
+  const value = computeNode(expr, ctx, scope, meter, depth, branch, occurrence, truncation);
   applyPath(trace, branch.path);
-  if (generation === memo.generation && limits === memo.limits && !meter.limited() && scalar(value)) {
+  // Укороченное значение пригодно только для выбранного родительского trunc.
+  if (!truncation?.used && generation === memo.generation && limits === memo.limits && !meter.limited() && scalar(value)) {
     depths.set(depth, { value, tracePath: branch.path, journal: occurrence?.journal });
   }
   return value;
 }
 
 function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter: Meter, depth: number,
-    trace?: ConditionEvaluation, occurrence?: Occurrence): unknown {
+    trace?: ConditionEvaluation, occurrence?: Occurrence, truncation?: DecimalProduct): unknown {
   const { vars, functions, calls } = scope;
   const { memo } = meter;
-  const run = (x: unknown, suffix: string, context = ctx, binding = scope, branch?: ConditionEvaluation, absolute = false) => {
+  const run = (x: unknown, suffix: string, context = ctx, binding = scope, branch?: ConditionEvaluation, absolute = false,
+      decimal?: DecimalProduct) => {
     const limitCount = meter.limits?.length ?? 0;
     const child = occurrence && atOccurrence(absolute ? suffix : occurrence.path + suffix);
-    const result = compute(x, context, binding, meter, depth + 1, branch, child);
+    const result = compute(x, context, binding, meter, depth + 1, branch, child, decimal);
     if (occurrence && child) attach(occurrence, child, suffix, absolute);
     // Разрешившийся терм отменяет только свои наблюдения. Потраченная работа остаётся списанной.
     if (meter.limits && result !== unknown && result !== undefined) meter.limits.length = limitCount;
@@ -294,7 +332,11 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
   const descriptor = operation(op)!;
   const { args, names, unary } = operands(op, a);
   const suffix = (i: number) => unary ? `.${op}` : `.${op}[${i}]`;
-  const left = run(args[0], suffix(0));
+  const decimal = op === 'trunc' ? decimalProduct(args) : undefined;
+  const product = op === 'mul' && truncation?.product === expr ? truncation : undefined;
+  const runOperand = (i: number) => run(args[i], suffix(i), ctx, scope, undefined, false,
+    product?.operand === i ? product : i === 0 ? decimal : undefined);
+  const left = runOperand(0);
   if (op === 'not') return negate(left);
   if (op === 'exists' || op === 'absent') {
     if (left === unknown) return unknown;
@@ -326,12 +368,27 @@ function computeNode(expr: unknown, ctx: EvaluationContext, scope: Scope, meter:
         };
         values.push(body);
       } else {
-        if (i) values.push(run(args[i], suffix(i)));
+        if (i) values.push(runOperand(i));
         if (memo && !scalar(values[i]) && !(op === 'count' && plainArray(values[i]))) memo.invalidate();
         if (unavailable(values[i]) || !allowed(expected, valueType(values[i]))) return unknown;
       }
     }
-    const value = descriptor.run(values, meter);
+    // Операнды всё равно вычисляются в исходном порядке. Проверяем, что
+    // чтение контекста не изменило литералы во время вычисления.
+    if ((decimal?.used && values[1] !== 0) || (product?.used && values[1 - product.operand] !== product.factor)) {
+      meter.hitLimit?.('exact-digits');
+      return unknown;
+    }
+    let value: unknown;
+    if (product?.used) {
+      if (!meter.spend()) return unknown;
+      value = values[product.operand];
+    } else if (op === 'decimal' && truncation && truncation.decimal === expr && typeof left === 'string') {
+      if (!meter.fits(left)) return unknown;
+      value = decimalForTruncation(left, meter, truncation) ?? unknown;
+    } else {
+      value = descriptor.run(values, meter);
+    }
     if (!scalar(value)) memo?.invalidate();
     return checked(value);
   }

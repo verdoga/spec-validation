@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { restoreConditionDag } from '../src/condition-dag.mjs';
 import { evaluateCondition as ev, validateCondition } from '../src/conditions.mjs';
+import type { ConditionEvaluation } from '../src/expression-run.mjs';
+import { observeOccurrences } from '../src/expression-run-dag.mjs';
 import {
   compareNumbers, exactOps, isNumeric, numberKey, parseInteger, parseIntegerObject, safeInteger,
 } from '../src/exact.mjs';
@@ -39,6 +42,97 @@ test('Усечение секунд до миллисекунд и явное о
   assert.equal(equal({ numberText: { rational: '-6/8' } }, '-0.75'), true);
   assert.equal(equal({ rational: { numberText: third } }, third), true);
   assert.equal(equal({ decimal: '0.0000001' }, 1e-7), true);
+});
+
+test('Сдвиг десятичной точки и усечение проверяют все цифры исходной строки', () => {
+  const decimal = { decimal: x };
+  const product = { mul: [decimal, 1000] };
+  const truncated = { trunc: [product, 0] };
+  for (const digits of [4096, 4097, 12000]) {
+    const text = '1.2349' + '9'.repeat(digits - 5);
+    const trace: ConditionEvaluation = {};
+    assert.equal(ev({ eq: [truncated, 1234] }, { arg: { x: text } }, undefined, trace), true);
+    assert.equal(trace.limits, undefined);
+    assert.equal(equal(truncated, 1235, { x: text }), false);
+    assert.equal(equal(truncated, -1234, { x: '-' + text }), true);
+  }
+  const tail = '9'.repeat(5000);
+  assert.equal(equal({ trunc: [{ mul: [{ literal: 100 }, decimal] }, { literal: 0 }] }, -12, { x: '-0.129' + tail }), true);
+  assert.equal(equal({ trunc: [{ mul: [decimal, 1] }, 0] }, -1, { x: '-1.' + tail }), true);
+  assert.equal(equal(truncated, 0, { x: '-0.000' + tail }), true);
+
+  for (const value of ['1.' + tail + 'x', '1.' + tail + '\n', '1.' + tail + '９', '01.' + tail, '+1.' + tail, '1' + tail + '.']) {
+    const trace: ConditionEvaluation = {};
+    assert.equal(ev({ eq: [truncated, 1999] }, { arg: { x: value } }, undefined, trace), null);
+    assert.equal(trace.limits, undefined);
+  }
+  for (const expr of [decimal, product, { trunc: [product, 1] }, { trunc: [{ mul: [decimal, 2] }, 0] }, { round: [product, 0] }]) {
+    const trace: ConditionEvaluation = {};
+    assert.equal(ev({ eq: [expr, 1999] }, { arg: { x: '1.' + tail } }, undefined, trace), null);
+    assert.deepEqual(trace.limits, ['exact-digits']);
+  }
+  const whole = '9'.repeat(4093);
+  assert.equal(equal(truncated, { integer: whole + '876' }, { x: whole + '.876' + tail }), true);
+  const trace: ConditionEvaluation = {};
+  assert.equal(ev({ eq: [truncated, 0] }, { arg: { x: whole + '9.876' + tail } }, undefined, trace), null);
+  assert.deepEqual(trace.limits, ['exact-digits']);
+});
+
+test('Предел длины строки при усечении одинаков для литерала и пути', () => {
+  const within = '1.234' + '9'.repeat(65_531);
+  const cases = [
+    { text: within, answer: true, limits: undefined },
+    { text: within.slice(0, -1) + 'x', answer: null, limits: undefined },
+    { text: within + '9', answer: null, limits: ['value-string-length'] },
+    { text: within + 'x', answer: null, limits: ['value-string-length'] },
+  ];
+  for (const { text, answer, limits } of cases) {
+    for (const argument of [text, x]) {
+      const expr = { eq: [{ trunc: [{ mul: [{ decimal: argument }, 1000] }, 0] }, 1234] };
+      const trace: ConditionEvaluation = {};
+      assert.equal(ev(expr, { arg: { x: text } }, undefined, trace), answer);
+      assert.deepEqual(trace.limits, limits);
+    }
+  }
+
+  const product = { mul: [{ decimal: x }, 1000] };
+  const ordinary = { eq: [{ add: [product, 0] }, 1234] };
+  const truncated = { eq: [{ trunc: [product, 0] }, 1234] };
+  const both = { and: [ordinary, truncated] };
+  restoreConditionDag(both);
+  const trace: ConditionEvaluation = {};
+  assert.equal(ev(both, { arg: { x: within + 'x' } }, undefined, trace), null);
+  assert.deepEqual(trace.limits, ['value-string-length']);
+});
+
+test('Усечение сохраняет вхождения сравнений и пределы общих узлов DAG', () => {
+  const decimal = { decimal: { if: [{ gt: [{ path: 'arg.count' }, 0] }, x, '0'] } };
+  const product = { mul: [decimal, 1000] };
+  const truncated = { eq: [{ trunc: [product, 0] }, 1234] };
+  const ordinary = { eq: [{ add: [product, 0] }, 1234] };
+  const both = { and: [truncated, truncated, ordinary] };
+  restoreConditionDag(both);
+  const observations: string[] = [];
+  const observer = observeOccurrences({ add() {} }, path => observations.push(path));
+  const trace: ConditionEvaluation = {};
+  const context = { arg: { count: 1, x: '1.234' + '9'.repeat(5000) } };
+  assert.equal(ev(both, context, observer, trace), null);
+  assert.deepEqual(trace.limits, ['exact-digits']);
+  assert.deepEqual(observations, [
+    '$.and[0].eq[0].trunc[0].mul[0].decimal.if[0]', '$.and[0]',
+    '$.and[1].eq[0].trunc[0].mul[0].decimal.if[0]', '$.and[1]',
+    '$.and[2].eq[0].add[0].mul[0].decimal.if[0]',
+  ]);
+});
+
+test('Проверка дробного хвоста расходует общий бюджет вычисления', () => {
+  const rounded = { trunc: [{ mul: [{ decimal: { path: 'item' } }, 1000] }, 0] };
+  const condition = { forAll: [{ path: 'arg.values' }, { eq: [rounded, 1234] }] };
+  const text = '1.234' + '9'.repeat(64_000);
+  const trace: ConditionEvaluation = {};
+  assert.equal(ev(condition, { arg: { values: [text] } }, undefined, trace), true);
+  assert.equal(ev(condition, { arg: { values: Array(26).fill(text) } }, undefined, trace), null);
+  assert.deepEqual(trace.limits, ['work']);
 });
 
 test('Большие целые, обычные числа и JSON-объекты остаются различимыми', () => {
