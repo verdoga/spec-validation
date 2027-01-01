@@ -81,10 +81,11 @@ export function checkIteration(rule: Rule, context: Context) {
   function resolve(path: string, selector: string, outcome?: string, presence = false, required = true,
       guards?: PathGuard[]): Schema | undefined {
     const [root, first, ...tail] = selector.split('.');
+    const presentAt = (tail: number) => presence || guards?.some(guard => guard.present && guard.tail === tail);
     let ids: string[] | undefined, parts: string[];
     if (root === 'arg') {
       const field = ops.get(rule.owner)?.parameters.find(p => p.name === first);
-      if (!field || field.optional && !presence) return;
+      if (!field || field.optional && !presentAt(tail.length)) return;
       const origin = rule.owner + '::parameters.' + first;
       if (required) origins.set(origin, { origin });
       ids = [field.type];
@@ -118,7 +119,7 @@ export function checkIteration(rule: Rule, context: Context) {
       const member = parts.shift();
       if (member === 'arg' && history) {
         const name = parts.shift(), field = op.parameters.find(p => p.name === name);
-        if (!field || field.optional && !presence) return;
+        if (!field || field.optional && !presentAt(parts.length)) return;
         ids = [field.type];
       } else if (member === 'type' && history) ids = ['string'];
       else if (member === 'result') {
@@ -142,7 +143,7 @@ export function checkIteration(rule: Rule, context: Context) {
         } else if (index(part) && t?.kind === 'Tuple' && Number(part) < t.elements.length) next.add(t.elements[Number(part)]);
         else {
           const field = properties(id).get(part);
-          if (!field || field.optional && !presence) return;
+          if (!field || field.optional && !presentAt(parts.length - i - 1)) return;
           next.add(field.type);
         }
       }
@@ -174,7 +175,7 @@ export function checkIteration(rule: Rule, context: Context) {
       return result?.type;
     },
     resolvePresence: (path, _, selector, outcome, guards) => schema(path, selector, outcome, true, true, guards)?.type,
-    presentInBranch: iterationPresence(ops, rule, typeof after === 'string' ? lookup(after) : undefined),
+    ...iterationPresence(ops, rule, typeof after === 'string' ? lookup(after) : undefined),
     validState: () => false, validEvent: () => false,
   };
   const { info, diagnostics } = inspect(collectionExpr(forEach), options);
@@ -199,7 +200,7 @@ export function checkIteration(rule: Rule, context: Context) {
     const matches = (item: ExpressionInfo | undefined, type = expected) => compatible(item, type, depth + 1);
     if (value.sources) return [...value.sources].every(x => matches(x));
     if (value.unchecked) return true;
-    if (value.path) return !!schema(value.path, value.selector, value.outcome, value.present, !value.inactivePath, value.guards)
+    if (value.path) return !!schema(value.path, value.selector, value.outcome, false, !value.inactivePath, value.guards)
       ?.ids?.every(id => accepts(expected, id));
     if (expected === 'unknown') return true;
     if (value.constant !== undefined) return !mismatch(value.constant, expected);
@@ -228,7 +229,7 @@ export function checkIteration(rule: Rule, context: Context) {
   let valid = true;
   for (const array of arrays) {
     if (array.path) {
-      const ids = schema(array.path, array.selector, array.outcome, array.present, !array.inactivePath, array.guards)?.ids;
+      const ids = schema(array.path, array.selector, array.outcome, false, !array.inactivePath, array.guards)?.ids;
       if (!ids?.length) return collection('нужен путь к массиву');
       for (const id of ids) {
         const type = types.get(id);

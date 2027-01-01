@@ -499,6 +499,98 @@ test('проверка наличия в forEach не открывает обы�
   assert.deepEqual(analyzeSpec(ir).diagnostics.map(d => d.code), ['call.collection']);
 });
 
+test('forEach читает необязательное поле внутри массива при доказанном наличии', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Settings { mode: string; fallback?: string; }
+    model Data { mode?: string; other?: string; settings?: Settings; count?: int32; }
+    op save(id: string): void;
+    const mode = #{path: "old.data.mode"};
+    const present = #{exists: mode};
+    const select = #{\`if\`: #[present, #[mode], #[]]};
+    const single = #[mode];
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof select, parameter: save::parameters.id})
+    op branch(mode?: string): void;
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof single, parameter: save::parameters.id}, present)
+    op guard(): void;
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof single, parameter: save::parameters.id, when: {exists: {old: "data.mode"}}})
+    op whenGuard(): void;`);
+  for (const operation of ['branch', 'guard', 'whenGuard']) {
+    const trace = (data: string, child = false) => [
+      'Given snapshot before p = ' + data,
+      'When I call App.' + operation + '() as p',
+      ...(child ? ['And I call App.save(id="manual") as s at p.App.S.save', 'Then s is void'] : []),
+      'Then snapshot after p = ' + data,
+    ].join('\n');
+    assert.equal(run(ir, trace('{"mode":"manual"}', true)).scenario.hits.calls.length, 1);
+    assert.deepEqual(run(ir, trace('{}')).scenario.hits.calls, []);
+  }
+
+  const rule = ir.rules.find(r => r.kind === 'call' && r.owner === 'App.branch')!;
+  const path = (path: string) => ({ path });
+  const exists = (value: unknown) => ({ exists: value });
+  const present = exists(path('old.data.mode'));
+  const mode = path('old.data.mode'), other = path('old.data.other'), argMode = path('arg.mode');
+  const settings = path('old.data.settings'), nested = path('old.data.settings.mode');
+  const fallback = path('old.data.settings.fallback'), typo = path('old.data.settings.typo');
+  const count = path('old.data.count');
+  const choose = (test: unknown, yes: unknown, no: unknown = []) => ({ if: [test, yes, no] });
+  const check = (forEach: unknown, guard?: unknown, code?: string) => {
+    rule.args[2].forEach = forEach;
+    rule.args[3] = guard;
+    const { diagnostics } = analyzeSpec(ir);
+    assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), code ? [[code, rule.id, rule.source]] : []);
+  };
+  check(choose(present, choose(exists(other), [mode, other])));
+  check(choose({ absent: mode }, [], [mode]));
+  check(choose({ not: { absent: mode } }, [mode]));
+  check(choose(exists(settings), [nested]));
+  check(choose(exists(fallback), [fallback, nested]));
+  check([nested], exists(settings));
+  check(choose(exists(count), [count]), undefined, 'call.element');
+  check(choose(present, [], [mode]), undefined, 'call.collection');
+  check(choose({ not: present }, [mode]), undefined, 'call.collection');
+  check(choose(exists(other), [mode]), undefined, 'call.collection');
+  check(choose(exists(argMode), [mode]), undefined, 'call.collection');
+  check(choose(exists(settings), [fallback]), undefined, 'call.collection');
+  check(choose(exists(settings), [typo]), undefined, 'call.collection');
+  check(choose({ or: [present, exists(other)] }, [mode]), undefined, 'call.collection');
+  check([mode], { absent: mode }, 'call.collection');
+  check([mode], exists(other), 'call.collection');
+  check([mode], undefined, 'call.collection');
+});
+
+test('forEach применяет проверку наличия только к выбранной позиции вычисленного массива', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Row { mode?: string; }
+    op save(id: string): void;
+    @call(S.save, save, {forEach: "arg.ids", parameter: save::parameters.id})
+    op run(ids: string[], rows: Row[], first: boolean): void;`);
+  const rule = ir.rules.find(r => r.kind === 'call')!;
+  const path = (path: string) => ({ path });
+  const branch = (field: string, value: unknown) => ({ if: [{ exists: path(field) }, [value], []] });
+  const rows = path('arg.rows');
+  const pair = (condition: unknown) => ({ flatMap: [{ cartesian: [rows, rows] }, 'pair', condition] });
+  const filtered = (condition: unknown) => ({ let: ['xs', { filter: [rows, true] }, condition] });
+  const check = (forEach: unknown, code?: string) => {
+    rule.args[2].forEach = forEach;
+    const { diagnostics } = analyzeSpec(ir);
+    assert.deepEqual(diagnostics.map(d => [d.code, d.rule, d.source]), code ? [[code, rule.id, rule.source]] : []);
+  };
+  check(pair(branch('pair.0.mode', path('pair.0.mode'))));
+  check(pair(branch('pair.1.mode', path('pair.1.mode'))));
+  check(pair(branch('pair.0.mode', path('pair.1.mode'))), 'call.collection');
+  check(filtered(branch('xs.1.mode', path('xs.1.mode'))));
+  check(filtered(branch('xs.0.mode', path('xs.1.mode'))), 'call.collection');
+  check(pair(branch('pair.0.mode', { get: [path('pair.0'), 'mode'] })));
+  const selected = { if: [path('arg.first'), path('pair.0'), path('pair.1')] };
+  check(pair(branch('pair.0.mode', { get: [selected, 'mode'] })), 'call.collection');
+});
+
 test('прямой путь в ветви if требует доказательства в контексте текущего вызова', async t => {
   const ir = await fixture(t, `
     enum S { start, save }

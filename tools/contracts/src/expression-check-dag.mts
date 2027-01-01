@@ -47,7 +47,8 @@ export function inspectionDagNodes() {
 
 export function reusableScalar(info: ExpressionInfo) {
   return !info.path && !info.selector && !info.binding && !info.guards && !info.sources && !info.sourceShape &&
-    !info.choice && !info.test?.binding && !info.test?.variable && !info.element && !info.fields && !info.items &&
+    !info.choice && !info.test?.binding && !info.test?.variable && !info.presencePath && !info.presenceTest &&
+    !info.element && !info.fields && !info.items &&
     (!info.fixed || primitive(info.fixed.value)) && (info.constant === undefined || primitive(info.constant));
 }
 

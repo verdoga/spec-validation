@@ -16,7 +16,7 @@ import {
 } from './expression-check-dag.mjs';
 
 import type {
-  ExpressionInfo, ExpressionOptions, Inspection, PathGuard, ResolvePath, TypeBranches, Visitor,
+  ExpressionInfo, ExpressionOptions, Inspection, PathGuard, PresencePath, PresenceTest, ResolvePath, TypeBranches, Visitor,
 } from './expression-model.mjs';
 import type { Fact } from './expression-types.mjs';
 
@@ -45,12 +45,42 @@ interface Scope {
   event?: string;
   guards?: Guard[];
   facts?: Fact[];
+  presence?: readonly PresencePath[];
   unreachable?: Guard[];
   inactive?: boolean;
 }
 
 type Fixed = NonNullable<ExpressionInfo['fixed']>;
 const known = (info?: ExpressionInfo) => info?.fixed?.certain ? info.fixed.value : undefined;
+
+function presenceTest(op: string, args: unknown[], inputs: ExpressionInfo[]): PresenceTest | undefined {
+  if (op === 'exists' || op === 'absent') {
+    if (!own(args[0], 'path') && !own(args[0], 'old')) return;
+    const { selector, unchecked, presencePath } = inputs[0];
+    if (selector && !unchecked && presencePath) return { op, field: presencePath };
+  }
+  if (op === 'not' || op === 'and' || op === 'or') {
+    const parts = inputs.flatMap(input => input.presenceTest ? [input.presenceTest] : []);
+    if (parts.length) return { op, parts };
+  }
+}
+
+function branchPresence(test: PresenceTest | undefined, yes: boolean) {
+  const paths: PresencePath[] = [];
+  if (!test) return paths;
+  const pending = [{ test, yes }];
+  let left = 2048;
+  while (pending.length && --left >= 0) {
+    const { test, yes } = pending.pop()!;
+    if ('field' in test) {
+      if (yes === (test.op === 'exists')) paths.push(test.field);
+    } else if (test.op === 'not' || yes === (test.op === 'and')) {
+      if (test.parts.length > left - pending.length) break;
+      for (const part of test.parts) pending.push({ test: part, yes: test.op === 'not' ? !yes : yes });
+    }
+  }
+  return paths;
+}
 
 interface Frame {
   id: number;
@@ -140,7 +170,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     const fact = ({ selector, binding, variable, field, value, equal }: Fact) =>
       [selector, objectId(binding), objectId(variable), field, value, equal];
     const key = JSON.stringify([objectId(scope.vars), objectId(scope.functions), objectId(scope.position), scope.event,
-      scope.guards?.map(guard), scope.facts?.map(fact), scope.unreachable?.map(guard), !!scope.inactive]);
+      scope.guards?.map(guard), scope.facts?.map(fact), objectId(scope.presence), scope.unreachable?.map(guard), !!scope.inactive]);
     scopes.set(scope, { observations, key });
     return key;
   }
@@ -308,8 +338,9 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
         const test = scope.facts.findLast(f => f.variable === selected && f.equal);
         if (test) guards = [...guards ?? [], { joined: true, field: test.field, value: test.value }];
       }
-      const projected = selected ? readPath(selected, parts, fail, guards, pathFacts)
-        : readPath(source(value), [], fail, guards, pathFacts);
+      const access = options.resolvePresence ? { selector: value, binding: variable ?? scope.position } : undefined;
+      const projected = selected ? readPath(selected, parts, fail, guards, pathFacts, scope.presence, access)
+        : readPath(source(value), [], fail, guards, pathFacts, scope.presence, access);
       // Факты от предыдущего операнда and уточняют тип, но этот операнд
       // мог вычислиться в unknown. Доказательство берём из самого let.
       let fixed = variable?.fixed;
@@ -342,7 +373,11 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     }
     if (historyOps.has(op)) {
       if (!validPath(value)) return invalid();
-      if (op === 'old' || op === 'new') return readPath(source(op + '.' + value), [], fail, undefined, pathFacts);
+      if (op === 'old' || op === 'new') {
+        const path = op + '.' + value;
+        const access = options.resolvePresence ? { selector: path, binding: scope.position } : undefined;
+        return readPath(source(path), [], fail, undefined, pathFacts, scope.presence, access);
+      }
       for (const side of ['old', 'new']) project(source(side + '.' + value));
       return fresh({ type: 'boolean' });
     }
@@ -429,8 +464,9 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
         do {
           fn.changed = false;
           const guards = same ? nested.guards : nested.guards?.filter(g => g.variable);
+          const presence = same ? nested.presence : nested.presence?.filter(fact => fact.binding);
           type = check(body, path + '.define[0].body', depth + 1,
-            { ...nested, vars, unreachable, inactive, guards, position, event }, false, expanded || repeat, false,
+            { ...nested, vars, unreachable, inactive, guards, presence, position, event }, false, expanded || repeat, false,
             definition, 'body', repeat ? undefined : 0);
         } while (fn.changed && diagnostics.length === before);
         fn.inputs = undefined;
@@ -505,20 +541,21 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       const skipVisit = binding.unreachable || binding.inactive;
       if (skipVisit) suppressed++;
       if (temporalOps.has(op)) {
-        binding = { ...binding, position: {}, event: undefined, guards: binding.guards?.filter(g => g.variable) };
+        binding = { ...binding, position: {}, event: undefined, guards: binding.guards?.filter(g => g.variable),
+          presence: binding.presence?.filter(fact => fact.binding) };
       }
       const suffix = '.' + op + (unary ? '' : '[' + index + ']');
-      // Условие может доказать наличие поля для прямого чтения в ветви if.
-      let present: boolean | undefined;
-      const decidePresence = op === 'if' && i > 0 && !scope.position && !binding.inactive ? options.presentInBranch : undefined;
-      if (decidePresence) {
-        observe();
-        present = Reflect.apply(decidePresence, options, [args[0], i === 1, args[i]]);
+      if (op === 'if' && i > 0 && options.resolvePresence && !binding.inactive) {
+        const facts = branchPresence(inputs[0].presenceTest, i === 1);
+        if (!scope.position && options.additionalPresence) {
+          observe();
+          facts.push(...options.additionalPresence(args[0], i === 1));
+        }
+        if (facts.length) binding = { ...binding, presence: [...binding.presence ?? [], ...facts] };
       }
-      const readPresence = op === 'exists' || op === 'absent' || !!present;
+      const readPresence = op === 'exists' || op === 'absent';
       const implication = op === 'if' || op === 'implies';
       let input = check(args[i], path + suffix, depth + 1, binding, false, expanded, readPresence, x, suffix, index);
-      if (present) input = { ...input, present };
       while (visitor && accumulator && !suppressed && diagnostics.length === before &&
              visitor.advance(accumulator, input)) {
         input = check(args[i], path + suffix, depth + 1, binding, false, true, false, x, suffix);
@@ -557,7 +594,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       observe();
       return array(options.refineFilter(element(inputs[0]), names[0], args[1], wrong));
     }
-    let info = branches ? branchResult(branches, inputs) : result(op, type, inputs, args, wrong);
+    let info = branches ? branchResult(branches, inputs) : result(op, type, inputs, args, wrong, scope.presence);
     const condition = known(inputs[0]);
     if (op === 'if' && typeof condition === 'boolean') {
       info = selectedType(info, inputs[condition ? 1 : 2]);
@@ -578,11 +615,16 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     if (visitor && !suppressed && !diagnostics.length) {
       info = visitor.operation({ op, expr: x, path, args, inputs, info, branches, accumulator, shifted: !!scope.position });
     }
+    if (options.resolvePresence && !scope.inactive) {
+      const test = presenceTest(op, args, inputs);
+      if (test) info = { ...info, presenceTest: test };
+    }
     if (frame && op !== 'at' && op !== 'get' && !inputs.includes(info)) fresh(info);
     const fixed = fixedResult(op, inputs, logical, meter);
     return withFixed(info, fixed);
   }
-  const info = check(expr, '$', 0, { vars: new Map(), functions: new Map() }, false, false, false, undefined, undefined, -1);
+  const scope: Scope = { vars: new Map(), functions: new Map(), presence: options.initialPresence };
+  const info = check(expr, '$', 0, scope, false, false, false, undefined, undefined, -1);
   const { type } = info;
   if (predicate && !diagnostics.length && (info.checked ?? [type]).some(t => !allowed('boolean', t))) {
     diagnostics.push(issue('condition.type', '$', 'Ожидалось логическое условие'));

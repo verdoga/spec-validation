@@ -1,6 +1,6 @@
 import { blocked, own, validPath } from './expression-values.mjs';
 import type {
-  EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, PathGuard, PathMode, ResolvePath, TypeBranches,
+  EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, PathGuard, PathMode, PresencePath, ResolvePath, TypeBranches,
 } from './expression-model.mjs';
 import type { SpecType } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
@@ -18,7 +18,7 @@ export const array = (element: ExpressionInfo | undefined, items?: ExpressionInf
 // от метаданных конкретной фикстуры и её подтипа.
 const families = new Set(['array', 'object', 'number', 'string', 'boolean', 'null']);
 const stringLiteral = /^"(?:[^"\\]|\\.)*"$/;
-const discriminator = (guard: PathGuard) => guard.discriminator === true;
+const branchGuard = (guard: PathGuard) => guard.discriminator || guard.present;
 
 // current — множество вариантов на одной позиции пути. Дополняем его
 // только подтипами из объединённых источников. Сходства полей недостаточно.
@@ -69,6 +69,22 @@ function discriminatorGuards(selector: string, binding: object | undefined, fact
     if (selector !== owner && !selector.startsWith(owner + '.')) continue;
     const tail = selector === owner ? 0 : selector.slice(owner.length + 1).split('.').length;
     guards.push({ tail, field: fact.selector.slice(end + 1), equal: fact.equal, value: fact.value, discriminator: true });
+  }
+  return guards;
+}
+
+function presenceGuards(selector: string, binding: object | undefined, facts: readonly PresencePath[]) {
+  const guards: PathGuard[] = [];
+  const parts = selector.split('.');
+  const related = facts.filter(fact => fact.binding === binding);
+  let prefix = parts[0];
+  // Наличие значения доказывает наличие его родителей. Для соседнего
+  // поля применимо только доказательство на общем префиксе.
+  for (let i = 1; i < parts.length; i++) {
+    prefix += '.' + parts[i];
+    if (related.some(fact => fact.selector === prefix || fact.selector.startsWith(prefix + '.'))) {
+      guards.push({ tail: parts.length - 1 - i, present: true });
+    }
   }
   return guards;
 }
@@ -165,7 +181,8 @@ export function common(types: ExpressionInfo[], limit = { left: 2048 }, depth = 
   if (types.every(x => x === first || first.path && first.path === x.path &&
     first.selector === x.selector && first.outcome === x.outcome && first.event === x.event &&
     first.binding === x.binding && first.inactivePath === x.inactivePath &&
-    (first.guards === x.guards || !first.guards?.some(discriminator) && !x.guards?.some(discriminator)))) return first;
+    first.presencePath?.selector === x.presencePath?.selector && first.presencePath?.binding === x.presencePath?.binding &&
+    (first.guards === x.guards || !first.guards?.some(branchGuard) && !x.guards?.some(branchGuard)))) return first;
   if (types.some(x => x.path || x.sources)) {
     const sources = new Set<ExpressionInfo>();
     for (const x of types) for (const source of x.sources ?? [x]) {
@@ -223,7 +240,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
   // Уточнения относятся к префиксам исходного пути даже после let,
   // вызова функции или добавления неявного индекса элемента.
   function pathGuards(source: ExpressionInfo, tail: number) {
-    let guards = source.guards?.filter(g => g.kinds || discriminator(g)).map(g => ({ ...g, tail: g.tail! + tail }));
+    let guards = source.guards?.filter(g => g.kinds || branchGuard(g)).map(g => ({ ...g, tail: g.tail! + tail }));
     if (source.checked) (guards ??= []).push({ tail, kinds: source.checked });
     return guards;
   }
@@ -234,7 +251,13 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     inactivePath: source.inactivePath, ...(source.unchecked && { unchecked: true }),
   });
   function project(source: ExpressionInfo, parts: string[] = [], fail?: ExpressionFailure,
-      guards?: PathGuard[], facts?: Fact[]): ExpressionInfo {
+      guards?: PathGuard[], facts?: Fact[], presence?: readonly PresencePath[], access?: PresencePath): ExpressionInfo {
+    // Селектор схемы может объединять разные позиции под одним '*'.
+    // Для доказательства наличия сохраняем адрес обращения к значению.
+    if (!access && source.presencePath) {
+      access = { ...source.presencePath, selector: [source.presencePath.selector, ...parts].join('.') };
+    }
+    const atAccess = (info: ExpressionInfo) => access ? { ...info, presencePath: access } : info;
     let current = source;
     for (let i = 0; i < parts.length; i++) {
       if (current.sources) {
@@ -259,7 +282,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
         const projected = sources.map(source => {
           const input = keepInactive(current, source);
           const failure = input.inactivePath && !mode ? () => dynamic : fail;
-          return keepInactive(input, project(input, tail, failure, guards, facts));
+          return keepInactive(input, project(input, tail, failure, guards, facts, presence, access));
         });
         return projectedType(projected);
       }
@@ -276,7 +299,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       }
       current = current.fields?.get(name) ?? (index ? current.items?.[Number(name)] ?? current.element : undefined) ?? dynamic;
     }
-    if (!current.path) return keepInactive(source, current);
+    if (!current.path) return atAccess(keepInactive(source, current));
     const { path, selector = path, outcome, event } = current;
     const inactivePath = !!mode || !!current.inactivePath;
     const binding = current.binding ?? source.binding ?? (source.selector?.includes('.*') ? source : undefined);
@@ -287,7 +310,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     }
     // У ссылки на само значение, в том числе в let и параметре функции,
     // уже есть уточнённый тип. Общая схема пути шире него.
-    if (current.checked) return inactivePath ? { ...current, inactivePath } : current;
+    if (current.checked) return atAccess(inactivePath ? { ...current, inactivePath } : current);
     if (!inactivePath) collectPath?.(path);
     // Ограничения конкретной ветви не должны попадать в общий кеш пути.
     if (current.guards?.length) guards = guards?.length ? [...guards, ...current.guards] : current.guards;
@@ -295,9 +318,13 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       const inferred = discriminatorGuards(selector, binding, facts);
       if (inferred.length) guards = [...guards ?? [], ...inferred];
     }
+    if (access && presence?.length) {
+      const inferred = presenceGuards(access.selector, access.binding, presence);
+      if (inferred.length) guards = [...guards ?? [], ...inferred];
+    }
     if (guards?.length) {
-      return { path, selector, outcome, event, guards, binding, inactivePath,
-        ...read(path, inactivePath, selector, outcome, guards, event) };
+      return atAccess({ path, selector, outcome, event, guards, binding, inactivePath,
+        ...read(path, inactivePath, selector, outcome, guards, event) });
     }
     const byEvent = inactivePath ? inactiveCaches : caches;
     let cache = byEvent.get(event);
@@ -308,7 +335,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       value = { path, selector, outcome, event, inactivePath, ...read(path, inactivePath, selector, outcome, undefined, event) };
       cache.set(key, value);
     }
-    return binding ? { ...value, binding } : value;
+    return atAccess(binding ? { ...value, binding } : value);
   }
 
   const wildcard = (source: ExpressionInfo) => extend(source, '0', 1, '*');
@@ -344,7 +371,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
   }
 
   function result(op: string, type: string, inputs: ExpressionInfo[], args: unknown[],
-      fail: ExpressionFailure): ExpressionInfo {
+      fail: ExpressionFailure, presence?: readonly PresencePath[]): ExpressionInfo {
     const [source, body, last] = inputs;
     if (source.type === 'array' && (numbers.has(op) || matrices.has(op) || op === 'concat')) {
       const expected = matrices.has(op) ? 'array' : op === 'concat' ? 'string' : 'number';
@@ -365,13 +392,15 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       case 'reduce': return common([body, last]);
       case 'at': {
         const index = body.constant;
-        return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? project(source, [String(index)], fail) : project(element(source));
+        return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0
+          ? project(source, [String(index)], fail, undefined, undefined, presence) : project(element(source));
       }
       case 'get': {
         const key = body.constant;
         if (typeof key === 'string' && blocked.has(key)) return fail('Недопустимый ключ ' + key, 'condition.path');
         const fixed = source.closed && typeof key === 'string';
-        return fixed || validPath(key) && !key.includes('.') ? project(source, [key], fail) : recordValue(source);
+        return fixed || validPath(key) && !key.includes('.')
+          ? project(source, [key], fail, undefined, undefined, presence) : recordValue(source);
       }
       case 'map': return array(Array.isArray(args[1]) ? tuple(body.element, body.items) : body);
       case 'filter': case 'sortBy': case 'slice': return array(element(source));

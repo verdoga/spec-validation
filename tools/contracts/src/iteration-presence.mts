@@ -1,20 +1,21 @@
 import { predicate } from './coverage.mjs';
-import { record } from './expression-values.mjs';
+import { record, validPath } from './expression-values.mjs';
 import type { Operation, Rule } from './model.mjs';
+import type { PresencePath } from './expression-model.mjs';
 
 // Только входы и исходный снимок родителя неизменны между условиями
 // шагов и вычислением forEach. Не переносим факты из steps, history и item.
 function path(value: unknown) {
-  if (!record(value)) return;
+  if (!record(value) || Object.keys(value).length !== 1) return;
   const name = typeof value.old === 'string' ? 'old.' + value.old : value.path;
-  if (typeof name === 'string' && /^(?:arg|old\.data)\./.test(name)) return name;
+  if (validPath(name) && /^(?:arg|old\.data)\./.test(name)) return name;
 }
 
 function term(value: unknown) {
-  if (!record(value)) return;
+  if (!record(value) || Object.keys(value).length !== 1) return;
   const not = Object.hasOwn(value, 'not');
   const atom = not ? value.not : value;
-  if (!record(atom)) return;
+  if (!record(atom) || Object.keys(atom).length !== 1) return;
   const field = path(atom.exists ?? atom.absent);
   if (field) return { field, value: Object.hasOwn(atom, 'exists') !== not };
   if (Array.isArray(atom.eq) && atom.eq.length === 2) {
@@ -31,7 +32,7 @@ function conjunction(value: unknown, visit: (part: unknown) => boolean) {
   while (stack.length) {
     const part = stack.pop();
     if (--left < 0) return false;
-    if (record(part) && Array.isArray(part.and)) {
+    if (record(part) && Array.isArray(part.and) && Object.keys(part).length === 1) {
       if (part.and.length > left - stack.length) return false;
       stack.push(...part.and);
     } else if (!visit(part)) return false;
@@ -59,27 +60,38 @@ export function iterationPresence(ops: ReadonlyMap<string, Operation>, rule: Rul
     cache.set(source, result);
     return result;
   }
-  const guards = previous?.owner === rule.owner ? [rule, previous] : [rule];
-  return (test: unknown, yes: boolean, branch: unknown) => {
-    const name = path(branch);
-    if (!name) return false;
-    let checked = false;
-    const proven = conjunction(test, part => {
-      const condition = term(part);
-      if (condition?.field === name && condition.value === yes) {
-        checked = true;
-        return true;
-      }
-      // Истина and требует всех частей. Из лжи and отсутствие поля
-      // исключается лишь тогда, когда остальные части заведомо истинны.
-      if (yes || part === true) return true;
-      if (!condition) return false;
-      return guards.some(source => {
-        const actual = facts(source).get(condition.field);
-        if (typeof condition.value === 'boolean') return actual !== undefined && (actual !== false) === condition.value;
-        return typeof actual === 'string' && (actual === condition.value) !== condition.not;
+  const guards = (previous?.owner === rule.owner ? [rule, previous] : [rule]).map(facts);
+  const initialPresence: PresencePath[] = [];
+  for (const [selector, value] of guards[0]) if (value !== false) initialPresence.push({ selector });
+  return {
+    initialPresence,
+    additionalPresence(test: unknown, yes: boolean): PresencePath[] {
+      if (yes || !record(test) || !Array.isArray(test.and)) return [];
+      const remaining = new Set<string>();
+      const excluded = new Set<string>();
+      // Из лжи and следует наличие поля, когда остальные части заведомо
+      // истинны, а оставшиеся проверки проверяют отсутствие этого поля.
+      const proven = conjunction(test, part => {
+        if (part === true) return true;
+        const condition = term(part);
+        if (!condition) return false;
+        if (guards.some(guard => {
+          const actual = guard.get(condition.field);
+          if (typeof condition.value === 'boolean') return actual !== undefined && (actual !== false) === condition.value;
+          return typeof actual === 'string' && (actual === condition.value) !== condition.not;
+        })) {
+          if (condition.value === false) excluded.add(condition.field);
+          return true;
+        }
+        if (condition.value !== false) return false;
+        remaining.add(condition.field);
+        return remaining.size === 1;
       });
-    });
-    return checked && proven;
+      if (!proven) return [];
+      // Если все части истинны, сохраняем проверку адресов этих полей
+      // по исходной схеме даже в исключённой ветви.
+      const fields = remaining.size ? remaining : excluded;
+      return [...fields].map(selector => ({ selector }));
+    },
   };
 }

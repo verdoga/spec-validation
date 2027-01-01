@@ -13,6 +13,7 @@ export interface PathGuard {
   models?: Set<string>;
   joined?: boolean;
   discriminator?: boolean;
+  present?: true;
 }
 
 export interface TypeBranches {
@@ -29,6 +30,14 @@ export interface EqualityTest {
   field?: string;
   value: string;
 }
+
+export interface PresencePath {
+  selector: string;
+  binding?: object;
+}
+
+export type PresenceTest = { op: 'exists' | 'absent'; field: PresencePath } |
+  { op: 'not' | 'and' | 'or'; parts: PresenceTest[] };
 
 /** Сведения, вычисленные статически для выражения или его подвыражения. */
 export interface ExpressionInfo {
@@ -47,7 +56,6 @@ export interface ExpressionInfo {
   checked?: string[];
   excluded?: string[];
   unchecked?: boolean;
-  present?: boolean;
   noArray?: boolean;
   joined?: boolean;
   closed?: boolean;
@@ -59,6 +67,8 @@ export interface ExpressionInfo {
   sourceShape?: ExpressionInfo;
   branches?: TypeBranches;
   test?: EqualityTest;
+  presencePath?: PresencePath;
+  presenceTest?: PresenceTest;
   choice?: { test: EqualityTest; yes: ExpressionInfo; no: ExpressionInfo };
 }
 
@@ -74,7 +84,8 @@ export interface ExpressionOptions {
   skipPath?: SkipPath;
   resolvePath?: ResolvePath;
   resolvePresence?: ResolvePath;
-  presentInBranch?(test: unknown, yes: boolean, branch: unknown): boolean;
+  initialPresence?: readonly PresencePath[];
+  additionalPresence?(test: unknown, yes: boolean): PresencePath[];
   validState?(name: string): boolean | undefined;
   validEvent?(name: string): boolean;
   validType?(name: string): boolean;
