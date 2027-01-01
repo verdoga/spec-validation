@@ -8,6 +8,7 @@ import type { ComputeLimits, ComputeUsage } from "@spec-validation/contracts/src
 import { diagnosticLines, type ConditionDiagnosticGroup, type ReportDiagnostic } from "@spec-validation/contracts/src/diagnostic-groups.mjs";
 import { formalizationMatrixLines, type OperationFormalization } from "@spec-validation/contracts/src/formalization-matrix.mjs";
 import { diagnosticReferences, type OmissionDiagnostic } from "@spec-validation/contracts/src/validation-omissions.mjs";
+import { progressText, type ValidationProgress } from "@spec-validation/contracts/src/validation-progress.mjs";
 
 /** Данные общей сводки. В кратком отчёте вместо длинных списков приходят счётчики. */
 interface Source {
@@ -82,6 +83,7 @@ export interface ContractReport extends AnalysisPhaseData, Partial<Record<typeof
   summary?: ValidationSummary;
   partialAnalysis?: ValidationSummary["partialAnalysis"];
   computation?: string[];
+  progress?: ValidationProgress;
   limits?: ComputeLimits;
   usage?: ComputeUsage;
   stage?: string;
@@ -296,5 +298,9 @@ function* reportLines(report: ContractReport) {
 }
 
 export function summary(report: ContractReport): string {
-  return [...reportLines(report), ...diagnosticLines(report.diagnostics ?? [], report.conditionGroups)].join("\n");
+  const output = [...reportLines(report), ...diagnosticLines(report.diagnostics ?? [], report.conditionGroups)];
+  if (report.progress && (report.progress.group || report.diagnostics?.some(item => item.code === "FAILURE"))) {
+    output.push(progressText(report.progress));
+  }
+  return output.join("\n");
 }

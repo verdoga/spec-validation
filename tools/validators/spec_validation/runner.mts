@@ -2,6 +2,7 @@
 import type { Result } from "./cli.mjs";
 import type { PlannedCheck } from "./plan.mjs";
 import { runNode, temporaryDirectory, TimedOut } from "./process.mjs";
+import { progressText, ValidationInterrupted } from "@spec-validation/contracts/src/validation-progress.mjs";
 
 type LocalCheck = Exclude<PlannedCheck, ["contracts", unknown]>;
 interface Request {
@@ -13,6 +14,10 @@ interface Request {
 export function failure(id: string, error: unknown): Result {
   if (error instanceof TimedOut) return error.result();
   const message = error instanceof Error ? error.message || error.name : String(error);
+  if (error instanceof ValidationInterrupted) {
+    const {progress} = error;
+    return {id, ok:false, code:"FAILURE", activePhase:progress.phase, progress, message:message + "\n" + progressText(progress)};
+  }
   return { id, ok: false, message };
 }
 

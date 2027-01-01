@@ -12,6 +12,7 @@ import { failure, runIsolated } from "./runner.mjs";
 import { contractSource } from "./runtime.mjs";
 import { skipLines } from "./skips.mjs";
 import { load } from "./suite.mjs";
+import type { ValidationProgress } from "@spec-validation/contracts/src/validation-progress.mjs";
 
 const { comparisonCommand, printComparison }: typeof import("@spec-validation/contracts/src/compare-cli.mjs") =
   await import(contractSource("compare-cli"));
@@ -24,6 +25,7 @@ export interface Result {
   phase?: string;
   timeoutSeconds?: number;
   activePhase?: string;
+  progress?: ValidationProgress;
   inputError?: boolean;
   report?: { graphs?: unknown; [key: string]: unknown };
   /** Смещение начала JSON в файле контрактов. В итоговый результат не входит. */

@@ -7,6 +7,7 @@ import { renderReport } from "./cli-report.mjs";
 import { reportTypes } from "./report-transfer.mjs";
 import { transferBoundaryRecords } from "./boundary-records.mjs";
 import { flushWorkerOutput } from "./start-worker.mjs";
+import type { ValidationProgress } from "./validation-progress.mjs";
 import type { ValidationReport } from "./validation-report.mjs";
 import { validationWorker, type ParentMessage, type WorkerMessage, type WorkerRequest } from "./worker-protocol.mjs";
 
@@ -14,11 +15,12 @@ if (!parentPort) throw new Error("Для проверки нужен родит�
 const port = parentPort;
 const {options, format, sequence}: WorkerRequest = workerData;
 const send = (message: WorkerMessage) => port.postMessage(message);
+let phaseId = 0;
 
 function phase(name?: string, failed = false): WorkerMessage {
   const at = performance.now();
-  const id = Atomics.add(sequence, 0, 1) + 1;
-  return {type:"phase", phase:name, at, id, failed};
+  phaseId = Atomics.add(sequence, 0, 1) + 1;
+  return {type:"phase", phase:name, at, id:phaseId, failed};
 }
 
 // Подписываемся до отправки запроса. Одновременно ожидаем только один ответ.
@@ -34,6 +36,15 @@ async function validate(): Promise<ValidationReport | Error> {
     const hooks = {
       [validationWorker]: true,
       phase: (name: string) => send(phase(name)),
+      progress(snapshot: ValidationProgress) {
+        // При занятом родителе очередь содержит до 16 снимков на запуск.
+        if (!snapshot.group) return;
+        if (Atomics.add(sequence, 1, 1) >= 16) {
+          Atomics.sub(sequence, 1, 1);
+          return;
+        }
+        send({type:"progress", id:phaseId, snapshot});
+      },
       async beforeCommit() {
         if (await request({type:"cacheCommit"}) !== "commit") throw new Error("Нет разрешения на изменение кеша");
       },

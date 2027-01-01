@@ -11,12 +11,14 @@ import { summarizeValidation } from "./validation-summary.mjs";
 import { selectedSections } from "./validation-omissions.mjs";
 import { designFields } from "./quality.mjs";
 import type { ParentMessage, WorkerMessage, WorkerRequest } from "./worker-protocol.mjs";
+import { ValidationInterrupted, type ProgressListener, type ValidationProgress } from "./validation-progress.mjs";
 
 type Limits = Record<string, number>;
 type Progress = (phase: string) => void;
 interface Deadline {
   phase: string;
   expires: number;
+  id: number;
 }
 
 // setTimeout в Node принимает задержку не более 2^31 - 1 миллисекунд.
@@ -73,7 +75,8 @@ export function phaseLimits(options: ValidationOptions): Limits | undefined {
 }
 
 function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds: number,
-    completedPhases: ReadonlySet<string>, {focus, limits}: ReturnType<typeof analysisSettings>): ValidationReport {
+    completedPhases: ReadonlySet<string>, {focus, limits}: ReturnType<typeof analysisSettings>,
+    progress: ValidationProgress | undefined): ValidationReport {
   const {stage, skip, requireFormalization} = validationMode(options);
   const message = "Этап " + stage + ", фаза " + phase + " — превышено время проверки (" + timeoutSeconds + " с)";
   const selected = selectedSections(stage, requireFormalization);
@@ -93,7 +96,7 @@ function timeoutReport(options: ValidationOptions, phase: string, timeoutSeconds
     diagnostics:[{severity:"error", code:"TIMEOUT", stage, phase, timeoutSeconds, message}],
     metrics:{}, entries:[], features:[], scenarios:[],
     coverage:skipped("coverage", true), sensitivity:skipped("sensitivity", true), mutations:skipped("mutations", true),
-    ...(focus && {requestedFocus:focus}), ...(limits && {limits}),
+    ...(focus && {requestedFocus:focus}), ...(limits && {limits}), ...(progress && {progress}),
   };
   for (const key of designFields) if (selected.has(key)) report[key] = skipped(key, key === "minimize");
   if (selected.has("priorities")) report.priorities = skipped("priorities");
@@ -106,16 +109,16 @@ const asError = (error: unknown) => error instanceof Error ? error : new Error(S
 
 /** Один поток на весь запуск. Графы и промежуточные данные остаются в нём. */
 export function runTimed(options: ValidationOptions, limits?: Limits, format?: undefined,
-  progress?: Progress): Promise<ValidationReport>;
+  onPhase?: Progress, progress?: ProgressListener): Promise<ValidationReport>;
 export function runTimed(options: ValidationOptions, limits: Limits | undefined, format: ReportFormat,
-  progress?: Progress): Promise<ValidationReport | RenderedReport>;
+  onPhase?: Progress, progress?: ProgressListener): Promise<ValidationReport | RenderedReport>;
 export function runTimed(input: ValidationOptions, limits: Limits = {}, format?: ReportFormat,
-  progress?: Progress): Promise<ValidationReport | RenderedReport> {
+  onPhase?: Progress, progress?: ProgressListener): Promise<ValidationReport | RenderedReport> {
   const options = copyValidationOptions(input);
   const cache = cacheOptions(options);
   const settings = analysisSettings(options);
   const {prepare} = cache;
-  const sequence = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+  const sequence = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
   const workerOptions: ValidationOptions = {...options, ...cache, limits:settings.limits, timeouts:undefined};
   const workerData: WorkerRequest = {options:workerOptions, format, sequence};
   const worker = startWorker(new URL("./validation-worker.mjs", import.meta.url), workerData);
@@ -124,27 +127,37 @@ export function runTimed(input: ValidationOptions, limits: Limits = {}, format?:
     const remaining = new Map<string, number>();
     const completed = new Set<string>();
     let previous: string | undefined;
+    let previousId: number | undefined, last: ValidationProgress | undefined;
     let active: Deadline | undefined, timer: NodeJS.Timeout | undefined;
+    let expired: Deadline | undefined;
     let result: ValidationReport | RenderedReport | undefined, failure: Error | undefined;
     let temporary: TemporaryFile | undefined, writing = false;
     function fail(error: unknown) {
       failure ??= asError(error);
       void worker.terminate();
     }
-    function expire(phase: string) {
-      result = timeoutReport(workerOptions, phase, limits[phase], completed, settings);
+    function expire(deadline: Deadline) {
+      expired = deadline;
       void worker.terminate();
     }
     function watch(id: number) {
       // Успешно законченная фаза может уже стоять в очереди сообщений,
       // пока главный поток занят. Её длительность проверим по меткам worker.
-      if (!active || result || failure || Atomics.load(sequence, 0) !== id) return;
+      if (!active || expired || result || failure || Atomics.load(sequence, 0) !== id) return;
       const delay = active.expires - performance.now();
-      if (delay <= 0) expire(active.phase);
+      if (delay <= 0) expire(active);
       else timer = setTimeout(watch, Math.ceil(delay), id);
     }
     function receive(message: WorkerMessage) {
-      if (result || failure) return;
+      if (message.type === "progress") {
+        Atomics.sub(sequence, 1, 1);
+        if (!result && !failure && message.id === (expired?.id ?? previousId)) {
+          last = message.snapshot;
+          progress?.(last);
+        }
+        return;
+      }
+      if (expired || result || failure) return;
       if (message.type === "cacheTemporary" && prepare && !temporary) {
         // В одном процессе дескриптор доступен обоим потокам. Если рабочий
         // поток остановится даже до ответа, имя и inode уже у родителя.
@@ -153,7 +166,7 @@ export function runTimed(input: ValidationOptions, limits: Limits = {}, format?:
       } else if (message.type === "cacheCommit") {
         // Родитель мог ещё обрабатывать просроченную компиляцию. Проверяем
         // сроки до необратимого link/unlink, после решения таймер отключён.
-        if (active && performance.now() >= active.expires) return expire(active.phase);
+        if (active && performance.now() >= active.expires) return expire(active);
         clearTimeout(timer);
         active = undefined;
         reply("commit");
@@ -161,15 +174,20 @@ export function runTimed(input: ValidationOptions, limits: Limits = {}, format?:
         clearTimeout(timer);
         const {phase, at, id} = message;
         if (active) {
-          if (at >= active.expires) return expire(active.phase);
+          if (at >= active.expires) return expire(active);
           // Проверка исходников и запись кеша расходуют один общий лимит.
           remaining.set(active.phase, active.expires - at);
         }
         if (previous && !message.failed) completed.add(previous);
         previous = phase;
-        if (!message.failed && (phase || format)) progress?.(phase ?? "report");
+        previousId = id;
+        if (!message.failed) {
+          last = {phase:phase ?? "report"};
+          if (phase || format) onPhase?.(last.phase);
+          progress?.(last);
+        }
         active = phase && limits[phase]
-          ? {phase, expires:at + (remaining.get(phase) ?? limits[phase] * 1000)}
+          ? {phase, id, expires:at + (remaining.get(phase) ?? limits[phase] * 1000)}
           : undefined;
         if (active) watch(id);
         if (!phase) {
@@ -207,6 +225,10 @@ export function runTimed(input: ValidationOptions, limits: Limits = {}, format?:
     worker.on("exit", async code => {
       if (format) process.stdout.off("error", fail);
       clearTimeout(timer);
+      if (expired) {
+        const {phase} = expired;
+        result = timeoutReport(workerOptions, phase, limits[phase], completed, settings, last);
+      }
       // terminate() прерывает и finally внутри потока. После остановки
       // удаляем только удостоверенный временный файл незавершённой записи.
       if (temporary) {
@@ -216,7 +238,8 @@ export function runTimed(input: ValidationOptions, limits: Limits = {}, format?:
         } catch (error) { failure ??= asError(error); }
       }
       if (result) return resolve(result);
-      const error = failure ?? new Error("Поток проверки завершился без отчёта, код " + code);
+      let error = failure ?? new Error("Поток проверки завершился без отчёта, код " + code);
+      if (last && !(error instanceof InputError)) error = new ValidationInterrupted(error, last);
       if (writing) Object.assign(error, {writing:true});
       reject(error);
     });

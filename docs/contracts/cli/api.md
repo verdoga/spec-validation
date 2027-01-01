@@ -51,6 +51,22 @@ console.log(data.order, data.size);
 автоматически продолжаются в [доступной области](partial-analysis.md).
 Смотрите `partialAnalysis` и `summary.verification.checks`, даже если `ok` равен `false`.
 
+При `TIMEOUT` последнее наблюдение доступно в `report.progress`. При аварии
+после запуска `runValidation` отклоняет обещание с `ValidationInterrupted`,
+если известна хотя бы фаза. `error.progress` содержит ту же структуру,
+а `error.cause` сохраняет исходную ошибку, полученную вызывающим потоком.
+Второй аргумент `runValidation` может принимать функцию `progress` для
+получения [отметок](timeouts.md#как-читать-результат) во время работы.
+
+```ts
+const report = await runValidation({ root, stage: "boundaries", timeouts: { boundaries: 30 } }, {
+  progress: ({ phase, operation, completed, total }) => {
+    if (operation !== undefined) console.error(phase, operation, completed, total);
+  }
+});
+if (report.progress) console.error(report.progress);
+```
+
 ## Селекторы и лимиты
 
 В `runValidation` допустимы те же [сочетания селекторов](focus.md#совместимые-параметры),

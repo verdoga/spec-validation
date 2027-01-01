@@ -16,6 +16,7 @@ import type { Constraints, Diagnostic, Operation, Rule, SourceLocation, Spec, Sp
 import type { Scenario, Trace } from './scenario-model.mjs';
 import { stringDomain } from './string-domain.mjs';
 import { adjacentInteger, compareNumbers, isNumeric, numberKey, parseInteger, type Numeric } from './exact.mjs';
+import { progressGroup } from './validation-progress.mjs';
 
 interface Call { scenario: string; call: Trace }
 interface Evidence { scenario: string; alias: string; source?: SourceLocation }
@@ -421,6 +422,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   supportOperations?: readonly Operation[];
   replaySpec?: Spec;
 } = {}): BoundaryReport {
+  progressGroup('подготовка границ')?.(0);
   const {strong = false, supportOperations = [], replaySpec} = options;
   const pointRecords = new BoundaryRecords<BoundaryPoint>(true), unsupportedRecords = new BoundaryRecords<Unsupported>();
   const diagnostics: Diagnostic[] = [];
@@ -440,7 +442,10 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   for (const op of ir.operations) operations.set(op.id, op);
   const simulator = accepted.length ? createSimulator(replaySpec ?? ir) : undefined;
   const index = (replaySpec ? undefined : simulator?.index) ?? typeIndex(ir), { types } = index;
+  const scenariosProgress = progressGroup('повтор сценариев для границ', 'сценариев', accepted.length);
+  let scenariosProcessed = 0;
   for (const scenario of accepted) {
+    scenariosProgress?.(scenariosProcessed++);
     for (const call of simulator!.calls(scenario, diagnostics)) {
       const row = { scenario: scenario.id, call };
       const group = byOperation.get(call.operation);
@@ -458,7 +463,10 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
     unsupportedRecords.push({ ...row, reason: issues[0].code });
     for (const issue of issues) diagnostics.push({ ...row, ...issue });
   }
+  const rulesProgress = progressGroup('индексация правил для границ', 'правил', ir.rules.length);
+  let rulesProcessed = 0;
   for (const rule of ir.rules) {
+    rulesProgress?.(rulesProcessed++, operations.has(rule.owner) ? rule.owner : undefined, rule.subject?.name, rule.id);
     if (!operations.has(rule.owner)) {
       const condition = predicate(rule);
       if (condition !== undefined && !checked(rule, inspect(condition, undefined, true))) continue;
@@ -530,6 +538,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   }
   const structuralSource = (node: string): SourceLocation | undefined => ir.structural?.hasNode(node)
     ? ir.structural.getNodeAttribute(node, 'source') : undefined;
+  progressGroup('планирование вложенных полей')?.(0);
   const fields = boundaryFields(types, ir.operations, { constrained, prepare, narrow, source: structuralSource, index, strong });
   const candidates = new WeakMap<Threshold, Candidate[]>();
   const fieldChecks = new WeakMap<PreparedField, ReturnType<typeof checkField>>();
@@ -557,10 +566,17 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
     }
     return result;
   }
+  const operationsProgress = progressGroup('проверка границ', 'операций', ir.operations.length);
+  let operationsProcessed = 0;
   for (const op of ir.operations) {
+    let items = 0;
+    operationsProgress?.(operationsProcessed, op.id, undefined, undefined, items);
     const local = rules.get(op.id) ?? [], calls = byOperation.get(op.id) ?? [];
     const analyze = local.length ? boundaryExpressions(op, rules, operations, index, field => shape(types, field)) : undefined;
-    const { entries, unreachable, groupReachability } = conditions(local, (rule, condition) => analyze && checked(rule, analyze(condition)));
+    const { entries, unreachable, groupReachability } = conditions(local, (rule, condition) => {
+      operationsProgress?.(operationsProcessed, op.id, undefined, rule.id, items);
+      return analyze && checked(rule, analyze(condition));
+    });
     function add(path: string, shape: ComparisonShape | undefined, condition: { id: string; source?: SourceLocation },
         comparison: Probe, deferred?: { points: BoundaryPoint[]; targets: ReachabilityTarget[] }) {
       const { operator, threshold, measure } = comparison;
@@ -616,6 +632,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
       }
     }
     fields.visit(op, (info, path, node, select) => {
+      operationsProgress?.(operationsProcessed, op.id, path, undefined, items++);
       const { field, domain, thresholds } = info;
       const observed = observations(calls, info.measure, select);
       const source = (schema?: Field | SpecType) => schema?.source ?? structuralSource(node) ?? op.source;
@@ -639,11 +656,12 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
         unsupportedRecords.push({ operation: op.id, path, type: field.type, source: source(info.chain.find(constrained)),
           measure: info.measure, operator: checks?.finite === 'type-limit' ? 'type' : 'pattern', reason });
       }
-    }, calls.length > 0);
+    }, calls.length > 0, operationsProgress && (path => operationsProgress(operationsProcessed, op.id, path, undefined, items)));
     for (const entry of entries) {
       const deferred = conditionDag(entry.condition) ? { points: [] as BoundaryPoint[], targets: [] as ReachabilityTarget[] }
         : undefined;
       for (const comparison of entry.comparisons) {
+        operationsProgress?.(operationsProcessed, op.id, comparison.path, entry.rule.id, items++);
         add(comparison.path, comparisonShape(comparison, index, rules), entry.rule, { ...comparison, entry }, deferred);
       }
       if (deferred) {
@@ -656,7 +674,9 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
         }
       }
     }
+    operationsProcessed++;
   }
+  progressGroup('сведение границ', 'операций', ir.operations.length)?.(operationsProcessed);
   const points = pointRecords.finish(), unsupported = unsupportedRecords.finish();
   const missing = missingBoundaries(points, total - covered);
   const percent = accepted.length && total ? 100 * covered / total : null;

@@ -40,6 +40,8 @@ interface Options {
   env?: NodeJS.ProcessEnv;
   input?: string;
   stdout?: number;
+  /** Возвращает true для служебной строки, которую не нужно хранить. */
+  stderrLine?: (line: string) => boolean;
   request?: object;
 }
 
@@ -47,6 +49,7 @@ interface Output {
   code: number;
   stdout: string;
   stderr: string;
+  signal?: NodeJS.Signals;
   reply?: unknown;
 }
 
@@ -69,7 +72,7 @@ function terminate(child: ChildProcess): void {
 /** stdout идёт в строку или сразу в файловый дескриптор. IPC отделён от вывода компилятора. */
 export async function runNode(args: readonly string[], options: Options): Promise<Output> {
   const start = performance.now();
-  const { phase, input, request } = options;
+  const { phase, input, request, stderrLine } = options;
   const child = spawn(process.execPath, args, {
     detached: groups, windowsHide: true, env: { ...process.env, ...options.env },
     stdio: [input === undefined ? "ignore" : "pipe", options.stdout ?? (request ? "ignore" : "pipe"),
@@ -78,7 +81,8 @@ export async function runNode(args: readonly string[], options: Options): Promis
   });
   const stop = () => terminate(child);
   process.prependOnceListener("exit", stop);
-  let stdout = "", stderr = "", reply: unknown;
+  let stdout = "", stderr = "", reply: unknown, pending = "";
+  let longLine = false;
   let failure: Error | undefined;
   let seconds = options.timeout;
   let end = seconds ? start + seconds * 1000 : Infinity;
@@ -91,13 +95,31 @@ export async function runNode(args: readonly string[], options: Options): Promis
     else timer = setTimeout(schedule, Math.min(2_147_483_647, Math.ceil(remaining)));
   }
 
+  function readStderr(chunk: string) {
+    if (!stderrLine) { stderr += chunk; return; }
+    let start = 0;
+    for (let end = chunk.indexOf("\n"); end !== -1; end = chunk.indexOf("\n", start)) {
+      const line = pending + chunk.slice(start, end);
+      if (longLine || !stderrLine(line.replace(/\r$/, ""))) stderr += line + "\n";
+      pending = "";
+      longLine = false;
+      start = end + 1;
+    }
+    pending += chunk.slice(start);
+    if (pending.length > 4096) {
+      stderr += pending;
+      pending = "";
+      longLine = true;
+    }
+  }
+
   try {
-    const closed = new Promise<number>((resolve) => {
+    const closed = new Promise<{code: number; signal: NodeJS.Signals | null}>((resolve) => {
       child.on("error", error => { failure = error; });
-      child.once("close", code => resolve(code ?? 1));
+      child.once("close", (code, signal) => resolve({code:code ?? 1, signal}));
     });
     child.stdout?.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-    child.stderr?.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", readStderr);
     if (seconds) schedule();
     if (child.stdin) {
       child.stdin.on("error", error => { failure ??= error; });
@@ -122,10 +144,12 @@ export async function runNode(args: readonly string[], options: Options): Promis
         throw error;
       }
     }
-    const code = await closed;
+    const {code, signal} = await closed;
+    // Без конца строки служебная запись могла оборваться посередине JSON.
+    stderr += pending;
     if (seconds && performance.now() >= end) throw new TimedOut(phase, seconds, stderr);
     if (failure) throw failure;
-    return { code, stdout, stderr, reply };
+    return { code, stdout, stderr, reply, ...(signal && {signal}) };
   } finally {
     clearTimeout(timer);
     process.off("exit", stop);

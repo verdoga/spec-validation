@@ -23,6 +23,7 @@ import { skipNames, type SkipName, type SkipPlan } from "./skip-plan.mjs";
 import type { Scenario, ScenarioGraph } from "./scenario-model.mjs";
 import type { SystemReport } from "./system-state.mjs";
 import type { ValidationSummary } from "./validation-summary.mjs";
+import type { ValidationProgress } from "./validation-progress.mjs";
 
 export type ReportFormat = "text" | "json";
 /** Рабочий поток сам вывел отчёт. Повторно передавать его целиком не нужно. */
@@ -55,6 +56,7 @@ export interface PartialAnalysisSection extends PartialAnalysisReport {
   blockedImpactTargets?: {id: string; cause: number}[];
 }
 export interface ValidationReport extends Partial<Omit<ExplorationReport, "diagnostics">> {
+  progress?: ValidationProgress;
   ok: boolean;
   summary?: ValidationSummary;
   stage: string;

@@ -598,6 +598,38 @@ test("После остановки записи по времени общий 
   assert.deepEqual(readdirSync(temp), []);
 });
 
+test("При аварии процесса общий CLI сохраняет последнюю целую отметку и продолжает проверки", async t => {
+  const root = directory(t);
+  const temp = directory(t);
+  const src = join(root, "tools/contracts/src");
+  const progress = {phase:"boundaries", group:"проверка границ", operation:"Library.reserve",
+    path:"arg.items[]", unit:"операций", completed:2, total:7, items:40};
+  mkdirSync(src, {recursive:true});
+  writeFileSync(join(root, "page.md"), "[текст](page.md)");
+  writeFileSync(join(src, "cli.mjs"), `
+    import { writeSync } from "node:fs";
+    writeSync(2, ${JSON.stringify(`SPEC_VALIDATION_CHECKPOINT=${JSON.stringify(progress)}\n`)});
+    writeSync(2, ${JSON.stringify('SPEC_VALIDATION_CHECKPOINT={"phase":\n')} );
+    writeSync(2, ${JSON.stringify('FATAL ERROR: JavaScript heap out of memory\n')} );
+    writeSync(1, ${JSON.stringify('{"summary":{"ok":true}}\n{"ok":')} );
+    process.exit(9);
+  `);
+  const env = {SPEC_VALIDATION_HOME:root, TMPDIR:temp, TEMP:temp, TMP:temp};
+  const args = [cli, "--root", root, "--check", "contracts", "--check", "links", "--format", "json"];
+  const output = await runNode(args, {phase:"cli", env});
+  assert.equal(output.code, 1, output.stderr);
+  const {results:[failure, links]} = JSON.parse(output.stdout);
+  assert.equal(failure.code, "FAILURE");
+  assert.equal(failure.activePhase, "boundaries");
+  assert.deepEqual(failure.progress, progress);
+  assert.match(failure.message, /heap out of memory/);
+  assert.match(failure.message, /Library\.reserve.*операций 2\/7/);
+  assert.doesNotMatch(failure.message, /SPEC_VALIDATION_CHECKPOINT/);
+  assert.ok(!("report" in failure));
+  assert.equal(links.ok, true);
+  assert.deepEqual(readdirSync(temp), []);
+});
+
 test("Таймаут фазы strong виден в JSON и текстовом выводе, проверка ссылок продолжается", async t => {
   const root = directory(t);
   writeFileSync(join(root, "doc.md"), "# Пример\n[здесь](#пример)");
@@ -618,6 +650,8 @@ test("Таймаут фазы strong виден в JSON и текстовом в
     assert.equal(item.timeoutSeconds, 1);
   }
   assert.equal(failure.message, failure.report.diagnostics[0].message);
+  assert.deepEqual(failure.progress, {phase:"compile"});
+  assert.deepEqual(failure.report.progress, {phase:"compile"});
   assert.ok(links.ok);
   const text = await runNode(args, { phase: "cli" });
   assert.equal(text.code, 1);

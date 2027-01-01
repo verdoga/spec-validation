@@ -23,6 +23,7 @@ import { acceptsOutcome } from './call-outcomes.mjs';
 import { planFocus, type AnalysisFocus, type FocusReport } from './analysis-focus.mjs';
 import { ruleSignatures } from './analysis-signatures.mjs';
 import { currentLimits, measureComputation, withRule, type ComputeLimits, type ComputeUsage } from './compute-limits.mjs';
+import { progressGroup } from './validation-progress.mjs';
 
 import type { ExpressionOptions, SkipPath } from './expression-model.mjs';
 import type { Constraints, Diagnostic, Operation, ReportRule, Rule, Spec, SpecType,
@@ -226,6 +227,8 @@ function stateConflicts(annotations: ReadonlyMap<string, Rule[]>) {
 }
 
 export function analyzeSpec(ir: Spec, input?: AnalysisFocus): Analysis {
+  if (input) progressGroup('отбор зависимостей')?.(0, ir.operations.find(op => op.id === input.operation)?.id,
+    input.state, input.rule);
   const focus = input === undefined ? undefined : planFocus(ir, input);
   const limits = currentLimits();
   const { value, usage } = measureComputation(() => {
@@ -244,6 +247,7 @@ export function analyzeSpec(ir: Spec, input?: AnalysisFocus): Analysis {
 }
 
 function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): Analysis {
+  progressGroup('подготовка статического анализа')?.(0);
   const rulesToCheck = focus?.rules ?? ir.rules;
   const ruleSignature = ruleSignatures();
   const behavior = contractGraph(), data = contractGraph();
@@ -308,7 +312,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   // Одно свидетельство на циклическую компоненту за фазу. Последнее
   // добавленное внутри неё ребро уже имеет обратный путь по остальным.
   const checkOrder = () => {
+    const progress = progressGroup('порядок вызовов', 'операций', pendingOrder.size);
+    let completed = 0;
     for (const [owner, added] of pendingOrder) {
+      progress?.(completed++, ops.has(owner) ? owner : undefined);
       const membership = new Map<string, number>(), witnesses = new Map<number, OrderEdge>();
       const graph = precedences.get(owner)!, parts = strongComponents(graph);
       for (const [i, part] of parts.entries()) {
@@ -328,7 +335,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     pendingOrder.clear();
   };
 
+  const operationsProgress = progressGroup('регистрация операций', 'операций', ir.operations.length);
+  let operationsProcessed = 0;
   for (const op of ir.operations) {
+    operationsProgress?.(operationsProcessed++, op.id);
     if (focus && !focus.operations.has(op.id)) continue;
     put(behavior, op.id, 'Operation', { source: op.source });
     put(data, op.id, 'Operation', { source: op.source });
@@ -345,7 +355,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     }
   }
 
+  const declarationsProgress = progressGroup('регистрация правил', 'правил', rulesToCheck.length);
+  let declarationsProcessed = 0;
   for (const r of rulesToCheck) {
+    declarationsProgress?.(declarationsProcessed++, ops.has(r.owner) ? r.owner : undefined, undefined, r.id);
     const { owner, kind, args } = r, [a, b, c] = args;
     list(rulesByOwner, owner, r);
     if (kind === 'acquires' || kind === 'releases') resources[kind].add(a);
@@ -547,7 +560,11 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   const annotationProtocols = new Map<Rule, Set<string>>();
   const contradictsState = stateConflicts(validAnnotations);
   const impossible = new Set<string>();
+  const annotationsProgress = progressGroup('условия и инварианты владельцев', 'групп', rulesByOwner.size);
+  let annotationsProcessed = 0;
   for (const [owner, rules] of rulesByOwner) {
+    const operation = ops.has(owner) ? owner : undefined;
+    annotationsProgress?.(annotationsProcessed, operation, undefined, rules[0]?.id);
     const snapshot = snapshots.get(owner);
     checkSequences(rules, {
       index, ops, lookup: name => calls.get(key(owner, name)), snapshot, report,
@@ -582,6 +599,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     const checked: { rule: Rule; expr: unknown }[] = [];
     const subjectInvariants = new Map<string, typeof checked>();
     for (const rule of declared) {
+      annotationsProgress?.(annotationsProcessed, operation, rule.subject?.name, rule.id);
       const expr = predicate(rule);
       if (expr === undefined || missingOwners.has(rule)) continue;
       const { valid, contradictory } = inspectPredicate(rule, expr);
@@ -620,8 +638,12 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
         for (const { rule } of post) list(contradictoryAnnotations, owner, rule);
       }
     }
+    annotationsProcessed++;
   }
+  const rulesProgress = progressGroup('условия и связи правил', 'правил', rulesToCheck.length);
+  let rulesProcessed = 0;
   for (const r of rulesToCheck) {
+    rulesProgress?.(rulesProcessed++, ops.has(r.owner) ? r.owner : undefined, r.subject?.name, r.id);
     const { owner, kind, args } = r, [a, b, c, d] = args;
     if (kind === 'protocol' || kind === 'snapshot' || kind === 'recoveryPlan') continue;
     if (kind === 'outcome') {
@@ -853,7 +875,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
 
   checkOrder();
   // После регистрации всех шагов и порядка проверяем происхождение и направление данных.
+  const flowProgress = progressGroup('проверка происхождения данных', 'правил просмотрено', rulesToCheck.length);
+  let flowProcessed = 0;
   for (const r of rulesToCheck) {
+    flowProgress?.(flowProcessed++, ops.has(r.owner) ? r.owner : undefined, undefined, r.id);
     const { owner, kind, args } = r;
     if (kind !== 'flow' && kind !== 'derive') continue;
     const [from, result, to, target] = args;
@@ -915,7 +940,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   }
 
   checkOrder();
+  const precedenceProgress = progressGroup('проверка последовательностей', 'групп', rulesByOwner.size);
+  let precedenceProcessed = 0;
   for (const [owner, rules] of rulesByOwner) {
+    precedenceProgress?.(precedenceProcessed++, ops.has(owner) ? owner : undefined, undefined, rules[0]?.id);
     const order = precedences.get(owner);
     const precedes: OrderQuery = orderQueries.get(owner) ?? ((a, b) => a === b && !!order?.hasNode(a));
     for (const r of rules) {
@@ -941,6 +969,7 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     }
   }
   const transitionOutcomes: TransitionOutcome[] = [];
+  progressGroup('подготовка групп переходов')?.(0);
   const outcomeGroups = new Map<string, { owner: string; state: string; anchor: Rule; applicable: boolean }>();
   for (const rule of focus?.outcomeFacts ?? []) list(outcomeDeclarations, key(rule.owner, rule.args[0]), rule);
   function addOutcomeGroup(owner: string, state: string, anchor: Rule, applicable: boolean) {
@@ -987,8 +1016,11 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
   const groupCounts = new Map<string, number>();
   const relevantAnnotations = new Map<string, Map<string, Rule[]>>();
   for (const { owner } of outcomeGroups.values()) groupCounts.set(owner, (groupCounts.get(owner) ?? 0) + 1);
+  const outcomeProgress = progressGroup('исходы и охраны переходов', 'групп', outcomeGroups.size);
+  let outcomesProcessed = 0;
   for (const [group, { owner, state, anchor, applicable }] of outcomeGroups) {
     const operation = ops.get(owner);
+    outcomeProgress?.(outcomesProcessed++, operation?.id, state, anchor.id);
     if (!operation) continue;
     const name = parent(state), rules = transitions.get(group) ?? [];
     if (!relevantAnnotations.has(owner)) relevantAnnotations.set(owner, new Map());
@@ -1015,7 +1047,10 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     checkTransitionGroup(rules.filter(rule => !rejected.has(rule) && (outcome === undefined || rule.args[2] === outcome)),
       report, operation, types, required, snapshot(state), mismatch, invariants);
   }
+  const protocolProgress = progressGroup('метрики протоколов', 'протоколов просмотрено', protocols.size);
+  let protocolsProcessed = 0;
   for (const [name, { rule, graph, terminal }] of protocols) {
+    protocolProgress?.(protocolsProcessed++, undefined, name, rule.id);
     if (focus && focus.topology !== name) continue;
     const visited = reachable(graph, [rule.args[0]], 'out', 'skip');
     const unreachable: string[] = [], deadEnds: string[] = [];
@@ -1030,11 +1065,13 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     }
     protocolMetrics.set(name, { ...graphMetrics(graph), unreachable, deadEnds });
   }
+  progressGroup('планы восстановления')?.(0);
   const recoveryRules = rulesToCheck.filter(rule => rule.kind === 'recoveryPlan');
   const recoveryPlans = recoveryRules.length ? checkRecoveryPlans(recoveryRules, {
     index, ops, snapshots, behavior, report, call: (owner, site) => calls.get(key(owner, site)),
     invalid: new Set(diagnostics.filter(d => d.severity === 'error').map(d => d.rule)),
   }) : undefined;
+  progressGroup('метрики графов')?.(0);
   const metrics = {
     structural: !focus && ir.structural ? graphMetrics(ir.structural) : null,
     data: graphMetrics(data), behavior: graphMetrics(behavior), protocols: Object.fromEntries(protocolMetrics),

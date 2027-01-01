@@ -1,6 +1,8 @@
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { progressPrefix, progressText, ValidationInterrupted, type ValidationProgress }
+  from "@spec-validation/contracts/src/validation-progress.mjs";
 import type { Result } from "../cli.mjs";
 import type { ContractOptions, Format, Timeouts } from "../plan.mjs";
 import { runNode, TimedOut } from "../process.mjs";
@@ -19,18 +21,48 @@ export async function listStages(format: Format, vocabulary = false): Promise<nu
   return result.code;
 }
 
-function progress(stderr: string) {
+function isPhase(value: unknown): value is string {
+  return typeof value === "string" && (value === "report" || isContractPhase(value));
+}
+
+function checkpoint(value: unknown): value is ValidationProgress {
+  if (!value || typeof value !== "object" || !("phase" in value) || !isPhase(value.phase)) return false;
+  const data = value as Record<string, unknown>;
+  return ["group", "operation", "path", "rule", "unit"].every(key =>
+    data[key] === undefined || typeof data[key] === "string" && data[key].length <= 160) &&
+    ["completed", "total", "limit", "items"].every(key =>
+      data[key] === undefined || typeof data[key] === "number" && Number.isSafeInteger(data[key]) && data[key] >= 0);
+}
+
+function progress() {
   const prefix = "SPEC_VALIDATION_PHASE=";
   let active: string | undefined;
-  const errors = [];
-  for (const line of stderr.split(/\r?\n/)) {
-    if (!line.startsWith(prefix)) errors.push(line);
-    else {
-      const phase = line.slice(prefix.length);
-      if (phase === "report" || isContractPhase(phase)) active = phase;
+  let latest: ValidationProgress | undefined;
+  function line(text: string): boolean {
+    if (text.startsWith(progressPrefix)) {
+      if (text.length <= 4096) {
+        try {
+          const snapshot: unknown = JSON.parse(text.slice(progressPrefix.length));
+          if (checkpoint(snapshot)) {
+            active = snapshot.phase;
+            latest = snapshot;
+          }
+        } catch { /* Оборванная строка не заменяет последнюю целую отметку. */ }
+      }
+      return true;
     }
+    if (text.startsWith(prefix)) {
+      const phase = text.slice(prefix.length);
+      if (isPhase(phase)) {
+        active = phase;
+        if (latest?.phase !== phase) latest = undefined;
+      }
+      return true;
+    }
+    return false;
   }
-  return { active, errors: errors.join("\n").trim() };
+  const rest = (stderr: string) => stderr.split(/\r?\n/).filter(text => !line(text)).join("\n").trim();
+  return {line, rest, get active() { return active; }, get latest() { return latest; }};
 }
 
 function contractCommand(root: string, options: ContractOptions, limits: Timeouts) {
@@ -93,9 +125,10 @@ function isReport(value: unknown): value is ContractReport {
     (!("diagnostics" in value) || Array.isArray(value.diagnostics));
 }
 
-function readResult(output: Awaited<ReturnType<typeof runNode>>, fd?: number, overrides?: string[], text = false): Result {
-  const { code, stdout, stderr } = output;
-  const { errors } = progress(stderr);
+function readResult(output: Awaited<ReturnType<typeof runNode>>, errors: string, fd?: number,
+                    overrides?: string[], text = false): Result {
+  const { code, stdout, signal } = output;
+  if (signal) throw new Error(`Процесс контрактов завершён сигналом ${signal}` + (errors ? "\n" + errors : ""));
   const { line, offset } = fd === undefined ? { line: stdout, offset: 0 } : readHeader(fd);
   if (!line.trim()) throw new Error(errors || `Node.js завершился с кодом ${code}`);
   const incomplete = errors || "Не получен полный отчёт контрактов";
@@ -113,7 +146,13 @@ function readResult(output: Awaited<ReturnType<typeof runNode>>, fd?: number, ov
     reportOffset = offset;
   }
   if (!isReport(report) || (reportOffset !== undefined && code !== (report.ok ? 0 : 1))) throw new Error(incomplete);
+  if (report.progress !== undefined && !checkpoint(report.progress)) throw new Error(incomplete);
   if (overrides?.length) report.overrides = overrides;
+  const failure = reportOffset === undefined && report.diagnostics?.find(item => item.code === "FAILURE");
+  if (failure) {
+    return {id:"contracts", ok:false, code:failure.code, message:summary(report),
+      ...(report.progress && {progress:report.progress, activePhase:report.progress.phase})};
+  }
   const result: Result = {
     id: "contracts", ok: report.ok && code === 0, message: summary(report),
     ...(reportOffset === undefined ? { report } : { reportOffset }),
@@ -123,7 +162,8 @@ function readResult(output: Awaited<ReturnType<typeof runNode>>, fd?: number, ov
     result.code = timeout.code;
     result.phase = timeout.phase;
     result.timeoutSeconds = timeout.timeoutSeconds;
-    if (!text) result.message = timeout.message;
+    if (report.progress) result.progress = report.progress;
+    if (!text) result.message = timeout.message + (report.progress?.group ? "\n" + progressText(report.progress) : "");
   }
   if (code === 2) result.inputError = true;
   return result;
@@ -139,28 +179,32 @@ export async function check(root: string, options: ContractOptions, text = false
   const { args, timeout } = contractCommand(root, options, limits);
   const bridge = text || reportPath !== undefined
     ? JSON.stringify({ format: text ? "text" : "json", overrides: options.overrides }) : undefined;
-  const env = { SPEC_VALIDATION_PHASE_PROGRESS: "1", SPEC_VALIDATION_BRIDGE: bridge };
+  const env = { SPEC_VALIDATION_PHASE_PROGRESS: "1", SPEC_VALIDATION_CHECKPOINTS: "1", SPEC_VALIDATION_BRIDGE: bridge };
+  const observed = progress();
   let fd: number | undefined;
   try {
     if (reportPath !== undefined) fd = openSync(reportPath, "wx+", 0o600);
-    const output = await run(args, { phase: "contracts", timeout, stdout: fd, env });
-    const result = readResult(output, fd, options.overrides, text);
+    const output = await run(args, { phase: "contracts", timeout, stdout: fd, env, stderrLine:observed.line });
+    const result = readResult(output, observed.rest(output.stderr), fd, options.overrides, text);
     remaining();
     return result;
   } catch (error) {
     if (error instanceof TimedOut) {
       const failure: Result = error.result();
-      const { active } = progress(error.stderr);
+      observed.rest(error.stderr);
+      const { active, latest } = observed;
       if (active) {
         failure.activePhase = active;
-        failure.message += ", текущая фаза — " + active;
       }
+      if (latest) failure.progress = latest;
+      if (latest?.group) failure.message += "\n" + progressText(latest);
+      else if (active) failure.message += ", текущая фаза — " + active;
       return failure;
     }
-    if (reportPath !== undefined && error instanceof Error && "errno" in error) {
-      throw new Error("Не удалось сформировать отчёт контрактов — " + error.message, { cause: error });
-    }
-    throw error;
+    const failure = reportPath !== undefined && error instanceof Error && "errno" in error
+      ? new Error("Не удалось сформировать отчёт контрактов — " + error.message, { cause: error }) : error;
+    const latest = observed.latest ?? (observed.active ? {phase:observed.active} : undefined);
+    throw latest ? new ValidationInterrupted(failure, latest) : failure;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

@@ -1,13 +1,14 @@
 import type { ValidationReport } from '../src/index.mjs';
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setEnvironmentData } from "node:worker_threads";
-import { InputError, runValidation } from "@spec-validation/contracts";
+import { InputError, runValidation, ValidationInterrupted } from "@spec-validation/contracts";
 import { isNumeric } from "../src/exact.mjs";
 import { parseTimeouts, phaseLimits, timeoutPhases } from "../src/timeouts.mjs";
 
@@ -143,6 +144,77 @@ test("прерывается синхронная компиляция, общи
   timeout(lines[0].summary, "strong", "compile");
   timeout(lines[1], "strong", "compile");
   assert.match(proc.stderr, /^SPEC_VALIDATION_PHASE=compile$/m);
+  assert.deepEqual(lines[0].summary.progress, {phase:"compile"});
+  assert.deepEqual(lines[1].progress, {phase:"compile"});
+});
+
+test("тайм-аут check возвращает операцию и число законченных операций", async t => {
+  const graphology = fileURLToPath(import.meta.resolve("graphology"));
+  const root = await project(t, 'import "./delay.js";\nop first(n: int32): void;\nop second(n: int32): void;', `
+    const {MultiDirectedGraph} = require(${JSON.stringify(graphology)});
+    const original = MultiDirectedGraph.prototype.mergeDirectedEdgeWithKey;
+    MultiDirectedGraph.prototype.mergeDirectedEdgeWithKey = function (key, from, to, attrs) {
+      if (attrs?.kind === "input" && to === "first") {
+        for (const start = performance.now(); performance.now() - start < 320;) {}
+      }
+      if (attrs?.kind === "input" && to === "second") { ${busy} }
+      return original.call(this, key, from, to, attrs);
+    };
+  `);
+  const report = await runValidation({root, stage:"check", timeouts:{check:1}});
+  timeout(report, "check", "check");
+  assert.equal(report.progress?.operation, "second");
+  assert.equal(report.progress.completed, 1);
+  assert.equal(report.progress.total, 2);
+  assert.equal(report.summary?.verification.checks.check.reason, "timeout");
+});
+
+test("обрыв потока check сохраняет отметку в исключении API и в JSON CLI", async t => {
+  const graphology = fileURLToPath(import.meta.resolve("graphology"));
+  const root = await project(t, source.replace("ping()", "ping(n: int32)"), `
+    const {MultiDirectedGraph} = require(${JSON.stringify(graphology)});
+    const original = MultiDirectedGraph.prototype.mergeDirectedEdgeWithKey;
+    MultiDirectedGraph.prototype.mergeDirectedEdgeWithKey = function (key, from, to, attrs) {
+      if (attrs?.kind === "input" && to === "ping") process.exit(7);
+      return original.call(this, key, from, to, attrs);
+    };
+  `);
+  await assert.rejects(runValidation({root, stage:"check", timeouts:{check:10}}), error =>
+    error instanceof ValidationInterrupted && error.progress.phase === "check" && error.progress.operation === "ping");
+  const proc = command(root, ["--stage=check", "--format=json", "--timeout=check=10"], 1);
+  const report = JSON.parse(proc.stdout);
+  assert.equal(report.diagnostics[0].code, "FAILURE");
+  assert.equal(report.progress.phase, "check");
+  assert.equal(report.progress.operation, "ping");
+  assert.match(report.error, /без отчёта.*7/);
+});
+
+test("границы и поиск публикуют выполненную работу, не меняя успешный отчёт", async () => {
+  const options = {root:example("counters"), stage:"all"} as const;
+  const snapshots: import("../src/index.mjs").ValidationProgress[] = [];
+  const report = await runValidation(options, {progress: snapshot => snapshots.push(snapshot)});
+  assert.equal(report.ok, true);
+  assert.equal(report.progress, undefined);
+  assert.ok(snapshots.some(row => row.phase === "boundaries" && row.operation && row.path?.startsWith("arg.") && row.total));
+  const conditions = snapshots.find(row => row.phase === "exploration" && row.group === "проверка условий для поиска");
+  assert.ok(conditions?.rule);
+  assert.match(conditions.rule, /^Meter\.Phase@protocol:/);
+  assert.equal(conditions.operation, undefined);
+  assert.ok(snapshots.some(row => row.phase === "exploration" && row.operation && row.limit && row.completed === 0));
+  assert.ok(snapshots.some(row => row.phase === "exploration" && row.unit === "проб" && row.completed > 0 && row.total === undefined));
+  assert.deepEqual(report, await runValidation(options));
+});
+
+test("недоступный stderr не прерывает проверку с отметками прогресса", {skip:!existsSync("/dev/full")}, () => {
+  const fd = openSync("/dev/full", "w");
+  try {
+    const result = spawnSync(process.execPath, [cli, "--root", approval, "--stage=check", "--format=json"], {
+      encoding:"utf8", timeout:20000, stdio:["ignore", "pipe", fd],
+      env:{...process.env, SPEC_VALIDATION_CHECKPOINTS:"1", SPEC_VALIDATION_PHASE_PROGRESS:"0"},
+    });
+    assert.equal(result.status, 0, String(result.error ?? result.stdout));
+    assert.equal(JSON.parse(result.stdout).ok, true);
+  } finally { closeSync(fd); }
 });
 
 test("отдельный экспорт графа прерывается по собственному лимиту и даёт текст ошибки", async t => {

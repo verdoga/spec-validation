@@ -9,6 +9,7 @@ import { inspect } from './expression-check.mjs';
 import { orderOps, temporalOps } from './expression-operators.mjs';
 import { timingPolicy } from './timing.mjs';
 import { budget as meter, unknown as unavailable } from './expression-values.mjs';
+import { progressGroup } from './validation-progress.mjs';
 import type { Counterexample } from './counterexamples.mjs';
 import type { Diagnostic, Operation, Rule, SourceLocation, Spec } from './model.mjs';
 import type { CallStep, Scenario, Step, Trace } from './scenario-model.mjs';
@@ -173,16 +174,17 @@ function probe(group: Action, arg: Arguments, outcome: Outcome, prefix: Step[]) 
   return { origin, result, sample: { id: 'exploration', name: 'exploration', steps: [...prefix, call] } };
 }
 
-function search(ir: Spec, protocols: Protocols, boundaries: SampleBoundaries, scenarios: readonly Scenario[],
+function search(ir: Spec, ops: ReadonlyMap<string, Operation>, protocols: Protocols, boundaries: SampleBoundaries, scenarios: readonly Scenario[],
     strong: boolean, depth: number, budget: number, enabled: SearchSelection, replaySpec?: Spec) {
+  progressGroup('подготовка поиска путей')?.(0);
   const rules = new Map(ir.rules.map(r => [r.id, r]));
   const { actions, history, prerequisites, local, revisable } = protocols.size ? operations(ir)
     : { actions: [], history: false, prerequisites: new Set<string>(), local: false, revisable: new Map() as Revisions };
-  const ops = new Map(ir.operations.map(op => [op.id, op]));
   const byOperation = revisable.size ? new Map(actions.map(g => [g.op.id, g])) : undefined;
   const aliases = new Map<string, Map<string, CallStep>>();
   const samples: Observations = new Map(), sampleLimits: SampleLimit[] = [], limited = new Set<SearchLimit>();
   const simulator = createSimulator(ir), { index } = simulator;
+  progressGroup('подготовка примеров для поиска')?.(0);
   const values = inputs(ir, boundaries, strong, limited, samples, sampleLimits, index);
   const independent = protocols.size > 1 && local;
   const choices = independent ? Map.groupBy(actions, g => g.protocols[0]) : null;
@@ -337,7 +339,10 @@ function search(ir: Spec, protocols: Protocols, boundaries: SampleBoundaries, sc
   for (const state of Object.values(initial)) mark(state, start);
   enqueue(Object.create(initial), Object.create(null), start, []);
   let replaySimulator: ReturnType<typeof createSimulator> | undefined;
+  const replayProgress = progressGroup('повтор сценариев для поиска', 'сценариев просмотрено', scenarios.length);
+  let scenariosProcessed = 0;
   for (const scenario of scenarios) {
+    replayProgress?.(scenariosProcessed++);
     if (scenario.status !== 'passed') continue;
     const byAlias = new Map(scenario.steps.filter(s => s.action === 'call').map(s => [s.alias, s]));
     replaySimulator ??= replaySpec ? createSimulator(replaySpec) : simulator;
@@ -359,6 +364,7 @@ function search(ir: Spec, protocols: Protocols, boundaries: SampleBoundaries, sc
   }
 
   let attempts = 0;
+  const searchProgress = progressGroup('поиск путей', 'проб', undefined, budget);
   const rejected = new Map<string, number>();
   function* frontier() {
     for (let i = 0; i < layers.length; i++) {
@@ -371,6 +377,7 @@ function search(ir: Spec, protocols: Protocols, boundaries: SampleBoundaries, sc
     if (seen.get(node.key)! < node.path.length) continue;
     const runner = node.scenario === undefined ? simulator : replaySimulator ?? simulator;
     for (const group of (choices && node.changed ? choices.get(node.changed)! : actions)) {
+      searchProgress?.(attempts, group.op.id);
       const mayChange = node.pending === null || node.pending?.has(group.op.id) === true;
       if (!executable(node, group, node.states, mayChange)) continue;
       if (independent) {
@@ -392,6 +399,7 @@ function search(ir: Spec, protocols: Protocols, boundaries: SampleBoundaries, sc
         let accepted = false;
         for (const outcome of group.samples.outcomes) {
           if (attempts === budget) { limited.add('budget'); break outer; }
+          searchProgress?.(attempts, group.op.id);
           attempts++;
           const { sample, origin, result } = probe(group, arg, outcome, node.steps);
           const passed: Trace[] = [];
@@ -444,6 +452,7 @@ function search(ir: Spec, protocols: Protocols, boundaries: SampleBoundaries, sc
       }
     }
   }
+  progressGroup('сведение результатов поиска', 'проб', undefined, budget)?.(attempts);
   // Отказ другой пробы и достижение того же состояния другим действием
   // не подтверждают вызов, остановленный из-за нехватки данных.
   for (const { op, unknown, confirmed } of actions) {
@@ -508,6 +517,7 @@ export function exploreBehavior(ir: Spec | null | undefined, { boundaries, scena
   }
   if (!ir) return { termination: empty('no-spec'), reachability: empty('no-spec'),
     counterexamples: empty('no-spec'), diagnostics: [] };
+  progressGroup('топология протоколов')?.(0);
   const protocols = topology(ir);
   const termination = enabled.termination ? terminationReport(protocols) : off;
   if (!enabled.reachability && !enabled.counterexamples) {
@@ -522,7 +532,11 @@ export function exploreBehavior(ir: Spec | null | undefined, { boundaries, scena
   // При прямом вызове вход мог не пройти analyzeSpec. Каждая ошибка
   // оставляет возможные непроверенные поддеревья. Не используем их
   // при обходе зависимостей времени, сборе подсказок и исполнении проб.
+  const ops = new Map(ir.operations.map(op => [op.id, op]));
+  const rulesProgress = progressGroup('проверка условий для поиска', 'правил', ir.rules.length);
+  let rulesProcessed = 0;
   for (const rule of ir.rules) {
+    rulesProgress?.(rulesProcessed++, ops.has(rule.owner) ? rule.owner : undefined, rule.subject?.name, rule.id);
     const policy = timingPolicy(rule.kind);
     const expr = policy ? rule.args[0] : predicate(rule);
     if (expr === undefined) continue;
@@ -532,6 +546,6 @@ export function exploreBehavior(ir: Spec | null | undefined, { boundaries, scena
       diagnostics: [{ ...issue, rule: rule.id, source: rule.source }] };
   }
   boundaries ??= analyzeBoundaries(ir, scenarios, { strong, replaySpec });
-  const result = search(ir, protocols, boundaries, scenarios, strong, depth, budget, enabled, replaySpec);
+  const result = search(ir, ops, protocols, boundaries, scenarios, strong, depth, budget, enabled, replaySpec);
   return { ...result, termination };
 }

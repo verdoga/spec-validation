@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { writeSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { InputError, runValidation, mutationKinds, parseComputeLimits, vocabulary } from "./index.mjs";
 import { renderReport } from "./cli-report.mjs";
@@ -8,6 +9,7 @@ import { parseTimeouts, phaseLimits, runTimed, timeoutPhases } from "./timeouts.
 import type { ValidationOptions, ReportFormat } from "./index.mjs";
 import { skipCatalog, skipListing } from "./skip-plan.mjs";
 import { analysisStages, isGraphStage } from "./stages.mjs";
+import { progressPrefix, progressText, ValidationInterrupted, type ValidationProgress } from "./validation-progress.mjs";
 
 const inputs = { none: "только TypeSpec", required: "TypeSpec и Gherkin", optional: "TypeSpec, Gherkin по наличию" };
 const listing = analysisStages.map(row => row.id.padEnd(16) + row.description +
@@ -163,8 +165,24 @@ function parse(args: readonly string[]): Command {
 }
 
 // Внутренний канал общего CLI для определения фазы при остановке всего процесса.
-const progress = process.env.SPEC_VALIDATION_PHASE_PROGRESS === "1"
-  ? (name: string) => process.stderr.write("SPEC_VALIDATION_PHASE=" + name + "\n") : undefined;
+const phase = process.env.SPEC_VALIDATION_PHASE_PROGRESS === "1"
+  ? (name: string) => writeProgress("SPEC_VALIDATION_PHASE=" + name + "\n") : undefined;
+const checkpoints = process.env.SPEC_VALIDATION_CHECKPOINTS === "1";
+let progressOutput = true;
+let last: ValidationProgress | undefined;
+function writeProgress(line: string) {
+  if (!progressOutput) return;
+  try {
+    writeSync(2, line);
+  } catch {
+    // Потеря канала наблюдения не прерывает проверку и не сбрасывает отметку.
+    progressOutput = false;
+  }
+}
+function progress(snapshot: ValidationProgress) {
+  last = snapshot;
+  if (checkpoints && progressOutput) writeProgress(progressPrefix + JSON.stringify(snapshot) + "\n");
+}
 const args = process.argv.slice(2);
 let json = args.includes("--format=json") || args.some((a,i) => a === "--format" && args[i+1] === "json");
 let writing = false;
@@ -184,10 +202,11 @@ try {
     const {format, options} = command;
     json = format === "json";
     const limits = phaseLimits(options);
-    const report = limits || options.prepare ? await runTimed(options, limits, format, progress) :
-      await runValidation(options, {phase:progress});
+    const report = limits || options.prepare ? await runTimed(options, limits, format, phase, progress) :
+      await runValidation(options, {phase, progress});
     if (!("rendered" in report)) {
-      progress?.("report");
+      phase?.("report");
+      progress({phase:"report"});
       writing = json;
       await renderReport(report, format);
     }
@@ -197,10 +216,12 @@ try {
   const usage = error instanceof InputError;
   const message = error instanceof Error && error.message || String(error);
   const started = error instanceof Error && "writing" in error && error.writing;
+  const progress = usage ? undefined : error instanceof ValidationInterrupted ? error.progress : last;
   if (json && !writing && !started) console.log(JSON.stringify({
     ok: false, error: message,
     diagnostics: [{code: usage ? "INPUT" : "FAILURE", message, severity: "error"}],
+    ...(progress && {progress}),
   }));
-  else console.error(message);
+  else console.error(progress ? message + "\n" + progressText(progress) : message);
   process.exitCode = usage ? 2 : 1;
 }

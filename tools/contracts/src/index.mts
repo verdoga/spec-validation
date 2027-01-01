@@ -5,7 +5,7 @@ import { analyzeFormalization } from "./formalization.mjs";
 import { runScenarios } from "./gherkin.mjs";
 import { assessSensitivity } from "./sensitivity.mjs";
 import { assessMutations, mutationKinds } from "./mutations.mjs";
-import { copyValidationOptions, discoveryStages, fullStages, scoringStages, input } from "./pipeline-options.mjs";
+import { copyValidationOptions, discoveryStages, fullStages, scoringStages, input, InputError } from "./pipeline-options.mjs";
 import { analysisStages, graphPlan, graphStages } from "./stages.mjs";
 import { designFields, qualityChecks } from "./quality.mjs";
 import { exploreBehavior } from "./exploration.mjs";
@@ -23,6 +23,7 @@ import { analyzeSystem, systemStateAt } from "./system-state.mjs";
 import { analyzeCompleteness } from "./completeness.mjs";
 import { phaseLimits, runTimed } from "./timeouts.mjs";
 import { validationWorker } from "./worker-protocol.mjs";
+import { progressPhase, ValidationInterrupted, withProgress, type ProgressListener, type ValidationProgress } from "./validation-progress.mjs";
 
 export { compileSpec, analyzeSpec, graphMetrics, runScenarios, assessSensitivity, assessMutations, mutationKinds };
 export { analyzeFormalization };
@@ -35,6 +36,7 @@ export { analyzeChanges, analyzeFeasibility, analyzePriorities };
 export { expandChanges } from './changes.mjs';
 export { analysisStages } from "./stages.mjs";
 export { InputError } from "./pipeline-options.mjs";
+export { ValidationInterrupted, type ValidationProgress } from "./validation-progress.mjs";
 export { normalizeFocus, type AnalysisFocus, type FocusReport } from "./analysis-focus.mjs";
 export { currentLimits, defaultLimits, maxLimits, normalizeLimits, parseComputeLimits, withComputeLimits,
   type ComputeLimits, type ComputeUsage } from "./compute-limits.mjs";
@@ -104,6 +106,7 @@ export type { MinimizeOptions, MinimizeReport } from "./minimize.mjs";
 
 export interface ValidationHooks {
   phase?: (name: string) => void;
+  progress?: ProgressListener;
   requestTemporary?: () => Promise<TemporaryFile>;
   beforeCommit?: () => Promise<void>;
 }
@@ -130,14 +133,30 @@ function impactGraphs({structural, data, behavior, scenarios}: Partial<Validatio
 
 /** Пропуски независимых этапов имеют собственные причины. */
 export async function runValidation(args: ValidationOptions = {}, hooks: ValidationHooks = {}): Promise<ValidationReport> {
-  const {phase = () => {}, requestTemporary, beforeCommit} = hooks;
+  const {phase: onPhase, progress, requestTemporary} = hooks;
   const options = copyValidationOptions(args);
   const limits = phaseLimits(options);
   // При каждой подготовке нужен свежий кеш модулей Node.js. Рабочий
   // поток запрашивает временный файл у родителя и не запускает второй поток.
   if (limits || (typeof options.prepare === "string" && !requestTemporary)) {
-    return runTimed(options, limits, undefined, phase);
+    return runTimed(options, limits, undefined, onPhase, progress);
   }
+  let last: ValidationProgress | undefined;
+  try {
+    return await withProgress(snapshot => {
+      last = snapshot;
+      progress?.(snapshot);
+    }, () => runProject(options, hooks, name => {
+      onPhase?.(name);
+      progressPhase(name);
+    }));
+  } catch (error) {
+    if (!last || error instanceof InputError || error instanceof ValidationInterrupted) throw error;
+    throw new ValidationInterrupted(error, last);
+  }
+}
+
+async function runProject(options: ValidationOptions, hooks: ValidationHooks, phase: (name: string) => void) {
   phase("input");
   const opts = await input(options);
   const {root, stage, entries, features, strong} = opts;
@@ -147,7 +166,7 @@ export async function runValidation(args: ValidationOptions = {}, hooks: Validat
   };
   if (opts.stage === "clear-cache") {
     phase("cache");
-    await clearPrepared(opts.clearCache, {root, beforeCommit});
+    await clearPrepared(opts.clearCache, {root, beforeCommit:hooks.beforeCommit});
     result.cache = {status:"cleared", file:opts.clearCache};
     result.ok = true;
     result.summary = summarizeValidation(result);

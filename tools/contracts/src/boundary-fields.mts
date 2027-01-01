@@ -258,13 +258,14 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
   const sources = new GrowthExamples<BoundaryGrowthSource>(32);
   const cuts: BoundaryGrowthCut[] = [], cutCounts = boundaryCutCounts(), sampledCuts = boundaryCutCounts();
   let parameterCount = 0, limitedParameters = 0, sourceCount = 0;
-  function visit(op: Operation, inspect: Inspect, select: boolean) {
+  function visit(op: Operation, inspect: Inspect, select: boolean, progress?: (path: string) => void) {
     for (const p of op.parameters) {
+      const prefix = 'arg.' + p.name;
+      progress?.(prefix);
       const root = plan(p);
       if (!relevant.has(root)) continue;
       const projection = root.projection ??= expand(root);
       const { overflow, cut } = projection;
-      const prefix = 'arg.' + p.name;
       const paramNode = op.id + '::parameters.' + p.name;
       function site({ entry, path, node, source: incoming }: Site) {
         const location = (node ? incoming : (p as Field).source) ?? source(node ?? paramNode) ?? entry.schema?.source ?? op.source;

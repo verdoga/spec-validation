@@ -7,6 +7,7 @@ import { analysisPhaseLines, summarizeAnalysisPhases } from "./analysis-phase-su
 import { analysisAreaLabels } from "./analysis-scope-summary.mjs";
 import { analysisDetailLines } from "./analysis-detail-lines.mjs";
 import { diagnosticLines } from "./diagnostic-groups.mjs";
+import { progressText } from "./validation-progress.mjs";
 import type { GraphMetrics } from "./analysis.mjs";
 import type { Numeric } from "./exact.mjs";
 import type { FormalizationSection } from "./formalization.mjs";
@@ -97,6 +98,7 @@ function textReport(console: Console, report: ValidationReport) {
   for (const [name, m] of Object.entries(metrics.protocols ?? {})) graphLine("Протокол " + name, m);
   if (scenarios.length) console.log("Сценариев " + scenarios.length);
   for (const line of diagnosticLines(diagnostics, report.conditionGroups)) console.error(line);
+  if (report.progress?.group) console.error(progressText(report.progress));
   if (coverage.status === "evaluated") {
     for (const metric of coverageMetrics) {
       const value = coverage[metric];
@@ -345,7 +347,7 @@ function bridgeSummary(report: ValidationReport) {
     for (const key of coverageMetrics) coverageCounts[key] = counts(coverage[key]);
   }
   return {
-    ok, stage, strong, metrics:graphCounts, coverage:coverageCounts, summary:report.summary,
+    ok, stage, strong, metrics:graphCounts, coverage:coverageCounts, summary:report.summary, progress:report.progress,
     partialAnalysis:report.summary?.partialAnalysis,
     ...summarizeAnalysisPhases(report),
     ...(computation.length && {computation}),
