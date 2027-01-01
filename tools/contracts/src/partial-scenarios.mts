@@ -20,6 +20,8 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
     if (rule.kind === 'protocol' && rule.args[2]?.instances === true) scopes.set(rule.owner, rule.args[1]);
   }
   let index: ReturnType<typeof typeIndex> | undefined;
+  const blockedSubtype = source.types.some(type => type.kind === 'Model' && type.base && !type.anonymous &&
+    !type.template && causeOf(type.id, 'type') !== undefined);
   const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object';
   function hasBlockedTag(value: unknown) {
     const pending = new Set([value]);
@@ -32,9 +34,9 @@ function fixtureCauses(source: Spec, causeOf: PartialValidationPlan['causeOf'],
   }
   return (scenario: ParsedScenario, causes: Set<number>) => {
     function inspect(value: unknown, type: string | undefined) {
-      if (!type || !isObject(value) || !hasBlockedTag(value)) return;
-      // Только штатный декодер различает метку подтипа и одноимённое
-      // поле данных. Индекс типов не исполняет ни одного правила модели.
+      if (!type || !isObject(value) || !blockedSubtype && !hasBlockedTag(value)) return;
+      // Штатный декодер различает метку типа и одноимённое поле данных,
+      // выводит тип по дискриминатору. Ни одно правило модели не исполняется.
       const normalized = (index ??= typeIndex(source)).normalize(value, type);
       if (normalized.error !== undefined) return;
       const pending = new Set<unknown>([normalized.value]);
@@ -86,6 +88,9 @@ export async function runPartialScenarios(source: Spec, plan: PartialValidationP
     if (!causes.size) return true;
     blockedScenarios.push({id:item.id, causes:[...causes]});
     return false;
+  }, {
+    causeOf: id => causeOf(id, 'type'),
+    skip: (item, cause) => blockedScenarios.push({ id: item.id, causes: [cause] }),
   });
   // Независимое измерение имеет знаменатель только из доступной части модели.
   const linked = run.scenarios.filter(scenario => scenario.hits);

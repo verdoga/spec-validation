@@ -1,6 +1,6 @@
 import { evaluateCondition } from './conditions.mjs';
 import type { ConditionEvaluation } from './expression-run.mjs';
-import { arrayType, type NormalizationMemo, type TypeIndex } from './trace-types.mjs';
+import { arrayType, normalizationCaps, type NormalizationMemo, type TypeIndex } from './trace-types.mjs';
 import { fixtureType } from './fixture-values.mjs';
 import type { Diagnostic, Rule, RuleSubject, Spec } from './model.mjs';
 
@@ -218,6 +218,7 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
     const direct = parameter && parameters.get(parameter.model)?.get(parameter.name);
     if (!direct?.length && !possible(type)) return;
     const visited = new Map<string, Map<unknown, Result>>(), matches: NormalizationMemo = new Map();
+    let remaining = normalizationCaps.work;
     function visit(self: unknown, id: string, at: string, depth: number): Result {
       // Метка конкретной модели сохраняется при передаче по ссылке.
       // Неявная фикстура с несколькими подходящими формами помечена типом объединения.
@@ -261,9 +262,26 @@ export function valueInvariants<Step>(ir: Pick<Spec, 'rules'>, index: TypeIndex,
         for (const id of test.hits) result.hits.add(id);
       };
       if (t?.kind === 'Model') {
+        // Переопределённое поле по-прежнему несёт инварианты типа,
+        // объявленного у предка. Само значение и его путь остаются теми же.
         for (const p of t.properties) if (Object.hasOwn(data, p.name)) {
           const error = child(p.name, p.type);
           if (error) return error;
+        }
+        const seen = new Set([id]);
+        const fields = index.properties(id);
+        for (let parent = t.base; parent && possible(parent); ) {
+          if (seen.has(parent) || --remaining < 0) return unknown(at, undefined, 'Превышен предел проверки предков');
+          seen.add(parent);
+          const base = types.get(parent);
+          if (base?.kind !== 'Model') break;
+          for (const p of base.properties) {
+            if (--remaining < 0) return unknown(at, undefined, 'Превышен бюджет проверки инвариантов');
+            if (p.inherited || p.type === fields.get(p.name)?.type || !Object.hasOwn(data, p.name)) continue;
+            const error = child(p.name, p.type);
+            if (error) return error;
+          }
+          parent = base.base;
         }
       } else if (t?.kind === 'Record') {
         const fields = index.properties(id);

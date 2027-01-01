@@ -187,6 +187,66 @@ op open(): void;
   assert.ok(!report.diagnostics.some(diagnostic => ["TYPE_MISMATCH", "RESULT_VALUE", "UNKNOWN_TYPE"].includes(diagnostic.code)));
 });
 
+test("неисправный подтип по дискриминатору блокирует простую и составную фикстуры", async t => {
+  const root = await project(t, `import "@spec-validation/contracts";
+using Spec;
+model Base { kind: string; n: int32; }
+@invariant(#{path:"self.missing"}) model Checked extends Base { kind: "checked"; tag: string; }
+model Envelope { rows: Base[]; }
+op handle(value: Envelope): void;
+`, {"checks.feature": `Feature: Fixture kinds
+  Scenario: Base accepts the value
+    When I call handle(value={"rows":[{"kind":"checked","n":1}]}) as result
+    Then result is void
+  Scenario: Given subtype
+    Given a Base {"kind":"checked","n":1,"tag":"x"} as value
+    When I call handle(value={"rows":[$value]}) as result
+    Then result is void
+  Scenario: Bound discriminator
+    Given a "checked" "checked" as kind
+    Given a string "x" as tag
+    When I call handle(value={"rows":[{"kind":$kind,"n":1,"tag":$tag}]}) as result
+    Then result is void
+`});
+  const report = await runValidation({root, stage:"scenarios"});
+  assert.deepEqual(report.scenarios.map(item => item.status), ["passed", "parsed", "parsed"]);
+  const scope = report.partialAnalysis!;
+  const [given, bound] = scope.blockedScenarios!;
+  assert.equal(scope.blockedScenarios!.length, 2);
+  assert.equal(given.causes.length, 1);
+  assert.deepEqual(bound.causes, given.causes);
+  assert.equal(report.diagnostics[scope.causes[given.causes[0]].diagnosticIndices[0]].code, "condition.path");
+});
+
+test("частичная проверка выбирает подходящий вариант объединения по всей структуре", async t => {
+  const root = await project(t, `import "@spec-validation/contracts";
+using Spec;
+model Base { kind: string; }
+@invariant(#{path:"self.missing"}) model Child extends Base { kind: "x"; detail: string; more: string; }
+model Valid { kind: "x"; detail: string; }
+op run(value: Base | Valid): void;
+`, {"checks.feature": `Feature: Fixture kinds
+  Scenario: Literal fits Valid
+    When I call run(value={"kind":"x","detail":"ok"}) as result
+    Then result is void
+  Scenario: Template fits Valid
+    Given a "x" "x" as kind
+    When I call run(value={"kind":$kind,"detail":"ok"}) as result
+    Then result is void
+  Scenario: Template needs Child
+    Given a "x" "x" as kind
+    When I call run(value={"kind":$kind,"detail":"ok","more":"details"}) as result
+    Then result is void
+`});
+  const report = await runValidation({root, stage:"scenarios"});
+  assert.deepEqual(report.scenarios.map(item => item.status), ["passed", "passed", "parsed"]);
+  const scope = report.partialAnalysis!;
+  const [blocked] = scope.blockedScenarios!;
+  assert.equal(scope.blockedScenarios!.length, 1);
+  assert.equal(blocked.id, report.scenarios[2].id);
+  assert.equal(report.diagnostics[scope.causes[blocked.causes[0]].diagnosticIndices[0]].code, "condition.path");
+});
+
 test("полная блокировка сохраняет отдельную причину из фикстуры в плане исправлений", async t => {
   const spec = `import "@spec-validation/contracts";
 using Spec;

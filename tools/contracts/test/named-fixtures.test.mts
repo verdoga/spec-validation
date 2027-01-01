@@ -175,6 +175,49 @@ model Base { count: int32; }
   assert.deepEqual(report.diagnostics.map(d => d.code), ['condition.path']);
 });
 
+test('Именованная фикстура выводит подтип по дискриминатору, указывает путь ошибки и учитывает блокировку', async t => {
+  const model = `import "@spec-validation/contracts";
+using Spec;
+model Base { kind: string; @minLength(2) code: string; }
+@invariant(#{ne: #[#{path:"self.tag"}, "reserved"]})
+model Child extends Base { kind: "saved"; code: string; tag: string; }
+model Batch { items: Base[]; }
+@requires(true) op finish(tag: string): void;
+`;
+  const root = await folder(t, model);
+  await writeFile(join(root, 'processing.feature'), `Feature: Processing
+  Scenario: Standalone
+    When I call finish(tag="direct") as result
+    Then result is void
+  Scenario: Fixture
+    Given a Batch from fixture batch as input
+    When I call finish(tag=$input.items.0.tag) as result
+    Then result is void
+`);
+  const file = join(root, 'data.json');
+  const data = '{"items":[{"tag":"draft","kind":"saved","code":"ref"}]}';
+  const options = { root, stage: 'scenarios', fixtures: { batch: 'data.json' } } as const;
+  await writeFile(file, data);
+  const accepted = await runValidation(options);
+  assert.deepEqual(accepted.scenarios.map(item => item.status), ['passed', 'passed']);
+  assert.deepEqual(accepted.diagnostics, []);
+
+  await writeFile(file, data.replace('"ref"', '"x"'));
+  const invalid = await runValidation(options);
+  assert.equal(invalid.scenarios[1].status, 'invalid');
+  const diagnostic = invalid.diagnostics.find(item => item.code === 'TYPE_MISMATCH')!;
+  assert.equal(diagnostic.path, 'input.items[0].code');
+  assert.deepEqual(diagnostic.fixture, { name: 'batch', file: 'data.json' });
+  assert.match(diagnostic.message, /minLength=2/u);
+
+  await writeFile(file, data);
+  await writeFile(join(root, 'main.tsp'), model.replace('self.tag', 'self.missing'));
+  const blocked = await runValidation(options);
+  assert.deepEqual(blocked.scenarios.map(item => item.status), ['passed', 'parsed']);
+  assert.equal(blocked.partialAnalysis?.blockedScenarios?.[0].id, blocked.scenarios[1].id);
+  assert.deepEqual(blocked.diagnostics.map(item => item.code), ['condition.path']);
+});
+
 test('Повтор и мутационный анализ получают загруженное значение, кеш модели перечитывает файл', async t => {
   const root = await folder(t);
   const file = join(root, 'data.json'), cache = join(root, 'model.cache');

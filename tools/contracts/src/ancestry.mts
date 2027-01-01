@@ -65,3 +65,8 @@ export function inherits(table: AncestorTable | undefined, actual: string, expec
   const parents = table[actual];
   if (Array.isArray(parents)) return parents.includes(expected);
 }
+
+export function inheritanceRanges(table: AncestorTable): ReadonlyMap<string, { start: number; end: number }> {
+  const index = indexes.get(table)!;
+  return index.spans ??= intervals(index.types);
+}

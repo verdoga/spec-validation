@@ -8,15 +8,16 @@ export interface FixtureObject {
 
 // Метаданные принадлежат только проверенной копии фикстуры. Одноимённые
 // поля обычного JSON не могут подменить номинальный тип или идентичность.
-const fixtures = new WeakMap<object, { type: string; explicit?: string }>();
+const fixtures = new WeakMap<object, { type: string; explicit?: string; inferred?: boolean }>();
 function metadata(value: unknown) {
   if (value !== null && (typeof value === 'object' || typeof value === 'function')) return fixtures.get(value);
 }
 export const fixtureType = (value: unknown) => metadata(value)?.type;
 export const explicitType = (value: unknown) => metadata(value)?.explicit;
+export const inferredType = (value: unknown) => metadata(value)?.inferred ? fixtureType(value) : undefined;
 
-export function typedModel<T extends object>(value: T, type: string, explicit?: string): T {
-  fixtures.set(value, { type, explicit });
+export function typedModel<T extends object>(value: T, type: string, explicit?: string, inferred?: boolean): T {
+  fixtures.set(value, { type, explicit, inferred });
   return value;
 }
 
@@ -41,6 +42,7 @@ export function sameFixtureTypes(left: unknown, right: unknown, spend: Spend, { 
     const type = fixtureType(a), other = fixtureType(b);
     if (isOpaque(a) || isOpaque(b)) return isOpaque(a) && isOpaque(b) && type === other;
     if (type !== other && (union ? depth > 0 : type && other)) return false;
+    if (union && type !== other && (inferredType(a) || inferredType(b))) return false;
     if (union && explicitType(a) !== explicitType(b)) return false;
     if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
     const first = a as Record<string, unknown>, second = b as Record<string, unknown>;

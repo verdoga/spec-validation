@@ -148,8 +148,8 @@ function addRule(groups: Map<string, Rule[]>, key: string, rule: Rule) {
   else groups.set(key, [rule]);
 }
 
-function buildRuntime(ir: Spec) {
-  const index = typeIndex(ir);
+function buildRuntime(ir: Spec, selectSubtype?: (id: string) => void) {
+  const index = typeIndex(ir, selectSubtype);
   const byId = new Map(ir.operations.map(op => [op.id, op])), parameters = new Map<Operation, Signature>();
   const byOwner = new Map<string, Rule[]>(), timed = new Map<string, Rule[]>();
   const transitions = new Map<string, Map<string, TransitionGroup>>();
@@ -171,8 +171,8 @@ function buildRuntime(ir: Spec) {
 
 // Индексы живут один проход по набору. Сами сценарии, наблюдения, истории
 // протоколов и индексы событий независимы даже при повторе того же сценария.
-export function createSimulator(ir: Spec) {
-  const runtime = buildRuntime(ir);
+export function createSimulator(ir: Spec, selectSubtype?: (id: string) => void) {
+  const runtime = buildRuntime(ir, selectSubtype);
   const resolveType = scenarioTypeResolver(ir, runtime.index.types);
   const canonical = (item: Scenario) => ir.typeAliases ? canonicalScenarioTypes(item, resolveType) : item;
   function run(item: Scenario): ScenarioResult<undefined>;

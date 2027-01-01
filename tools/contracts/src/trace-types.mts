@@ -2,7 +2,8 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { patternTest, type PatternTest } from './pattern-test.mjs';
 import { ancestorTable, inherits } from './ancestry.mjs';
 import { compareNumbers, isNumeric, parseInteger, parseIntegerObject, type Numeric } from './exact.mjs';
-import { explicitType, fixtureType, isOpaque, opaqueValue, sameFixtureTypes, typedModel,
+import { discriminatorKey, fixtureSubtypes } from './fixture-subtypes.mjs';
+import { explicitType, fixtureType, inferredType, isOpaque, opaqueValue, sameFixtureTypes, typedModel,
   type FixtureObject, type FixtureValue } from './fixture-values.mjs';
 import { projectOrigin, type Origin } from './trace-origin.mjs';
 import type { Constraints, Parameter, Spec, SpecType } from './model.mjs';
@@ -10,10 +11,12 @@ import type { Constraints, Parameter, Spec, SpecType } from './model.mjs';
 interface Ambiguity { message: string; path: string }
 type Decoded = { value: FixtureValue; ambiguity?: Ambiguity; error?: never; reason?: never; resource?: never };
 type Rejected = { error: string; path: string; reason?: 'type-limit' | 'pattern-limit'; resource?: 'normalization-work' | 'normalization-depth' |
-  'pattern-test'; value?: never; ambiguity?: never };
+  'pattern-test'; unknownField?: true; value?: never; ambiguity?: never };
 type Check = Decoded | Rejected;
 export type NormalizationMemo = Map<string, Map<unknown, Check>>;
-export type Normalized = Omit<Decoded, 'ambiguity'> | Rejected;
+export type Normalized = Omit<Decoded, 'ambiguity'> | Omit<Rejected, 'unknownField'>;
+type Normalize = (input: unknown, type: string, limit?: Constraints, path?: string, depth?: number,
+  memo?: NormalizationMemo) => Normalized;
 export type TypeIndex = ReturnType<typeof typeIndex>;
 export type ResultValueKind = 'number' | 'string' | 'boolean' | 'null' | 'array' | 'object' | 'opaque';
 export const normalizationCaps = { work: 500_000, depth: 64 } as const;
@@ -33,14 +36,17 @@ interface FlowOptions {
 }
 
 type Discriminator = string | number | boolean | null;
+type ModelMode = 'normal' | 'inferred' | 'ancestor';
 interface TemplateShape {
   typeTag: 'marker' | 'field' | 'mixed';
   model?: string;
   discriminators: Map<string, Map<unknown, string | undefined>>;
 }
 
-const negativeZero = Symbol();
-const discriminatorKey = (value: unknown) => Object.is(value, -0) ? negativeZero : value;
+const subtypeSources = new WeakMap<Pick<Spec, 'types'>, SpecType[]>();
+export function useFixtureSubtypeSource(projection: Pick<Spec, 'types'>, source: Pick<Spec, 'types'>) {
+  subtypeSources.set(projection, source.types);
+}
 
 const bounds: Record<string, [Numeric, Numeric] | undefined> = {
   int8: [-128, 127], uint8: [0, 255], int16: [-32768, 32767], uint16: [0, 65535],
@@ -133,7 +139,7 @@ class PatternLimit extends Error {
   constructor(readonly path: string) { super(path + ' превышен лимит проверки @pattern'); }
 }
 
-export function typeIndex(ir: Pick<Spec, 'types'>) {
+export function typeIndex(ir: Pick<Spec, 'types'>, selectSubtype?: (id: string) => void) {
   const patterns = new Map<string, PatternTest>();
   const types = new Map(ir.types.map(type => [type.id, type]));
   const enums = new Map<SpecType, { members: Map<string, string | number>; values: Set<string | number> }>();
@@ -162,6 +168,13 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   }
 
   const assignable = ancestorTable(types);
+  const full = subtypeSources.get(ir);
+  const subtypeTypes = full ? new Map(full.map(type => [type.id, type])) : types;
+  const subtypeAncestry = full ? ancestorTable(subtypeTypes) : assignable;
+  const inferSubtype = fixtureSubtypes(subtypeTypes, subtypeAncestry, discriminator, literal, normalizationCaps.work);
+  // В частичном прогоне выбор варианта видит все декларации, правила
+  // по-прежнему берутся из проекции. Проверяем блокировку после декодирования.
+  const fullNormalize: Normalize | undefined = full && selectSubtype ? typeIndex({ types: full }, selectSubtype).normalize : undefined;
   const fields = new Map<string, Map<string, Parameter>>(), unions = new Map<string, ReturnType<typeof expand>>();
   function properties(type: string) {
     if (!fields.has(type)) {
@@ -257,10 +270,13 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   // Совпадающие подзадачи вложенных union используют общий результат.
   function normalize(input: unknown, type: string, limit: Constraints = {}, path = '$', depth = 0,
       memo: NormalizationMemo = new Map()): Normalized {
+    if (fullNormalize) return fullNormalize(input, type, limit, path, depth, memo);
     let remaining: number = normalizationCaps.work;
     const exhausted: Rejected = { error: path + ' превышен бюджет проверки фикстуры', path,
       reason: 'type-limit', resource: 'normalization-work' };
-    function check(raw: unknown, type: string, spec: Constraints | null | undefined, at: string, level: number): Check {
+    const spend = (count: number) => (remaining -= count) >= 0;
+    function check(raw: unknown, type: string, spec: Constraints | null | undefined, at: string, level: number,
+        mode: ModelMode = 'normal', chosen = false): Check {
       if (--remaining < 0) return exhausted;
       if (level > normalizationCaps.depth) return { error: at + ' слишком глубокий тип', path: at,
         reason: 'type-limit', resource: 'normalization-depth' };
@@ -275,7 +291,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         schema = types.get(base);
         (ancestors ??= []).push(schema);
       }
-      const result = decode(raw, base, schema, at, level, type);
+      const result = decode(raw, base, schema, at, level, type, mode, chosen);
       if (result.error !== undefined) return result;
       // Ограничения базового типа проверяются первыми. У исходного
       // скаляра сохраняется приоритет ограничения конкретного поля.
@@ -289,7 +305,47 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
       return error ? { error, path: at } : result;
     }
 
-    function decode(value: unknown, type: string, def: SpecType | undefined, at: string, level: number, scalar: string): Check {
+    // При выводе подтипа сохраняем ограничения переопределённых полей
+    // и проверяем весь путь наследования. Вложенную номинальную модель
+    // проверяем с её фактическим типом, включая лишние для предка поля.
+    function ancestorFields(value: FixtureObject, def: SpecType, at: string, level: number): Rejected | undefined {
+      const fields = properties(def.id), seen = new Set([def.id]);
+      let parent = def.base;
+      while (parent) {
+        if (!spend(1)) return exhausted;
+        const base = types.get(parent);
+        if (base?.kind !== 'Model' || seen.has(parent)) return { error: at + ' ожидает модель ' + parent, path: at };
+        seen.add(parent);
+        const error = constraints(value, base, at, patterns);
+        if (error) return { error, path: at };
+        for (const prop of base.properties ?? []) {
+          if (!spend(1)) return exhausted;
+          if (prop.inherited) continue;
+          const field = at + '.' + prop.name;
+          if (!Object.hasOwn(value, prop.name)) {
+            if (!prop.optional) return { error: 'Отсутствует ' + field, path: field };
+            continue;
+          }
+          const item = value[prop.name];
+          if (fields.get(prop.name)?.type === prop.type) {
+            const error = constraints(item, prop, field, patterns);
+            if (error) return { error, path: field };
+            continue;
+          }
+          const verified = check(item, prop.type, prop, field, level + 1, 'ancestor');
+          if (verified.error !== undefined) return verified;
+          const same = sameFixtureTypes(item, verified.value, () => spend(1), { union: true });
+          if (same === undefined) return exhausted;
+          if (verified.ambiguity || !same || fixtureType(item) !== fixtureType(verified.value)) {
+            return { error: field + ' ожидает ' + prop.type, path: field };
+          }
+        }
+        parent = base.base;
+      }
+    }
+
+    function decode(value: unknown, type: string, def: SpecType | undefined, at: string, level: number, scalar: string,
+        mode: ModelMode, chosen: boolean): Check {
       const bad = { error: at + ' ожидает ' + type, path: at };
       const name = baseName(type);
       const object = isObject(value);
@@ -342,18 +398,21 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
       if (def?.kind === 'Union') {
         const normalized = fixtureType(value);
         if (normalized && types.get(normalized)?.kind === 'Model' && accepts(type, normalized)) {
-          return check(value, normalized, null, at, level + 1);
+          return check(value, normalized, null, at, level + 1, mode);
         }
-        const key = level + ':' + type;
+        const key = mode + ':' + level + ':' + type;
         if (!memo.has(key)) memo.set(key, new Map());
         const cache = memo.get(key)!;
         const cached = cache.get(value);
         if (cached) return cached;
-        let match: Decoded | undefined, multipleModels = false;
+        let match: Decoded | undefined, multipleModels = false, extra: Rejected | undefined;
         for (const branch of variants(type)) {
-          const candidate = check(value, branch, null, at, level + 1);
+          const candidate = check(value, branch, null, at, level + 1, mode);
           if (candidate.reason) return candidate;
-          if (candidate.error !== undefined) continue;
+          if (candidate.error !== undefined) {
+            if (candidate.unknownField) extra ??= candidate;
+            continue;
+          }
           if (!match) { match = candidate; continue; }
           // У третьей и последующих ветвей возможна другая трактовка
           // маркера. Сравниваем и вложенные позиции, пока есть бюджет.
@@ -363,12 +422,13 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
             match = { value: match.value, ambiguity: { message: at + ' неоднозначная фикстура ' + type, path: at } };
           }
           if (fixtureType(match.value) || fixtureType(candidate.value)) multipleModels = true;
+          if (!match.ambiguity && inferredType(candidate.value)) match = candidate;
         }
-        if (multipleModels && match && !match.ambiguity && !explicitType(match.value) && !isOpaque(match.value)) {
+        if (multipleModels && match && !match.ambiguity && !explicitType(match.value) && !inferredType(match.value) && !isOpaque(match.value)) {
           match = { value: typedModel({ ...match.value as FixtureObject }, type) };
         }
-        cache.set(value, match ?? bad);
-        return match ?? bad;
+        cache.set(value, match ?? extra ?? bad);
+        return match ?? extra ?? bad;
       }
       if (def?.kind === 'Model' || def?.kind === 'Record') {
         if (!object) return bad;
@@ -376,7 +436,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         const normalized = fixtureType(value);
         if (!record && normalized && normalized !== type &&
             types.get(normalized)?.kind === 'Model' && accepts(type, normalized)) {
-          return check(value, normalized, null, at, level + 1);
+          return check(value, normalized, null, at, level + 1, mode);
         }
         const tagged = !record && !fields.has('$type') && Object.hasOwn(value, '$type');
         const selected = tagged ? value.$type : explicitType(value);
@@ -384,7 +444,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
           if (typeof selected !== 'string') return bad;
           const child = types.get(selected);
           if (record || child?.kind !== 'Model' || child.anonymous || child.template || !accepts(type, selected)) return bad;
-          if (selected !== type) return check(value, selected, null, at, level + 1);
+          if (selected !== type) return check(value, selected, null, at, level + 1, mode);
         }
         const keys = Object.keys(value);
         if ((remaining -= keys.length + fields.size) < 0) return exhausted;
@@ -398,17 +458,28 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         }
         const result: FixtureObject = Object.create(null);
         let ambiguity: Ambiguity | undefined;
+        function extraField(error: Rejected): Check {
+          if (record || tagged || normalized || chosen || mode === 'ancestor') return error;
+          const child = inferSubtype(type, fields, value as Record<string, unknown>, spend);
+          if (remaining < 0) return exhausted;
+          if (!child) return error;
+          return types.has(child) ? check(value, child, null, at, level, 'inferred', true) : error;
+        }
         for (const key of keys) {
           if (tagged && key === '$type') continue;
           const prop = fields.get(key);
           const path = at + '.' + key;
-          if (!record && !prop) return { error: 'Неизвестное поле ' + path, path };
-          const item = check(value[key], prop?.type ?? def.element!, prop, path, level + 1);
-          if (item.error !== undefined) return item;
+          if (!record && !prop) return extraField({ error: 'Неизвестное поле ' + path, path, unknownField: true });
+          const item = check(value[key], prop?.type ?? def.element!, prop, path, level + 1, mode);
+          if (item.error !== undefined) return item.unknownField ? extraField(item) : item;
           ambiguity ??= item.ambiguity;
           result[key] = item.value;
         }
-        return { value: record ? result : typedModel(result, type, selected), ambiguity };
+        if (!record && mode === 'inferred') {
+          const error = ancestorFields(result, def, at, level);
+          if (error) return error;
+        }
+        return { value: record ? result : typedModel(result, type, selected, chosen || !!inferredType(value)), ambiguity };
       }
       const tuple = def?.elements, item = def?.element ?? arrayType(name);
       if (tuple || item) {
@@ -422,7 +493,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         const result: FixtureValue[] = [];
         let ambiguity: Ambiguity | undefined;
         for (let i = 0; i < value.length; i++) {
-          const child = check(value[i], tuple?.[i] ?? item!, null, at + '[' + i + ']', level + 1);
+          const child = check(value[i], tuple?.[i] ?? item!, null, at + '[' + i + ']', level + 1, mode);
           if (child.error !== undefined) return child;
           ambiguity ??= child.ambiguity;
           result.push(child.value);
@@ -433,8 +504,30 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     }
     try {
       const result = check(input, type, limit, path, depth);
-      if (result.error !== undefined) return result;
-      return result.ambiguity ? { error: result.ambiguity.message, path: result.ambiguity.path } : { value: result.value };
+      if (result.error !== undefined) {
+        const { unknownField, ...failure } = result;
+        return failure;
+      }
+      if (result.ambiguity) return { error: result.ambiguity.message, path: result.ambiguity.path };
+      if (selectSubtype && result.value !== null && typeof result.value === 'object') {
+        // Нормализация уже ограничила глубину. Обходим данные по одному
+        // ребёнку, считая каждое поле и элемент ровно один раз.
+        let scanRemaining = normalizationCaps.work;
+        function inspect(item: object, level: number): boolean {
+          if (level > normalizationCaps.depth) return false;
+          const type = fixtureType(item);
+          if (type !== undefined) selectSubtype?.(type);
+          const children = Array.isArray(item) ? item : Object.values(item);
+          if ((scanRemaining -= children.length) < 0) return false;
+          for (let i = 0; i < children.length; i++) {
+            const child = children[i];
+            if (child !== null && typeof child === 'object' && !inspect(child, level + 1)) return false;
+          }
+          return true;
+        }
+        if (!inspect(result.value, depth)) return exhausted;
+      }
+      return { value: result.value };
     } catch (error) {
       // Неудача движка не доказывает, что ветвь union неприменима.
       if (error instanceof PatternLimit) return { error: error.message, path: error.path, reason: 'pattern-limit', resource: 'pattern-test' };
@@ -491,7 +584,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         // Литерал различает знаки нуля. У члена enum проверка использует ===.
         if (value === 0 && !literal(prop.type)) {
           save(0, id);
-          save(negativeZero, id);
+          save(discriminatorKey(-0), id);
         } else save(discriminatorKey(value), id);
       }
       if (i === models.length && byValue.size > 1) result.discriminators.set(field, byValue);
@@ -540,14 +633,16 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
   // В каждой позиции проверяем поле во всех оставшихся вариантах.
   // Только для собранного шаблона выбор варианта учитывает его данные.
   function walk(binding: Binding, fields: readonly string[], mode: 'reference' | 'flow' | 'parent',
-      select?: (type: string, value: Record<string, unknown>) => string | undefined) {
+      select?: (type: string, value: Record<string, unknown>) => string | undefined, verified?: unknown) {
     let { type, value, origin } = binding;
     let ids = [mode === 'reference' ? fixtureType(value) ?? type : type], optional: string | undefined, throughUnion = false;
     for (const field of fields) {
       if (mode === 'reference' && ['constructor', 'prototype', '__proto__'].includes(field)) {
         return { error: 'Запрещённое поле ' + field };
       }
-      const selected = select && ids.length === 1 && isObject(value) ? select(ids[0], value) : undefined;
+      const inferred = inferredType(verified);
+      const selected = inferred && ids.every(id => accepts(id, inferred)) ? inferred
+        : select && ids.length === 1 && isObject(value) ? select(ids[0], value) : undefined;
       const { leaves, pending, empty } = select && !selected && ids.length === 1 && types.get(ids[0])?.kind === 'Union'
         ? union(ids[0]) : expand(selected ? [selected] : ids, true);
       if (empty) return { error: 'Нет вариантов для поля ' + field };
@@ -579,6 +674,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
         origin += '.' + field;
       }
       if (mode === 'reference' || select) value = (value as Record<string, unknown> | undefined)?.[field];
+      verified = (verified as Record<string, unknown> | undefined)?.[field];
       const actual = mode === 'reference' ? fixtureType(value) : undefined;
       ids = actual ? [actual] : [...next];
     }
@@ -630,15 +726,37 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
 
   function templateTargets(type: string, value: unknown) {
     const selected = new WeakMap<object, Map<string, string | undefined>>();
+    let verified: Normalized | undefined;
     let remaining: number = normalizationCaps.work;
     const spend = (count: number) => (remaining -= count) >= 0;
-    return (field: string) => walk({ type, value, origin: '' }, field.split('.'), 'parent', (type, object) => {
-      if (types.get(type)?.kind !== 'Union' && !Object.hasOwn(object, '$type')) return;
+    function select(id: string, object: Record<string, unknown>) {
       let byType = selected.get(object);
       if (!byType) selected.set(object, byType = new Map());
-      if (!byType.has(type)) byType.set(type, templateVariant(type, object, spend));
-      return byType.get(type);
-    }).ids;
+      if (!byType.has(id)) {
+        const union = types.get(id)?.kind === 'Union';
+        const variant = union || Object.hasOwn(object, '$type') ? templateVariant(id, object, spend) : undefined;
+        if (!verified && !Object.hasOwn(object, '$type')) {
+          const candidates = variant ? [variant] : union ? variants(id) : [id];
+          for (const candidate of candidates) {
+            if (!spend(1)) break;
+            if (types.get(candidate)?.kind === 'Model' && inferSubtype(candidate, properties(candidate), object, spend)) {
+              verified = normalize(value, type);
+              break;
+            }
+          }
+        }
+        byType.set(id, variant);
+      }
+      return byType.get(id);
+    }
+    return (field: string) => {
+      const binding = { type, value, origin: '' }, path = field.split('.');
+      const previous = verified;
+      const target = walk(binding, path, 'parent', select, previous?.value);
+      // При первом найденном дискриминаторе проверка всего шаблона уже
+      // знает, принял ли его исходный тип и какой подтип сохранился.
+      return verified?.value && verified !== previous ? walk(binding, path, 'parent', select, verified.value).ids : target.ids;
+    };
   }
 
   return {

@@ -287,8 +287,15 @@ async function readFeature(root: string, file: string) {
   return parseFeature(await readFile(target, 'utf8'), rel.split(sep).join('/'));
 }
 
+class BlockedFixture extends Error {
+  constructor(readonly cause: number, readonly type: string) { super(); }
+}
+
 export async function runScenarios(ir: Spec | null | undefined, { root, features = [], thresholds = {},
-    measureCoverage = true, ...fixtures }: ScenarioOptions, accepts?: (scenario: ParsedScenario) => boolean) {
+    measureCoverage = true, ...fixtures }: ScenarioOptions, accepts?: (scenario: ParsedScenario) => boolean, subtypeBlocking?: {
+      causeOf: (type: string) => number | undefined;
+      skip: (scenario: ParsedScenario, cause: number, type: string) => void;
+    }) {
   const loadFixtures = fixtureResolver(root, copyFixtureOptions(fixtures));
   const diagnostics: Diagnostic[] = [], scenarios: Scenario[] = [];
   const graph: ScenarioGraph = contractGraph();
@@ -316,10 +323,19 @@ export async function runScenarios(ir: Spec | null | undefined, { root, features
         }
       }
       if (item.status === 'parsed' && (!accepts || accepts(item)) && ir) {
-        simulator ??= createSimulator(ir);
-        const result = simulator.run(item, graph);
-        for (const diagnostic of result.diagnostics) diagnostics.push(diagnostic);
-        scenarios.push(result.scenario);
+        simulator ??= createSimulator(ir, subtypeBlocking && (id => {
+          const cause = subtypeBlocking.causeOf(id);
+          if (cause !== undefined) throw new BlockedFixture(cause, id);
+        }));
+        try {
+          const result = simulator.run(item, graph);
+          for (const diagnostic of result.diagnostics) diagnostics.push(diagnostic);
+          scenarios.push(result.scenario);
+        } catch (error) {
+          if (!(error instanceof BlockedFixture) || !subtypeBlocking) throw error;
+          subtypeBlocking.skip(item, error.cause, error.type);
+          scenarios.push(item);
+        }
       } else {
         scenarios.push(item);
       }

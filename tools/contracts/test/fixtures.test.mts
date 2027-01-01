@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { analyzeBoundaries, analyzeSpec, compileSpec, evaluateCondition, parseFeature, simulate } from '../src/index.mjs';
 import { traceCalls } from '../src/trace.mjs';
-import { typeIndex } from '../src/trace-types.mjs';
+import { normalizationCaps, typeIndex } from '../src/trace-types.mjs';
+import { fixtureType } from '../src/fixture-values.mjs';
 
 const prelude = 'import "@spec-validation/contracts"; using Spec; namespace App;\n';
 const parse = (text: string) => parseFeature('Feature: X\n Scenario: Y\n' + text);
@@ -115,6 +116,132 @@ test('Вложенный наследник сохраняет тип, поля 
   run(good.replace('"$type":"App.Child",', ''), 'TYPE_MISMATCH');
   run(good.replace('= ' + child, '= ' + child.replace('"n":1', '"n":0')), 'INVARIANT_FAILED');
   run('When I call App.child(c=' + child.replace('Child', 'Sibling') + ') as x\nThen x is void', 'TYPE_MISMATCH');
+});
+
+test('Лишнее поле и обязательный дискриминатор определяют именованного наследника', async t => {
+  const { run, ir } = await fixture(t, `
+    scalar Category extends string;
+    @invariant(#{gt: #[#{path: "self.count"}, 0]})
+    model Entry { category: Category; @minLength(3) code: string; count: int32; }
+    @invariant(#{ne: #[#{path: "self.detail"}, "locked"]})
+    model Detailed extends Entry { detail: string; }
+    model Saved extends Detailed { category: "saved"; code: string; }
+    model Clean extends Entry { category: "clean"; }
+    model Named extends Entry { category: "named"; label: string; }
+    model Packet { entries: Entry[]; }
+    @requires(#{\`is\`: #[#{path:"arg.input.entries.0"},"App.Saved"]})
+    @ensures(#{\`is\`: #[#{path:"result"},"App.Saved"]})
+    op route(input: Packet): Entry;
+    op use(value: Saved): void;
+  `);
+  const sample = '{"detail":"box","category":"saved","code":"ref","count":1}';
+  const given = `Given a App.Packet {"entries":[${sample}]} as input
+When I call App.route(input=$input) as entry
+Then entry is App.Entry = ${sample}
+When I call App.use(value=$entry) as done
+Then done is void`;
+  run(given);
+  run(given.replace('"box"', '"locked"'), 'INVARIANT_FAILED');
+  run(given.replace('"count":1', '"count":0'), 'INVARIANT_FAILED');
+  assert.match(run(given.replace('"code":"ref"', '"code":"r"'), 'TYPE_MISMATCH').error.message, /minLength=3/);
+  for (const replacement of ['"named"', '"unlisted"']) run(given.replace('"saved"', replacement), 'TYPE_MISMATCH');
+  run(given.replace('"category":', '"$type":"App.Entry","category":'), 'TYPE_MISMATCH');
+  const root = JSON.parse(sample);
+  const index = typeIndex(ir);
+  const { value } = index.normalize(root, 'App.Entry');
+  assert.equal(fixtureType(value), 'App.Saved');
+  assert.equal(Object.hasOwn(value, '$type'), false);
+  assert.equal(fixtureType(index.normalize({ category: 'clean', code: 'ref', count: 1 }, 'App.Entry').value), 'App.Entry');
+  assert.ok(index.normalize({ ...root, stray: true }, 'App.Entry').error);
+});
+
+test('Вложенное лишнее поле запускает сужение в том числе для составной ссылки', async t => {
+  const { run } = await fixture(t, `
+    model Key {}
+    model GroupKey extends Key { group: string; }
+    model RecordKey extends GroupKey { record: string; }
+    model Entry { category: string; key?: Key; }
+    @invariant(#{ne: #[#{path:"self.key.group"}, "locked"]})
+    model Changed extends Entry { category: "change"; key: RecordKey; }
+    model Shell { items: [Entry | null]; }
+    @requires(#{\`is\`: #[#{path:"arg.input.items.0"},"App.Changed"]})
+    op send(input: Shell): void;
+    op use(value: RecordKey): void;
+  `);
+  const steps = `Given a string "notes" as group
+Given a "change" "change" as category
+Given a App.Entry {"category":"change","key":{"group":"notes","record":"draft"}} as entry
+When I call App.send(input={"items":[{"key":{"group":$group,"record":"draft"},"category":$category}]}) as x
+Then x is void
+When I call App.use(value=$entry.key) as y
+Then y is void`;
+  const { scenario } = run(steps);
+  assert.ok(scenario.hits.conditions.length);
+  run(steps.replace('a "change" "change"', 'a string "change"'), 'TYPE_MISMATCH');
+  run(steps.replace('"notes"', '"locked"'), 'INVARIANT_FAILED');
+  run(steps.replace('"record":"draft"', '"record":1'), 'TYPE_MISMATCH');
+});
+
+test('Переопределённый массив сохраняет инвариант типа поля предка', async t => {
+  const { run } = await fixture(t, `
+    @invariant(#{unique: #{path: "self"}})
+    model Codes is Array<string>;
+    model Entry { kind: string; items: Codes; }
+    model Saved extends Entry { kind: "save"; items: string[]; detail: string; }
+    op use(value: Entry): void;
+  `);
+  const sample = '{"kind":"save","items":["a","b"],"detail":"ok"}';
+  const steps = (type: string, value: string) => `Given a App.${type} ${value} as input
+When I call App.use(value=$input) as done
+Then done is void`;
+  const tagged = sample.replace('{', '{"$type":"App.Saved",');
+  for (const [type, value] of [['Entry', sample], ['Entry', tagged], ['Saved', sample]]) {
+    assert.ok(run(steps(type, value)).scenario.hits.conditions.some(rule => rule.startsWith('App.Codes@')));
+    const rejected = run(steps(type, value.replace('"b"', '"a"')), 'INVARIANT_FAILED');
+    assert.match(rejected.error.rule, /^App\.Codes@/u);
+  }
+});
+
+test('Превышение бюджета индекса подтипов выдаёт причину ограничения', () => {
+  const kind = { name: 'kind', type: 'string', optional: false };
+  const types = [
+    { id: 'Entry', kind: 'Model', properties: [kind] },
+    { id: 'Saved', kind: 'Model', base: 'Entry', properties: Array(normalizationCaps.work).fill(kind) },
+  ];
+  const result = typeIndex({ types }).normalize({ kind: 'save', detail: 'ok' }, 'Entry');
+  assert.equal(result.reason, 'type-limit');
+  assert.equal(result.resource, 'normalization-work');
+});
+
+test('Проверка блокировок подтипов использует отдельный бюджет обхода готовой фикстуры', () => {
+  const index = typeIndex({ types: [] }, () => {});
+  const data = Array(250_000).fill('sample');
+  const result = index.normalize(data, 'string[]');
+  assert.equal(result.error, undefined);
+  assert.equal(result.value.length, data.length);
+  const tooLarge = Array(normalizationCaps.work).fill('sample');
+  assert.equal(index.normalize(tooLarge, 'unknown').resource, 'normalization-work');
+});
+
+test('Метка подтипа учитывает неоднозначность, противоречия и знак нуля', () => {
+  const field = (name: string, type: string, optional = false) => ({ name, type, optional });
+  const model = (id: string, properties: ReturnType<typeof field>[], base?: string) => ({ id, kind: 'Model', properties, base });
+  const root = ['kind', 'mode'].map(name => field(name, 'numeric'));
+  const zero = [field('kind', 'Kinds.zero'), field('mode', '2'), field('name', 'string')];
+  const other = [field('kind', '1'), field('mode', '3'), field('label', 'string')];
+  const types = [model('Root', root), model('Zero', zero, 'Root'), model('Other', other, 'Root'),
+    { id: 'Kinds', kind: 'Enum', members: ['Kinds.zero'], values: [0] }];
+  const input = { kind: -0, mode: 2, name: 'test' };
+  const normalize = (types, value = input) => typeIndex({ types }).normalize(value, 'Root');
+  assert.equal(fixtureType(normalize(types).value), 'Zero');
+  assert.ok(normalize(types, { ...input, mode: 3 }).error);
+  const duplicate = model('Duplicate', [...zero.slice(0, 2), field('extra', 'string')], 'Root');
+  assert.ok(normalize([...types, duplicate]).error);
+  assert.equal(fixtureType(normalize([...types, { ...duplicate, template: true }]).value), 'Zero');
+  assert.equal(fixtureType(normalize([...types, { ...duplicate, anonymous: true }]).value), 'Zero');
+  assert.ok(normalize([types[0], model('Zero', [field('kind', '0'), ...root.slice(1), zero[2]], 'Root')]).error);
+  assert.ok(normalize([types[0], model('Zero', [...root, zero[2]], 'Root')]).error);
+  assert.ok(normalize([types[0], model('Zero', [...zero, field('$type', 'string', true)], 'Root'), types[3]]).error);
 });
 
 test('Тег выбирает единственный инвариант при совпадающих формах union', async t => {

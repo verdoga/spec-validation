@@ -4,7 +4,7 @@ import { prepareGraph } from './contract-graph.mjs';
 import { causeDiagnostics, solePartialCauses, type PartialCause } from './partial-causes.mjs';
 import { contractDependencies } from './partial-dependencies.mjs';
 import { protocolOf } from './termination.mjs';
-import { arrayType } from './trace-types.mjs';
+import { arrayType, useFixtureSubtypeSource } from './trace-types.mjs';
 import type { Diagnostic, Operation, Spec, StructuralGraph } from './model.mjs';
 
 interface BlockedTarget {
@@ -181,6 +181,8 @@ function projection(ir: Spec, analysis: StaticAnalysis, blockers: readonly Diagn
     spec.structural = structuralProjection(ir.structural, keep, context.shellKinds, context.containment);
   }
   const replaySpec: Spec = { ...spec, types: replayTypes, rules: replayRules };
+  useFixtureSubtypeSource(spec, ir);
+  useFixtureSubtypeSource(replaySpec, ir);
 
   function analysisGraph(source: MultiDirectedGraph | undefined) {
     if (!source) return;
