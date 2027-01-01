@@ -4,6 +4,7 @@ import { AstBuilder, compile, Errors, GherkinClassicTokenMatcher, Parser } from 
 import { IdGenerator, type FeatureChild, type Location, type Pickle, type PickleStep } from '@cucumber/messages';
 import { contractGraph } from './contract-graph.mjs';
 import { measure, type Thresholds } from './coverage.mjs';
+import { givenValueStart, readStepType } from './gherkin-type.mjs';
 import { createSimulator } from './trace.mjs';
 import { violationTarget } from './trace-snapshots.mjs';
 import { validTiming } from './timing.mjs';
@@ -36,7 +37,9 @@ const id = String.raw`[\p{L}_][\p{L}\p{N}_]*`;
 const path = id + '(?:\\.' + id + ')*';
 const reference = id + '(?:\\.(?:' + id + '|[0-9]+))*';
 const argument = '(?:' + id + '::arg\\.)?' + reference;
-const type = '(?:"(?:[^"\\\\]|\\\\.)*"|\\S+)';
+const givenPrefix = /^(?:a|an|значение) /u;
+const givenAlias = new RegExp(' (?:as|как) (' + id + ')$', 'u');
+const resultPrefix = new RegExp('^(' + id + ') (?:is|имеет тип) ', 'u');
 // Только фиксированные шаблоны словаря. Текст шагов в ключи не попадает.
 const patterns = new Map<string, RegExp>();
 function match(str: string, regex: string) {
@@ -158,8 +161,16 @@ function readStep({ type: kind, text, argument }: PickleStep): Step {
   if (kind === 'Context') {
     m = match(text, '(?:time|время) ([0-9]+)');
     if (m && Number.isSafeInteger(Number(m[1]))) return { action: 'time', time: Number(m[1]) };
-    m = match(text, '(?:a|an|значение) (' + type + ') (.+) (?:as|как) (' + id + ')');
-    if (m) return { action: 'given', type: m[1], value: json(m[2]), alias: m[3] };
+    const prefix = givenPrefix.exec(text), suffix = prefix && givenAlias.exec(text);
+    if (prefix && suffix) {
+      const body = text.slice(prefix[0].length, suffix.index).trimEnd();
+      const start = givenValueStart(body);
+      const before = body.slice(0, start), name = before.trimEnd();
+      if (name.length === before.length) throw Error('Между типом и значением нужен пробел');
+      const { type, end } = readStepType(name);
+      if (end !== name.length) throw Error('Некорректная запись типа в шаге');
+      return { action: 'given', type, value: json(body.slice(start)), alias: suffix[1] };
+    }
   }
   if (kind === 'Action') {
     m = match(text, '(?:I call|вызываю) (' + path + ')' + String.raw`\(((?:"(?:[^"\\]|\\.)*"|[^")])*)\)`
@@ -175,9 +186,12 @@ function readStep({ type: kind, text, argument }: PickleStep): Step {
       if (!validTiming(value)) throw Error('Ожидаются неотрицательные целые duration, retries или scheduledFrom');
       return { action: 'timing', alias: m[1], value };
     }
-    m = match(text, '(' + id + ') (?:is|имеет тип) (' + type + ')(?:\\s+=\\s+(.+))?');
+    m = resultPrefix.exec(text);
     if (m) {
-      return { action: 'result', alias: m[1], type: m[2], ...(m[3] ? structuredObservation(m[3], reference) : {}) };
+      const body = text.slice(m[0].length);
+      const { type, end } = readStepType(body);
+      const observed = end < body.length ? structuredObservation(body.slice(end + 1).trim(), reference) : {};
+      return { action: 'result', alias: m[1], type, ...observed };
     }
     m = match(text, '(?:violation|нарушение) ([A-Za-z][A-Za-z0-9_.-]*)');
     if (m) return { action: 'violation', code: m[1] };
