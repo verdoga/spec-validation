@@ -1,5 +1,5 @@
 import { contractGraph } from './contract-graph.mjs';
-import { dynamicReturnIndex, inputElements, parameterName, returnPosition } from './parent-flow.mjs';
+import { availableOutcomeIndex, dynamicReturnIndex, inputElements, parameterName, returnPosition } from './parent-flow.mjs';
 import { repeating, stopOutcomes } from './iterations.mjs';
 import { createSimulator } from './trace.mjs';
 import { resultReferences } from './trace-references.mjs';
@@ -12,7 +12,14 @@ import type { Rule, SourceLocation, Spec } from './model.mjs';
 import type { AddEdge, Scenario, ScenarioGraph } from './scenario-model.mjs';
 
 type Edge = NonNullable<Parameters<AddEdge>[3]>;
-interface Series { count: number; first: Map<string, number>; stop?: number }
+interface Series {
+  count: number;
+  first: Map<string, number>;
+  firstMissingOutcome?: number;
+  calls: Map<number, Invocation>;
+  stop?: number;
+  available?: { count: number; last: Map<string, Invocation> } | null;
+}
 interface RepeatedCalls {
   calls: Invocation[];
   selected?: Map<CallOutcome | undefined, Invocation[]>;
@@ -27,8 +34,29 @@ interface Invocation {
   site?: Site;
   iteration?: number;
   planIndex?: number;
+  callIndex?: number;
+  returnAt?: number;
+  outcomeOrder?: number;
   returnSites?: Map<Site, Series>;
   repeatedSites?: Map<Site, RepeatedCalls>;
+}
+
+function availableReturns(series: Series, parent: Invocation) {
+  const before = parent.returnAt, outcomeOrder = parent.outcomeOrder;
+  if (before === undefined || !Number.isSafeInteger(before) || outcomeOrder === undefined || outcomeOrder < 0 ||
+      !Number.isSafeInteger(outcomeOrder) || series.calls.size !== series.count) return null;
+  const last = new Map<string, Invocation>();
+  let count = 0, previous = -1;
+  for (let position = 0; position < series.count && position <= series.stop!; position++) {
+    const call = series.calls.get(position);
+    if (!call || call.callIndex === undefined || !Number.isSafeInteger(call.callIndex) || call.callIndex <= previous) return null;
+    if (call.callIndex >= before) break;
+    previous = call.callIndex;
+    if (call.outcomeOrder === undefined || !Number.isSafeInteger(call.outcomeOrder) || call.outcomeOrder < -1) return null;
+    count++;
+    if (call.outcome !== undefined && call.outcomeOrder < outcomeOrder) last.set(call.outcome, call);
+  }
+  return { count, last };
 }
 
 function matchesReturnIndex(index: number | string | undefined, edge: Edge, from: Invocation, to: Invocation) {
@@ -36,11 +64,19 @@ function matchesReturnIndex(index: number | string | undefined, edge: Edge, from
   if (!dynamicReturnIndex(index)) return position === (index ?? 0);
   const series = from.site && to.returnSites?.get(from.site), count = edge.returnCount;
   if (!series || count === undefined || !Number.isSafeInteger(count) || count < 1 || count > series.count) return false;
+  if (series.firstMissingOutcome !== undefined && series.firstMissingOutcome < count) return false;
   if (series.stop === undefined) {
     series.stop = Infinity;
     for (const outcome of stopOutcomes(from.site!.rule.args[2])) {
       series.stop = Math.min(series.stop, series.first.get(outcome) ?? Infinity);
     }
+  }
+  if (availableOutcomeIndex(index)) {
+    if (series.available === undefined) series.available = availableReturns(series, to);
+    const available = series.available;
+    return !!available && count === available.count && (index === 'anyOutcome'
+      ? position < count && series.calls.get(position) === from && from.outcomeOrder! < to.outcomeOrder!
+      : available.last.get(from.outcome!) === from);
   }
   const first = from.outcome === undefined ? undefined : series.first.get(from.outcome);
   return count <= series.stop + 1 && position === returnPosition(index, count, first);
@@ -177,7 +213,8 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
       return;
     }
     calls.set(id, { id, operation: node.operation, outcome: node.outcome, outcomeValue: node.outcomeValue, source: node.source,
-      parent, site, iteration: edge.iteration, planIndex: edge.planIndex });
+      parent, site, iteration: edge.iteration, planIndex: edge.planIndex,
+      callIndex: node.callIndex, returnAt: node.returnAt, outcomeOrder: node.outcomeOrder });
   });
   for (const call of calls.values()) {
     const { site, outcome, iteration: position } = call;
@@ -189,12 +226,14 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
       if (!sites.has(site)) sites.set(site, { calls: [] });
       sites.get(site)!.calls.push(call);
     }
-    if (!site.dynamicReturn || outcome === undefined || position === undefined || !Number.isSafeInteger(position) || position < 0) continue;
+    if (!site.dynamicReturn || position === undefined || !Number.isSafeInteger(position) || position < 0) continue;
     const sites = parent.returnSites ??= new Map<Site, Series>();
-    if (!sites.has(site)) sites.set(site, { count: 0, first: new Map() });
+    if (!sites.has(site)) sites.set(site, { count: 0, first: new Map(), calls: new Map() });
     const series = sites.get(site)!;
     series.count++;
-    series.first.set(outcome, Math.min(position, series.first.get(outcome) ?? Infinity));
+    series.calls.set(position, call);
+    if (outcome === undefined) series.firstMissingOutcome = Math.min(position, series.firstMissingOutcome ?? Infinity);
+    else series.first.set(outcome, Math.min(position, series.first.get(outcome) ?? Infinity));
   }
 
   const stateOwners = new Set([...index.stateFlows.values()].map(info => info.rule.owner));

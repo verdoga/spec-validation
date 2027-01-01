@@ -225,6 +225,38 @@ And q is void`;
   assert.deepEqual(swapped.findings.map(f => f.code), ['resource.unmatched-release', 'resource.leak']);
 });
 
+test('возврат из серии передаёт ровно один из приобретённых экземпляров ресурса', async t => {
+  const parent = (name: string, selector: string) => `
+    @call(S.take,open,{count:2})
+    @returnFlow(S.take,Ticket,Envelope,{index:"${selector}",targetField:"ticket"})
+    op ${name}():Envelope;`;
+  const ir = await fixture(t, ticket + `
+    model Envelope { ticket: Ticket; }
+    enum S { take, drop }
+    @call(S.drop,close)
+    @inputFlow(put::parameters.envelope,S.drop,close::parameters.ticket,{field:"ticket"})
+    op put(envelope:Envelope):void;
+  ` + parent('chooseAny', 'anyOutcome') + parent('chooseLatest', 'lastOutcome'));
+  for (const [operation, selected, other] of [['chooseAny', 'a', 'b'], ['chooseAny', 'b', 'a'], ['chooseLatest', 'b', 'a']]) {
+    const report = run(ir, `When I call App.${operation}() as p
+And I call App.open() as a at p.App.S.take
+Then a is App.Ticket = {"id":"same"}
+When I call App.open() as b at p.App.S.take
+Then b is App.Ticket = {"id":"same"}
+And p is App.Envelope = {"ticket":$${selected}}
+When I call App.put(envelope=$p) as q
+And I call App.close(ticket=$q::arg.envelope.ticket) as c at q.App.S.drop
+Then c is void
+And q is void
+When I call App.close(ticket=$${other}) as remaining
+Then remaining is void`);
+    assert.ok(report.findings.some(finding => finding.code === 'resource.unknown' && finding.scenario === undefined));
+    assert.deepEqual(report.findings.filter(finding => finding.scenario), []);
+    assert.deepEqual(report.events.map(event => event.instance), ['a', 'b', selected, other]);
+    assert.deepEqual([report.acquired, report.released], [2, 2]);
+  }
+});
+
 test('происхождение ключа ресурса определяется по фактическому исходу группы', async t => {
   const ir = await fixture(t, `scalar Ticket;
     enum S { take, drop }

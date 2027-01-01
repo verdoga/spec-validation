@@ -74,7 +74,8 @@ export interface EvaluatedScenario extends Scenario {
 type ScenarioNode = Located & (
   | { kind: 'scenario'; name?: string; status: SimulationStatus }
   | { kind: 'given' | 'snapshot'; type: string }
-  | { kind: 'invocation'; operation: string; outcome?: string; outcomeValue?: boolean; status: SimulationStatus }
+  | { kind: 'invocation'; operation: string; outcome?: string; outcomeValue?: boolean; status: SimulationStatus;
+      callIndex?: number; returnAt?: number; outcomeOrder?: number }
   | { kind: 'state' | 'operation' }
   | ({ kind: 'timing'; time?: number } & TimingValue)
 );
@@ -156,6 +157,7 @@ export interface Site {
   unknownBooleanOutcome?: Call;
   positions?: number[];
   returnCount?: number;
+  lastAvailableOutcomes?: Map<string, Call | undefined>;
   availableAt?: number;
 }
 export interface CallContext extends EvaluationContext {

@@ -338,17 +338,19 @@ function batch(...lines: string[]) {
   return 'Feature: Batch\n  Scenario: Write\n' + lines.join('\n').split('\n').map(line => '    ' + line).join('\n');
 }
 
-test('stopOn оставляет второй вызов источником возврата для обоих способов выбора', async t => {
+test('stopOn оставляет второй вызов источником возврата для каждого символьного селектора', async t => {
   const parent = (name: string, index: string) => `
     @call(S.write,write,{forEach:"arg.files",parameter:write::parameters.file,stopOn:FileFailure})
     @call(S.other,write)
     @returnFlow(S.write,FileFailure,string,{index:"${index}",field:"file"})
     op ${name}(files:string[]):string;`;
-  const { ir } = await fixture(t, repeatedWrite + parent('chooseLast', 'last') + parent('chooseFirst', 'firstOutcome'));
+  const selectors = [['chooseLast', 'last'], ['chooseFirst', 'firstOutcome'],
+    ['chooseAny', 'anyOutcome'], ['chooseLatestFailure', 'lastOutcome']];
+  const { ir } = await fixture(t, repeatedWrite + selectors.map(([operation, index]) => parent(operation, index)).join(''));
   const analysis = analyzeSpec(ir);
   const one = writeStep('a', 'a', 'Written'), two = writeStep('b', 'b', 'FileFailure');
   const extra = writeStep('c', 'c', 'FileFailure'), other = writeStep('x', 'x', 'FileFailure', 'other');
-  for (const [operation, index] of [['chooseLast', 'last'], ['chooseFirst', 'firstOutcome']]) {
+  for (const [operation, index] of selectors) {
     const start = 'When I call App.' + operation + '(files=["a","b","c"]) as p';
     const finish = 'Then p is string = $b.file';
     const result = run(ir, batch(start, one, two, other, finish));
@@ -374,6 +376,63 @@ test('stopOn оставляет второй вызов источником в�
   }
 });
 
+test('выбор исхода повторного шага проверяет конкретный вызов и вложенный путь', async t => {
+  const parent = (name: string, index: string) => `
+    @call(S.write,write,{forEach:"arg.files",parameter:write::parameters.file})
+    @call(S.other,write)
+    @returnFlow(S.write,FileFailure,Reply,{index:"${index}",field:"file",targetField:"detail.file"})
+    op ${name}(files:string[]):Reply;`;
+  const { ir } = await fixture(t, repeatedWrite + 'model Reply { detail: { file:string; }; }' +
+    parent('chooseAny', 'anyOutcome') + parent('chooseLatestFailure', 'lastOutcome'));
+  const any = 'When I call App.chooseAny(files=["a","b","c","d","e"]) as p';
+  const latest = any.replace('chooseAny', 'chooseLatestFailure');
+  const steps = [writeStep('a', 'a', 'Written'), writeStep('b', 'b', 'FileFailure'),
+    writeStep('c', 'c', 'Written'), writeStep('d', 'd', 'FileFailure'), writeStep('e', 'e', 'Written'),
+    writeStep('x', 'x', 'FileFailure', 'other')];
+  const result = (value: string) => 'Then p is App.Reply = {"detail":{"file":' + value + '}}';
+  for (const start of [any, latest]) {
+    const { graph, scenario } = run(ir, batch(start, ...steps, result('$d.file')));
+    const edge = graph.findEdge((_, attr) => attr.kind === 'dataFlow')!;
+    assert.equal(graph.getEdgeAttribute(edge, 'returnCount'), 5);
+    assert.equal(graph.getEdgeAttribute(edge, 'targetField'), 'detail.file');
+    assert.equal(analyzeDataFlow(ir, { graph }).transfers.linked, 1);
+    const attrs = { ...graph.getEdgeAttributes(edge) };
+    graph.dropEdge(edge);
+    graph.addDirectedEdge(scenario.id + '/b', scenario.id + '/p', attrs);
+    assert.equal(analyzeDataFlow(ir, { graph }).transfers.linked, start === any ? 1 : 0);
+    assert.equal(analyzeDataFlow(ir, { graph, scenarios:[scenario] }).transfers.linked, 0);
+    graph.removeNodeAttribute(scenario.id + '/d', 'outcome');
+    const incomplete = analyzeDataFlow(ir, { graph });
+    assert.equal(incomplete.transfers.linked, 0);
+    assert.deepEqual(incomplete.findings.filter(f => f.code === 'DATAFLOW_UNDECLARED').map(f => f.from), [scenario.id + '/b']);
+    for (const value of ['$e.file', '$x.file', '$d.note', '"same"']) {
+      run(ir, batch(start, ...steps, result(value)), 'FLOW_ORIGIN');
+    }
+    run(ir, batch(start.replace('["a","b","c","d","e"]', '["a"]'), steps[0], steps[5], result('$x.file')), 'FLOW_ORIGIN');
+  }
+  run(ir, batch(any, ...steps, result('$b.file')));
+  run(ir, batch(latest, ...steps, result('$b.file')), 'FLOW_ORIGIN');
+
+  // Проверка Then для d после возврата, хотя вызов d уже начался.
+  const [startD, finishD] = steps[3].split('\n');
+  const [startB, finishB] = steps[1].split('\n');
+  for (const start of [any, latest]) {
+    const prefix = [start, ...steps.slice(0, 3), startD, steps[4], steps[5]];
+    const { graph, scenario } = run(ir, batch(...prefix, result('$b.file'), finishD));
+    run(ir, batch(...prefix, result('$d.file'), finishD), 'INVALID_REFERENCE');
+    assert.equal(analyzeDataFlow(ir, { graph }).transfers.linked, 1);
+    const edge = graph.findEdge((_, attr) => attr.kind === 'dataFlow')!;
+    const attrs = { ...graph.getEdgeAttributes(edge) };
+    assert.equal(attrs.returnCount, 5);
+    graph.setEdgeAttribute(edge, 'returnCount', 4);
+    assert.equal(analyzeDataFlow(ir, { graph }).transfers.linked, 0);
+    graph.dropEdge(edge);
+    graph.addDirectedEdge(scenario.id + '/d', scenario.id + '/p', attrs);
+    assert.equal(analyzeDataFlow(ir, { graph }).transfers.linked, 0);
+    run(ir, batch(start, steps[0], startB, steps[2], steps[3], finishB, steps[4], steps[5], result('$d.file')));
+  }
+});
+
 test('первый подходящий вызов и последний вызов различаются при продолжении обхода', async t => {
   const parent = (name: string, index: string) => `
     @call(S.write,write,{forEach:"arg.files",parameter:write::parameters.file})
@@ -387,6 +446,9 @@ test('первый подходящий вызов и последний выз�
   const fromSecond = 'Then p is string = $b.file', fromThird = 'Then p is string = $c.file';
   const acceptedFirst = run(ir, batch(first, one, two, three, fromSecond));
   const acceptedLast = run(ir, batch(last, one, two, three, fromThird));
+  const incompleteFirst = acceptedFirst.graph.copy();
+  incompleteFirst.removeNodeAttribute(acceptedFirst.scenario.id + '/c', 'outcome');
+  assert.equal(analyzeDataFlow(ir, { graph:incompleteFirst }).transfers.linked, 0);
   run(ir, batch(first, one, two, three, fromThird), 'FLOW_ORIGIN');
   run(ir, batch(last, one, two, three, fromSecond), 'FLOW_ORIGIN');
   run(ir, batch(last, one, two, three.replace('FileFailure', 'Written'), fromSecond), 'FLOW_ORIGIN');
@@ -400,6 +462,8 @@ test('первый подходящий вызов и последний выз�
   assert.equal(stale.transfers.linked, 0);
   assert.equal(stale.transfers.status, 'partial');
   assert.ok(stale.diagnostics.some(d => d.code === 'DATAFLOW_GRAPH'));
+  late.graph.removeNodeAttribute(late.scenario.id + '/c', 'outcome');
+  assert.equal(analyzeDataFlow(ir, { graph:late.graph }).transfers.linked, 1);
 
   // Имитируем подмену ребра между двумя вызовами с тем же типом и значением.
   for (const [result, wrong] of [[acceptedFirst, 'c'], [acceptedLast, 'b']] as const) {

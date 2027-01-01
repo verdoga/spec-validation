@@ -332,7 +332,9 @@ function graphTrace(graph: ScenarioGraph, item: Scenario, calls: Call[], status:
     const id = key(step.alias);
     const plan = confirmed && call.planIndex !== undefined && { planIndex: call.planIndex };
     const outcomeValue = type === 'boolean' && typeof call.result === 'boolean' ? { outcomeValue: call.result } : {};
-    graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, ...outcomeValue, status, source: step.source });
+    const order = { callIndex: context.index, outcomeOrder: call.outcomeOrder ?? -1,
+      ...(call.returnAt !== undefined && { returnAt: call.returnAt }) };
+    graph.addNode(id, { kind: 'invocation', operation: op.id, outcome: type, ...outcomeValue, ...order, status, source: step.source });
     graph.mergeNode(op.id, { kind: 'operation' });
     timingEdges(call, confirmed, edge, key, graph);
     edge(id, 'invokes', op.id);

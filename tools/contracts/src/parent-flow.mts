@@ -5,7 +5,9 @@ import { predicate } from './rule-predicate.mjs';
 import type { Operation, ReportRule, Rule } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
-export type ReturnIndex = number | 'last' | 'firstOutcome';
+type AvailableOutcomeIndex = 'anyOutcome' | 'lastOutcome';
+type PositionIndex = number | 'last' | 'firstOutcome';
+export type ReturnIndex = PositionIndex | AvailableOutcomeIndex;
 
 interface Flow {
   origin: string;
@@ -48,8 +50,11 @@ export function returnDestinations(report: ReportRule) {
   };
 }
 
-export const dynamicReturnIndex = (index: unknown): index is 'last' | 'firstOutcome' =>
-  index === 'last' || index === 'firstOutcome';
+export const availableOutcomeIndex = (index: unknown): index is AvailableOutcomeIndex =>
+  index === 'anyOutcome' || index === 'lastOutcome';
+
+export const dynamicReturnIndex = (index: unknown): index is Exclude<ReturnIndex, number> =>
+  index === 'last' || index === 'firstOutcome' || availableOutcomeIndex(index);
 
 export function validReturnIndex(index: unknown, call?: CallOptions) {
   if (index === undefined) return !repeating(call);
@@ -58,7 +63,7 @@ export function validReturnIndex(index: unknown, call?: CallOptions) {
     (call?.forEach !== undefined || call?.sequence !== undefined || index < (call?.count ?? 1));
 }
 
-export function returnPosition(index: ReturnIndex | undefined, count: number, first?: number) {
+export function returnPosition(index: PositionIndex | undefined, count: number, first?: number) {
   const position = index === 'last' ? count - 1 : index === 'firstOutcome' ? first : index ?? 0;
   if (typeof position === 'number' && Number.isSafeInteger(position) && position >= 0 && position < count) return position;
 }
@@ -104,7 +109,7 @@ export function checkParentFlow(rule: Rule, { ops, lookup, flowTypes, targetType
       return fail('result', 'Проверьте исходы родителя и шага ' + name);
     }
     if (!validReturnIndex(options.index, call.args[2])) {
-      return fail('index', 'Укажите номер вызова ' + name + ' с нуля, "last" или "firstOutcome"');
+      return fail('index', 'Укажите номер вызова ' + name + ' с нуля, "last", "firstOutcome", "anyOutcome" или "lastOutcome"');
     }
     provided = b;
     expected = c;

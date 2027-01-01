@@ -1,4 +1,5 @@
-import { dynamicReturnIndex, inputElements, parameterName, projection, returnPosition, type ReturnIndex } from './parent-flow.mjs';
+import { availableOutcomeIndex, dynamicReturnIndex, inputElements, parameterName, projection, returnPosition,
+  type ReturnIndex } from './parent-flow.mjs';
 import { firstStop, positions } from './trace-iterations.mjs';
 import { resultReferences, suppliedReference } from './trace-references.mjs';
 
@@ -47,15 +48,35 @@ export function checkReturn(rule: Rule, call: Call, hit: Hit, stop: Stop, index:
   const targetField = options?.targetField ?? '';
   const site = call.sites!.get(source)!;
   const count = returnCount(site, call.returnAt);
-  const first = options?.index === 'firstOutcome' ? site.outcomes.get(type)?.[0]?.context.iteration?.index : undefined;
-  const position = returnPosition(options?.index, count, first);
-  const child = position === undefined ? undefined : site.all[position];
-  const valid = child && child.type === type;
-  if (replace && (!valid || (child.outcomeOrder ?? -1) >= call.outcomeOrder! || options?.field &&
-    index.project({ type, value: child.result, origin: child.step.alias }, options.field.split('.')).error)) return;
   const actual = resultReferences(call.step.expected).find(binding => binding.targetField === targetField);
-  if (!valid || actual?.ref !== child.step.alias + projection(options)) {
-    const selection = position ?? options?.index ?? 0;
+  const selector = options?.index;
+  const available = (child: Call) => (child.outcomeOrder ?? -1) < call.outcomeOrder!;
+  const projects = (child: Call) => !options?.field ||
+    index.project({ type, value: child.result, origin: child.step.alias }, options.field.split('.')).error === undefined;
+  let child: Call | undefined;
+  if (availableOutcomeIndex(selector)) {
+    const belongs = (candidate: Call) => {
+      const position = candidate.context.iteration!.index;
+      return position < count && site.all[position] === candidate && candidate.type === type && available(candidate);
+    };
+    if (selector === 'lastOutcome') {
+      const outcomes = site.lastAvailableOutcomes ??= new Map();
+      if (!outcomes.has(type)) outcomes.set(type, site.outcomes.get(type)?.findLast(belongs));
+      child = outcomes.get(type);
+    } else if (replace) {
+      child = site.outcomes.get(type)?.find(candidate => belongs(candidate) && projects(candidate));
+    } else {
+      const candidate = actual && call.aliases?.get(actual.ref.split('.', 1)[0]);
+      if (candidate && belongs(candidate)) child = candidate;
+    }
+  } else {
+    const first = selector === 'firstOutcome' ? site.outcomes.get(type)?.[0]?.context.iteration?.index : undefined;
+    const position = returnPosition(selector, count, first);
+    if (position !== undefined) child = site.all[position];
+  }
+  if (replace && (!child || child.type !== type || !available(child) || selector !== 'anyOutcome' && !projects(child))) return;
+  if (!child || child.type !== type || actual?.ref !== child.step.alias + projection(options)) {
+    const selection = child?.context.iteration?.index ?? selector ?? 0;
     stop('FLOW_ORIGIN', 'Нужен результат шага ' + source + '[' + selection + ']' +
       (targetField ? ' для result.' + targetField : ''), call.step.expected ?? call.step, rule);
   }

@@ -2,7 +2,7 @@ import { pathAnalysis } from './analysis-paths.mjs';
 import { predicate } from './coverage.mjs';
 import { checkIteration } from './iteration-analysis.mjs';
 import { checkSequences } from './sequence-analysis.mjs';
-import { checkParentFlow, dynamicReturnIndex, parameterName, returnDestinations } from './parent-flow.mjs';
+import { availableOutcomeIndex, checkParentFlow, dynamicReturnIndex, parameterName, returnDestinations } from './parent-flow.mjs';
 import { checkStateFlows, type StateFlowLink } from './state-flow-analysis.mjs';
 import { acceptsFlowOutcomes, flowOutcomes, flowSelector } from './flow-outcomes.mjs';
 import { validateCondition } from './conditions.mjs';
@@ -128,7 +128,7 @@ export function indexDataFlow(ir: Spec) {
       if (!child?.signature.parameters.has(c) || !get(owner)?.parameters.has(a)) continue;
       connect(child, 'inputs', parameterName(c), conditional);
     } else if (kind === 'returnFlow') {
-      if (d?.targetField === undefined) {
+      if (d?.targetField === undefined && !availableOutcomeIndex(d?.index)) {
         const child = sites.get(a), parent = get(owner);
         if (!child?.signature.results.has(b) || !parent?.results.has(c) || !returnDestination(rule)) continue;
         returnFlows.add(rule.id);
@@ -143,7 +143,7 @@ export function indexDataFlow(ir: Spec) {
           const child = sites.get(name)!;
           returnFlows.add(rule.id);
           if (dynamicReturnIndex(details.index)) child.dynamicReturn = true;
-          if (details.field === undefined) {
+          if (details.targetField === undefined || details.field === undefined) {
             connect(child, 'results', b, conditional || get(owner)!.op.returns.length > 1);
           }
           scope.connected = true;
