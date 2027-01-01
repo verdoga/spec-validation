@@ -7,7 +7,7 @@ import {
   allowed, bindingNames, checkSignature, historyOps, operands, operation, orderOps, stateOps, temporalOps,
 } from './expression-operators.mjs';
 import {
-  array, branchResult, common, dynamic, equality, selectedType, selectValue, typeBranches, typeResolver,
+  array, branchResult, common, dynamic, equality, refineElement, selectedType, selectValue, typeBranches, typeResolver,
 } from './expression-types.mjs';
 import { conditionDag } from './condition-dag.mjs';
 import {
@@ -16,7 +16,8 @@ import {
 } from './expression-check-dag.mjs';
 
 import type {
-  ExpressionInfo, ExpressionOptions, Inspection, PathGuard, PresencePath, PresenceTest, ResolvePath, TypeBranches, Visitor,
+  EqualityTest, ExpressionInfo, ExpressionOptions, Inspection, PathGuard, PresencePath, PresenceTest, ResolvePath,
+  TypeBranches, Visitor,
 } from './expression-model.mjs';
 import type { Fact } from './expression-types.mjs';
 
@@ -52,6 +53,8 @@ interface Scope {
 
 type Fixed = NonNullable<ExpressionInfo['fixed']>;
 const known = (info?: ExpressionInfo) => info?.fixed?.certain ? info.fixed.value : undefined;
+const equalities = (info: ExpressionInfo): EqualityTest[] => info.trueEqualities ?? (info.test ? [info.test] : []);
+const proofLimit = 2048;
 
 function presenceTest(op: string, args: unknown[], inputs: ExpressionInfo[]): PresenceTest | undefined {
   if (op === 'exists' || op === 'absent') {
@@ -69,7 +72,7 @@ function branchPresence(test: PresenceTest | undefined, yes: boolean) {
   const paths: PresencePath[] = [];
   if (!test) return paths;
   const pending = [{ test, yes }];
-  let left = 2048;
+  let left = proofLimit;
   while (pending.length && --left >= 0) {
     const { test, yes } = pending.pop()!;
     if ('field' in test) {
@@ -167,8 +170,8 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     const known = scopes.get(scope);
     if (known?.observations === observations) return known.key;
     const guard = ({ path, variable, kinds, excluded }: Guard) => [path, objectId(variable), kinds, excluded];
-    const fact = ({ selector, binding, variable, field, value, equal }: Fact) =>
-      [selector, objectId(binding), objectId(variable), field, value, equal];
+    const fact = ({ selector, binding, variable, field, value, equal, access }: Fact) =>
+      [selector, objectId(binding), objectId(variable), field, value, equal, access?.selector, objectId(access?.binding)];
     const key = JSON.stringify([objectId(scope.vars), objectId(scope.functions), objectId(scope.position), scope.event,
       scope.guards?.map(guard), scope.facts?.map(fact), objectId(scope.presence), scope.unreachable?.map(guard), !!scope.inactive]);
     scopes.set(scope, { observations, key });
@@ -338,7 +341,9 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
         const test = scope.facts.findLast(f => f.variable === selected && f.equal);
         if (test) guards = [...guards ?? [], { joined: true, field: test.field, value: test.value }];
       }
-      const access = options.resolvePresence ? { selector: value, binding: variable ?? scope.position } : undefined;
+      const access = !options.resolvePresence ? undefined : selected?.presencePath
+        ? { ...selected.presencePath, selector: [selected.presencePath.selector, ...parts].join('.') }
+        : { selector: value, binding: variable ?? scope.position };
       const projected = selected ? readPath(selected, parts, fail, guards, pathFacts, scope.presence, access)
         : readPath(source(value), [], fail, guards, pathFacts, scope.presence, access);
       // Факты от предыдущего операнда and уточняют тип, но этот операнд
@@ -498,20 +503,24 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     if (!('args' in parsed)) return dynamic;
     const { args, unary, names } = parsed;
     const inputs: ExpressionInfo[] = [];
-    let branches: TypeBranches | undefined, accumulator: ExpressionInfo | undefined;
+    let branches: TypeBranches | undefined, accumulator: ExpressionInfo | undefined, item: ExpressionInfo | undefined;
     let logical: Truth = op === 'and' ? true : op === 'or' ? false : unknown;
     for (let i = 0; i < args.length && nodes > 0 && work > 0; i++) {
       let binding = scope, index = i;
-      const test = i && (op === 'if' || op === 'implies' ? inputs[0].test : op === 'and' && inputs[i - 1].test);
-      if (test) {
+      if (i && (op === 'if' || op === 'implies' || op === 'and')) {
+        const prior = op === 'and' ? inputs[i - 1] : inputs[0];
         const equal = op === 'and' || i === 1;
+        const tests = equal && options.discriminatorPaths ? equalities(prior) : prior.test ? [prior.test] : [];
         // Равенство относится только к данной позиции. Сохранённое имя
         // события из внешнего let ничего не говорит о следующей операции.
-        if (equal && scope.position && test.selector === 'event' && test.binding === scope.position) {
-          binding = { ...scope, event: test.value };
+        if (equal && scope.position && prior.test?.selector === 'event' && prior.test.binding === scope.position) {
+          binding = { ...scope, event: prior.test.value };
           if (op === 'and') scope = binding;
         }
-        binding = { ...binding, facts: [...scope.facts ?? [], { ...test, equal }] };
+        if (tests.length && (scope.facts?.length ?? 0) + tests.length <= proofLimit) {
+          binding = { ...binding, facts: [...scope.facts ?? [], ...tests.map(test => ({ ...test, equal }))] };
+        }
+        if (op === 'and' && options.discriminatorPaths) scope = binding;
       }
       if (op === 'if' && i && branches) {
         const kinds = i === 1 ? branches.yes : branches.no;
@@ -523,7 +532,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       if (names && i === args.length - 1 && Array.isArray(value)) {
         // Два обхода одного filter могут получить один объект описания
         // элемента. Их локальные переменные обозначают разные значения.
-        const item = { ...element(inputs[0]), fixed: undefined, binding: {} };
+        item = { ...element(inputs[0]), fixed: undefined, binding: {}, presencePath: undefined };
         const vars = new Map(scope.vars).set(names[0],
           visitor && !suppressed ? visitor.bind(item, inputs[0], ['*']) : item);
         if (names.length === 2) {
@@ -592,7 +601,9 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
     }
     if (op === 'filter' && names && options.refineFilter && !scope.inactive && diagnostics.length === before) {
       observe();
-      return array(options.refineFilter(element(inputs[0]), names[0], args[1], wrong));
+      const source = options.refineFilter(element(inputs[0]), names[0], args[1], wrong);
+      return array(item ? refineElement(source, item, names[0], equalities(inputs[1]), branchPresence(inputs[1].presenceTest, true))
+        : source);
     }
     let info = branches ? branchResult(branches, inputs) : result(op, type, inputs, args, wrong, scope.presence);
     const condition = known(inputs[0]);
@@ -607,6 +618,15 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
           if (!options.validEvent(test.value)) return fail('Неизвестное событие ' + test.value, 'condition.event');
         }
         info = fresh({ ...info, test });
+      }
+      if (op === 'and' && options.discriminatorPaths) {
+        const tests: EqualityTest[] = [];
+        for (const input of inputs) {
+          const next = equalities(input);
+          if (tests.length + next.length > proofLimit) break;
+          tests.push(...next);
+        }
+        if (tests.length) info = { ...info, trueEqualities: tests };
       }
       if (op === 'if' && inputs[0].test?.selector) {
         info = { ...info, choice: { test: inputs[0].test, yes: inputs[1], no: inputs[2] } };

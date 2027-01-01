@@ -466,7 +466,8 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     const { owner } = rule;
     const snapshot = snapshots.get(owner);
     checkIteration(rule, {
-      ops, lookup: name => calls.get(key(owner, name)), snapshot, types, properties, base, accepts, mismatch, report,
+      ops, lookup: name => calls.get(key(owner, name)), snapshot, types, properties, base, accepts, mismatch,
+      memberValue: index.memberValue, report,
       skipPath: missingOwners.get(rule),
       link({ origin, path, name, operation, results }, { parameter, site, ...details }) {
         if (origin !== undefined) {

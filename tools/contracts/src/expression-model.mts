@@ -29,6 +29,7 @@ export interface EqualityTest {
   variable?: ExpressionInfo;
   field?: string;
   value: string;
+  access?: PresencePath;
 }
 
 export interface PresencePath {
@@ -38,6 +39,12 @@ export interface PresencePath {
 
 export type PresenceTest = { op: 'exists' | 'absent'; field: PresencePath } |
   { op: 'not' | 'and' | 'or'; parts: PresenceTest[] };
+
+/** Охрана относительно элемента, прошедшего filter. */
+export interface ElementGuard {
+  path: string;
+  guard: PathGuard;
+}
 
 /** Сведения, вычисленные статически для выражения или его подвыражения. */
 export interface ExpressionInfo {
@@ -51,6 +58,7 @@ export interface ExpressionInfo {
   event?: string;
   outcome?: string;
   guards?: PathGuard[];
+  elementGuards?: ElementGuard[];
   binding?: object;
   kinds?: string[];
   checked?: string[];
@@ -67,6 +75,7 @@ export interface ExpressionInfo {
   sourceShape?: ExpressionInfo;
   branches?: TypeBranches;
   test?: EqualityTest;
+  trueEqualities?: EqualityTest[];
   presencePath?: PresencePath;
   presenceTest?: PresenceTest;
   choice?: { test: EqualityTest; yes: ExpressionInfo; no: ExpressionInfo };

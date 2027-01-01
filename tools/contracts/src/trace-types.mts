@@ -134,6 +134,7 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
       if (members.has(name)) return members;
     }
   }
+  const memberValue = (name: string) => members(name)?.get(name);
   function known(type: string | undefined) {
     while (type) {
       const name = baseName(type);
@@ -486,5 +487,8 @@ export function typeIndex(ir: Pick<Spec, 'types'>) {
     if (record.alternatives?.length && record.alternatives.every(id => accepts(expected, id))) return expected;
   }
 
-  return { known, accepts, normalize, mismatch, project, flowTypes, referenceType, assignable, types, variants, properties, valueKind };
+  return {
+    known, accepts, normalize, mismatch, project, flowTypes, referenceType, assignable, types, variants, properties,
+    valueKind, memberValue,
+  };
 }

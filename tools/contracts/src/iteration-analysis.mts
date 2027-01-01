@@ -11,7 +11,7 @@ import type { TypeIndex } from './trace-types.mjs';
 type Input = { origin: string; path?: string; name?: never; operation?: never; results?: never };
 type Output = { name: string; operation: string; results: Set<string>; origin?: never; path?: never };
 type Origin = Input | Output;
-interface Context extends Pick<TypeIndex, 'types' | 'properties' | 'accepts' | 'mismatch'> {
+interface Context extends Pick<TypeIndex, 'types' | 'properties' | 'accepts' | 'mismatch' | 'memberValue'> {
   ops: ReadonlyMap<string, Operation>;
   lookup(site: string): Rule | undefined;
   snapshot?: Rule;
@@ -28,7 +28,7 @@ const index = (s: string) => /^(0|[1-9]\d*)$/.test(s) && Number(s) < 0xffffffff;
 // Для условия достаточно знать семейство типа. Здесь нужен также точный
 // тип элемента, чтобы не спутать две модели или два именованных скаляра.
 export function checkIteration(rule: Rule, context: Context) {
-  const { ops, lookup, snapshot, types, properties, base, accepts, mismatch, report, link, skipPath } = context;
+  const { ops, lookup, snapshot, types, properties, base, accepts, mismatch, memberValue, report, link, skipPath } = context;
   const [site, operation, { forEach, parameter, count, after, on }] = rule.args;
   const target = ops.get(operation);
   if (count !== undefined) report(rule, 'call.count', 'Нельзя совместить count и forEach');
@@ -37,7 +37,7 @@ export function checkIteration(rule: Rule, context: Context) {
   const origins = new Map<string, Origin>(), cache = new Map<string, Schema | undefined>();
   const presenceCache = new Map<string, Schema | undefined>();
   const optionalCache = new Map<string, Schema | undefined>();
-  const projection = { types, properties, base, accepts };
+  const projection = { types, properties, base, accepts, memberValue };
   let bad: string | undefined, work = 100000;
 
   // Раскрываем объединения один раз на позицию пути, включая последнюю.

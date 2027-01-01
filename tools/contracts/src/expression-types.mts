@@ -1,12 +1,14 @@
 import { blocked, own, validPath } from './expression-values.mjs';
 import type {
-  EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, PathGuard, PathMode, PresencePath, ResolvePath, TypeBranches,
+  ElementGuard, EqualityTest, ExpressionFailure, ExpressionInfo, ExpressionOptions, PathGuard, PathMode, PresencePath,
+  ResolvePath, TypeBranches,
 } from './expression-model.mjs';
 import type { SpecType } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
 export type Fact = EqualityTest & { equal: boolean };
-type Projection = Pick<TypeIndex, 'types' | 'properties' | 'accepts'> & { base(type: string): string };
+type Projection = Pick<TypeIndex, 'types' | 'properties' | 'accepts'> & Partial<Pick<TypeIndex, 'memberValue'>> &
+  { base(type: string): string };
 
 export const dynamic: ExpressionInfo = { type: 'dynamic' };
 const number = { type: 'number' }, string = { type: 'string' };
@@ -23,15 +25,20 @@ const branchGuard = (guard: PathGuard) => guard.discriminator || guard.present;
 // current — множество вариантов на одной позиции пути. Дополняем его
 // только подтипами из объединённых источников. Сходства полей недостаточно.
 export function restrictVariants(current: Set<string>, id: string, t: SpecType | undefined,
-    mode: PathMode, restricted: PathGuard[], { base, properties, accepts, types }: Projection) {
+    mode: PathMode, restricted: PathGuard[], { base, properties, accepts, types, memberValue }: Projection) {
   const kind = base(id);
   for (const guard of restricted) {
     if (guard.kinds && kind !== 'dynamic' && !guard.kinds.includes(kind)) return false;
     if (guard.field) {
       const field = properties(id).get(guard.field);
       if (!field && mode === 'probe' && guard.equal && t?.kind === 'Model') return false;
-      if (field && !field.optional && (guard.discriminator ? stringLiteral.test(field.type) : field.type.startsWith('"')) &&
-        (field.type === JSON.stringify(guard.value)) !== guard.equal) return false;
+      if (field && !field.optional) {
+        if (guard.discriminator) {
+          const member = memberValue?.(field.type);
+          const value = typeof member === 'string' ? JSON.stringify(member) : stringLiteral.test(field.type) ? field.type : undefined;
+          if (value !== undefined && (value === JSON.stringify(guard.value)) !== guard.equal) return false;
+        } else if (field.type.startsWith('"') && (field.type === JSON.stringify(guard.value)) !== guard.equal) return false;
+      }
     }
     if (guard.models && t?.kind === 'Model') for (const child of guard.models) {
       const model = types.get(child);
@@ -49,8 +56,9 @@ export function equality(args: unknown[], inputs: ExpressionInfo[],
     const target = args[i], value = inputs[1 - i].constant;
     if (!own(target, 'path') || typeof target.path !== 'string' || typeof value !== 'string') continue;
     const { path } = target;
-    const { selector, binding } = inputs[i];
-    if (selector) return { selector, binding, value };
+    const { selector, binding, presencePath, unchecked } = inputs[i];
+    if (unchecked) continue;
+    if (selector) return { selector, binding, value, access: presencePath };
     const [name, field, extra] = path.split('.');
     const variable = vars.get(name);
     if (field && !extra && variable?.joined) return { variable, field, value };
@@ -59,16 +67,18 @@ export function equality(args: unknown[], inputs: ExpressionInfo[],
 
 // Селектор сохраняет адрес объекта после let. Привязка отличает два
 // обхода, у которых адрес элемента в схеме один и тот же.
-function discriminatorGuards(selector: string, binding: object | undefined, facts?: Fact[]) {
+function discriminatorGuards(selector: string, binding: object | undefined, facts: Fact[], access?: PresencePath) {
   const guards: PathGuard[] = [];
-  for (const fact of facts ?? []) {
-    if (fact.binding !== binding || !fact.selector) continue;
-    const end = fact.selector.lastIndexOf('.');
+  for (const fact of facts) {
+    const shape = access && fact.access ? access : { selector, binding };
+    const target = access && fact.access ? fact.access : fact;
+    if (target.binding !== shape.binding || !target.selector) continue;
+    const end = target.selector.lastIndexOf('.');
     if (end < 0) continue;
-    const owner = fact.selector.slice(0, end);
-    if (selector !== owner && !selector.startsWith(owner + '.')) continue;
-    const tail = selector === owner ? 0 : selector.slice(owner.length + 1).split('.').length;
-    guards.push({ tail, field: fact.selector.slice(end + 1), equal: fact.equal, value: fact.value, discriminator: true });
+    const owner = target.selector.slice(0, end);
+    if (shape.selector !== owner && !shape.selector.startsWith(owner + '.')) continue;
+    const tail = shape.selector === owner ? 0 : shape.selector.slice(owner.length + 1).split('.').length;
+    guards.push({ tail, field: target.selector.slice(end + 1), equal: fact.equal, value: fact.value, discriminator: true });
   }
   return guards;
 }
@@ -89,13 +99,60 @@ function presenceGuards(selector: string, binding: object | undefined, facts: re
   return guards;
 }
 
+export function refineElement(source: ExpressionInfo, item: ExpressionInfo, name: string,
+    equalities: readonly EqualityTest[], presence: readonly PresencePath[]): ExpressionInfo {
+  const root = name + '.';
+  const refinements: ElementGuard[] = [];
+  for (const { access, value } of equalities) {
+    if (access?.binding !== item || !access.selector.startsWith(root)) continue;
+    const end = access.selector.lastIndexOf('.');
+    const guard = { field: access.selector.slice(end + 1), equal: true, value, discriminator: true };
+    refinements.push({ path: access.selector.slice(root.length, end), guard });
+  }
+  for (const fact of presence) {
+    if (fact.binding !== item || !fact.selector.startsWith(root)) continue;
+    const parts = fact.selector.slice(root.length).split('.');
+    for (let i = 1; i <= parts.length; i++) {
+      refinements.push({ path: parts.slice(0, i).join('.'), guard: { present: true } });
+    }
+  }
+  function apply(value: ExpressionInfo, facts?: ElementGuard[]): ExpressionInfo {
+    if (!facts?.length) return value;
+    if (value.sources) return { ...value, sources: new Set([...value.sources].map(source => apply(source, facts))) };
+    if (!value.path) {
+      if (!value.items) return value;
+      const byIndex = new Map<number, ElementGuard[]>();
+      for (const { path, guard } of facts) {
+        const separator = path.indexOf('.');
+        const part = separator < 0 ? path : path.slice(0, separator);
+        const index = Number(part);
+        if (!Number.isSafeInteger(index) || index < 0 || index >= value.items.length || String(index) !== part) continue;
+        if (!byIndex.has(index)) byIndex.set(index, []);
+        byIndex.get(index)!.push({ path: separator < 0 ? '' : path.slice(separator + 1), guard });
+      }
+      // Общий тип элемента по-прежнему включает все позиции кортежа.
+      return byIndex.size ? { ...value, items: value.items.map((item, index) => apply(item, byIndex.get(index))) } : value;
+    }
+    const guards: PathGuard[] = [], elementGuards: ElementGuard[] = [];
+    for (const fact of facts) {
+      if (fact.path) elementGuards.push(fact);
+      else guards.push({ ...fact.guard, tail: 0 });
+    }
+    return { ...value, guards: [...value.guards ?? [], ...guards], elementGuards: [...value.elementGuards ?? [], ...elementGuards] };
+  }
+  return apply(source, refinements);
+}
+
 // let или функция могут вернуть кортеж по условию. Если при чтении
 // выбор ветви уже известен, восстанавливаем путь поля выбранного кортежа.
 export function selectValue(info: ExpressionInfo | undefined, facts?: Fact[]): ExpressionInfo | undefined {
   while (info?.choice && facts) {
     const { test, yes, no } = info.choice;
-    const fact = facts.findLast(f => f.selector === test.selector && f.binding === test.binding &&
-      (f.equal || f.value === test.value));
+    const fact = facts.findLast(f => {
+      const left = f.access && test.access ? f.access : f;
+      const right = f.access && test.access ? test.access : test;
+      return left.selector === right.selector && left.binding === right.binding && (f.equal || f.value === test.value);
+    });
     if (!fact) break;
     info = fact.equal && fact.value === test.value ? yes : no;
   }
@@ -181,6 +238,7 @@ export function common(types: ExpressionInfo[], limit = { left: 2048 }, depth = 
   if (types.every(x => x === first || first.path && first.path === x.path &&
     first.selector === x.selector && first.outcome === x.outcome && first.event === x.event &&
     first.binding === x.binding && first.inactivePath === x.inactivePath &&
+    first.elementGuards === x.elementGuards &&
     first.presencePath?.selector === x.presencePath?.selector && first.presencePath?.binding === x.presencePath?.binding &&
     (first.guards === x.guards || !first.guards?.some(branchGuard) && !x.guards?.some(branchGuard)))) return first;
   if (types.some(x => x.path || x.sources)) {
@@ -244,12 +302,24 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     if (source.checked) (guards ??= []).push({ tail, kinds: source.checked });
     return guards;
   }
-  const extend = (source: ExpressionInfo, tail: string, count: number, selector = tail): ExpressionInfo => ({
-    type: 'dynamic',
-    path: source.path + '.' + tail, selector: (source.selector ?? source.path) + '.' + selector,
-    event: source.event, outcome: source.outcome, guards: pathGuards(source, count),
-    inactivePath: source.inactivePath, ...(source.unchecked && { unchecked: true }),
-  });
+  function extend(source: ExpressionInfo, tail: string, count: number, selector = tail): ExpressionInfo {
+    let guards = pathGuards(source, count);
+    let elementGuards: ElementGuard[] | undefined;
+    for (const refinement of source.elementGuards ?? []) {
+      const path = refinement.path;
+      if (selector === path || selector.startsWith(path + '.')) {
+        const distance = selector === path ? 0 : selector.slice(path.length + 1).split('.').length;
+        (guards ??= []).push({ ...refinement.guard, tail: distance });
+      } else if (path.startsWith(selector + '.')) {
+        (elementGuards ??= []).push({ ...refinement, path: path.slice(selector.length + 1) });
+      }
+    }
+    return {
+      type: 'dynamic', path: source.path + '.' + tail, selector: (source.selector ?? source.path) + '.' + selector,
+      event: source.event, outcome: source.outcome, guards, elementGuards,
+      inactivePath: source.inactivePath, ...(source.unchecked && { unchecked: true }),
+    };
+  }
   function project(source: ExpressionInfo, parts: string[] = [], fail?: ExpressionFailure,
       guards?: PathGuard[], facts?: Fact[], presence?: readonly PresencePath[], access?: PresencePath): ExpressionInfo {
     // Селектор схемы может объединять разные позиции под одним '*'.
@@ -315,7 +385,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     // Ограничения конкретной ветви не должны попадать в общий кеш пути.
     if (current.guards?.length) guards = guards?.length ? [...guards, ...current.guards] : current.guards;
     if (facts?.length) {
-      const inferred = discriminatorGuards(selector, binding, facts);
+      const inferred = discriminatorGuards(selector, binding, facts, access);
       if (inferred.length) guards = [...guards ?? [], ...inferred];
     }
     if (access && presence?.length) {
@@ -323,7 +393,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       if (inferred.length) guards = [...guards ?? [], ...inferred];
     }
     if (guards?.length) {
-      return atAccess({ path, selector, outcome, event, guards, binding, inactivePath,
+      return atAccess({ path, selector, outcome, event, guards, binding, inactivePath, elementGuards: current.elementGuards,
         ...read(path, inactivePath, selector, outcome, guards, event) });
     }
     const byEvent = inactivePath ? inactiveCaches : caches;
@@ -335,7 +405,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       value = { path, selector, outcome, event, inactivePath, ...read(path, inactivePath, selector, outcome, undefined, event) };
       cache.set(key, value);
     }
-    return atAccess(binding ? { ...value, binding } : value);
+    return atAccess(binding || current.elementGuards ? { ...value, binding, elementGuards: current.elementGuards } : value);
   }
 
   const wildcard = (source: ExpressionInfo) => extend(source, '0', 1, '*');
