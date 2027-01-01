@@ -10,6 +10,7 @@ import { boundaryExpressions, countCondition, integral, type Analysis, type Comp
 import { boundaryFields } from './boundary-fields.mjs';
 import type { BoundaryGrowth } from './boundary-growth.mjs';
 import { boundaryInputs } from './boundary-types.mjs';
+import { BoundaryRecords, missingBoundaries } from './boundary-records.mjs';
 import type { Bound, Field, Measure, PreparedField, SelectValues, Shape, Threshold } from './boundary-types.mjs';
 import type { Constraints, Diagnostic, Operation, Rule, SourceLocation, Spec, SpecType } from './model.mjs';
 import type { Scenario, Trace } from './scenario-model.mjs';
@@ -73,8 +74,12 @@ interface ReachabilityTarget {
   limited?: true;
 }
 
+type Candidate = { value: Numeric | undefined; reason: string | undefined };
+const positions = ['below', 'at', 'above'] as const;
+
 type Probe = (Comparison & { entry: Entry }) | (Omit<Threshold, 'schema'> & {
-  observed: Map<string, Evidence[]>;
+  original: Threshold;
+  observed: ReadonlyMap<string, Evidence[]>;
   domain?: PreparedField['domain'];
 });
 
@@ -329,7 +334,10 @@ function conditions(rules: Rule[], analyze: (rule: Rule, condition: unknown) => 
   return { entries, unreachable, groupReachability };
 }
 
-function observations(calls: Call[], measure: Measure | undefined, select: SelectValues) {
+const noObservations: ReadonlyMap<string, Evidence[]> = new Map();
+
+function observations(calls: Call[], measure: Measure | undefined, select?: SelectValues) {
+  if (!select || !calls.length) return noObservations;
   const values = new Map<string, Evidence[]>();
   for (const { scenario, call } of calls) {
     const seen = new Set<string>();
@@ -414,7 +422,15 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   replaySpec?: Spec;
 } = {}): BoundaryReport {
   const {strong = false, supportOperations = [], replaySpec} = options;
-  const points: BoundaryPoint[] = [], unsupported: Unsupported[] = [], diagnostics: Diagnostic[] = [];
+  const pointRecords = new BoundaryRecords<BoundaryPoint>(true), unsupportedRecords = new BoundaryRecords<Unsupported>();
+  const diagnostics: Diagnostic[] = [];
+  let total = 0, covered = 0;
+  function recordPoint(point: BoundaryPoint) {
+    pointRecords.push(point);
+    if (!point.available) return;
+    total++;
+    if (point.evidence.length) covered++;
+  }
   const accepted = scenarios.filter(s => s.status === 'passed' || s.status === 'negative');
   const byOperation = new Map<string, Call[]>(), rules = new Map<string, Rule[]>();
   // Вызываемая операция нужна для типа пути steps/history. Граничные
@@ -439,7 +455,7 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
     const { diagnostics: issues } = result;
     if (!issues.length) return result;
     const row = { operation: rule.owner, rule: rule.id, source: rule.source };
-    unsupported.push({ ...row, reason: issues[0].code });
+    unsupportedRecords.push({ ...row, reason: issues[0].code });
     for (const issue of issues) diagnostics.push({ ...row, ...issue });
   }
   for (const rule of ir.rules) {
@@ -515,12 +531,38 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
   const structuralSource = (node: string): SourceLocation | undefined => ir.structural?.hasNode(node)
     ? ir.structural.getNodeAttribute(node, 'source') : undefined;
   const fields = boundaryFields(types, ir.operations, { constrained, prepare, narrow, source: structuralSource, index, strong });
+  const candidates = new WeakMap<Threshold, Candidate[]>();
+  const fieldChecks = new WeakMap<PreparedField, ReturnType<typeof checkField>>();
+  function checkField(info: PreparedField) {
+    return {
+      domain: info.domain?.probe(),
+      finite: info.finite ? finiteStatus(info, index) : undefined,
+      empty: conflict(info),
+    };
+  }
+  function nearby(shape: ComparisonShape, threshold: Numeric, measure: Measure): Candidate[] {
+    const discrete = integerNeighbors(shape, threshold);
+    return positions.map((_, i) => {
+      const value = neighbor(threshold, i - 1, discrete);
+      const unrepresentable = typeof value === 'object' && value.$rational && measure === 'value' &&
+        !integral.test(shape.base ?? '');
+      return { value, reason: unrepresentable ? 'numeric-limit' : unavailable(shape, value, index) };
+    });
+  }
+  function nearField(shape: ComparisonShape, comparison: Threshold) {
+    let result = candidates.get(comparison);
+    if (!result) {
+      result = nearby(shape, comparison.threshold, comparison.measure);
+      candidates.set(comparison, result);
+    }
+    return result;
+  }
   for (const op of ir.operations) {
     const local = rules.get(op.id) ?? [], calls = byOperation.get(op.id) ?? [];
     const analyze = local.length ? boundaryExpressions(op, rules, operations, index, field => shape(types, field)) : undefined;
     const { entries, unreachable, groupReachability } = conditions(local, (rule, condition) => analyze && checked(rule, analyze(condition)));
     function add(path: string, shape: ComparisonShape | undefined, condition: { id: string; source?: SourceLocation },
-        comparison: Probe, targets?: ReachabilityTarget[]) {
+        comparison: Probe, deferred?: { points: BoundaryPoint[]; targets: ReachabilityTarget[] }) {
       const { operator, threshold, measure } = comparison;
       const expression = 'expr' in comparison ? comparison : undefined;
       const pointer = expression?.pointer ?? '';
@@ -528,34 +570,32 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
       const common = { operation: op.id, path, type: shape?.field.type, measure,
         rule, source: condition.source, operator, threshold };
       if (threshold === undefined || Number.isInteger(threshold) && !Number.isSafeInteger(threshold)) {
-        unsupported.push({ ...common, reason: 'numeric-limit' });
+        unsupportedRecords.push({ ...common, reason: 'numeric-limit' });
         return;
       }
       if (!shape || !measure || shape.measure !== measure || expression?.shifted) {
-        unsupported.push({ ...common, reason: expression?.shifted ? 'temporal-context' : 'unsupported-domain' });
+        unsupportedRecords.push({ ...common, reason: expression?.shifted ? 'temporal-context' : 'unsupported-domain' });
         return;
       }
       const domain = 'domain' in comparison ? comparison.domain : undefined;
       const observed = 'observed' in comparison ? comparison.observed : observations(calls, 'value',
         call => comparedAt(call.comparisons, rule, comparison.expr,
           conditionDag(comparison.entry.condition) ? comparison.expressionPath : undefined)?.[comparison.side] ?? []);
-      const discrete = integerNeighbors(shape, threshold);
-      for (const [i, position] of (['below', 'at', 'above'] as const).entries()) {
-        const value = neighbor(threshold, i - 1, discrete);
-        const unrepresentable = typeof value === 'object' && value.$rational && measure === 'value' &&
-          !integral.test(shape.base ?? '');
-        let reason = unrepresentable ? 'numeric-limit' : unavailable(shape, value, index);
+      const bounds = 'original' in comparison ? nearField(shape, comparison.original) : nearby(shape, threshold, measure);
+      for (const [i, position] of positions.entries()) {
+        const { value, reason: unavailable } = bounds[i];
+        let reason = unavailable;
         const id = rule + pointer + ':' + position;
         if (reason === 'numeric-limit' || reason === 'pattern-limit' || reason === 'type-limit' || reason === 'size-limit') {
-          unsupported.push({ ...common, id, position, value, reason });
+          unsupportedRecords.push({ ...common, id, position, value, reason });
         }
-        const key = reason ? undefined : numberKey(value);
+        const key = reason || !observed.size ? undefined : numberKey(value);
         const evidence = key === undefined ? [] : observed.get(key) ?? [];
         const probe = expression && !reason && !evidence.length && expression;
-        if (probe && !targets) {
+        if (probe && !deferred) {
           const outcome = unreachable(probe.entry, probe, value);
           reason = outcome?.reason;
-          if (outcome?.limited) unsupported.push({ ...common, id, position, value, reason: 'evaluation-observations' });
+          if (outcome?.limited) unsupportedRecords.push({ ...common, id, position, value, reason: 'evaluation-observations' });
         }
         // Фактическое типизированное значение уже доказывает допустимость длины.
         if (domain && !reason && !evidence.length && typeof value === 'number') {
@@ -563,57 +603,62 @@ export function analyzeBoundaries(ir: Spec, scenarios: readonly Scenario[] = [],
           if (result.status === 'impossible') reason = 'outside-pattern';
           if (result.status === 'unknown') {
             reason = result.reason;
-            unsupported.push({ ...common, id, position, value, reason });
+            unsupportedRecords.push({ ...common, id, position, value, reason });
           }
         }
         const point = { ...common, threshold, id, position, value: isNumeric(value) ? value : null,
           available: !reason, ...(reason && { reason }), evidence };
         if (expression?.sources) boundaryInputs.set(point, expression.sources);
-        points.push(point);
-        if (probe && targets) targets.push({ comparison: probe, point, value });
+        if (deferred) {
+          deferred.points.push(point);
+          if (probe) deferred.targets.push({ comparison: probe, point, value });
+        } else recordPoint(point);
       }
     }
     fields.visit(op, (info, path, node, select) => {
       const { field, domain, thresholds } = info;
       const observed = observations(calls, info.measure, select);
       const source = (schema?: Field | SpecType) => schema?.source ?? structuralSource(node) ?? op.source;
-      const location = source(info.chain.find(constrained));
-      const result = !observed.size ? domain?.probe() : undefined;
-      const finite = !observed.size && info.finite ? finiteStatus(info, index) : undefined;
-      const empty = !observed.size && conflict(info);
-      if (empty) {
-        diagnostics.push({ severity: 'error', code: 'BOUNDARY_EMPTY_DOMAIN', source: source(empty),
+      let checks: ReturnType<typeof checkField> | undefined;
+      if (!observed.size) {
+        checks = fieldChecks.get(info);
+        if (!checks) fieldChecks.set(info, checks = checkField(info));
+      }
+      if (checks?.empty) {
+        diagnostics.push({ severity: 'error', code: 'BOUNDARY_EMPTY_DOMAIN', source: source(checks.empty),
           message: 'Ограничения исключают все значения ' + op.id + ' ' + path + ' (' + field.type + ')' });
       }
-      const before = unsupported.length;
-      for (const { schema, operator, threshold, measure } of thresholds) {
+      const before = unsupportedRecords.length;
+      for (const original of thresholds) {
+        const { schema, operator, threshold, measure } = original;
         add(path, info, { id: op.id + ':' + path + '@' + operator + '=' + numberId(threshold), source: source(schema) },
-          { threshold, operator, measure, observed, domain });
+          { original, threshold, operator, measure, observed, domain });
       }
-      const reason = result?.reason ?? finite;
-      if (reason && reason !== 'outside-type' && unsupported.length === before) {
-        unsupported.push({ operation: op.id, path, type: field.type, source: location,
-          measure: info.measure, operator: finite === 'type-limit' ? 'type' : 'pattern', reason });
+      const reason = checks?.domain?.reason ?? checks?.finite;
+      if (reason && reason !== 'outside-type' && unsupportedRecords.length === before) {
+        unsupportedRecords.push({ operation: op.id, path, type: field.type, source: source(info.chain.find(constrained)),
+          measure: info.measure, operator: checks?.finite === 'type-limit' ? 'type' : 'pattern', reason });
       }
-    });
+    }, calls.length > 0);
     for (const entry of entries) {
-      const targets = conditionDag(entry.condition) && [] as ReachabilityTarget[];
+      const deferred = conditionDag(entry.condition) ? { points: [] as BoundaryPoint[], targets: [] as ReachabilityTarget[] }
+        : undefined;
       for (const comparison of entry.comparisons) {
-        add(comparison.path, comparisonShape(comparison, index, rules), entry.rule, { ...comparison, entry }, targets);
+        add(comparison.path, comparisonShape(comparison, index, rules), entry.rule, { ...comparison, entry }, deferred);
       }
-      if (targets) {
-        groupReachability(entry, targets);
-        for (const { point, limited } of targets) {
+      if (deferred) {
+        groupReachability(entry, deferred.targets);
+        for (const point of deferred.points) recordPoint(point);
+        for (const { point, limited } of deferred.targets) {
           if (!limited) continue;
           const { evidence, available, ...details } = point;
-          unsupported.push({ ...details, reason: 'evaluation-observations' });
+          unsupportedRecords.push({ ...details, reason: 'evaluation-observations' });
         }
       }
     }
   }
-  const applicable = points.filter(p => p.available);
-  const missing = applicable.filter(p => !p.evidence.length).map(p => p.id);
-  const total = applicable.length, covered = total - missing.length;
+  const points = pointRecords.finish(), unsupported = unsupportedRecords.finish();
+  const missing = missingBoundaries(points, total - covered);
   const percent = accepted.length && total ? 100 * covered / total : null;
   const limit = fields.limit();
   const reason = limit ? 'limit' : !total ? (unsupported.length ? 'unsupported'

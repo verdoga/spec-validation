@@ -5,7 +5,8 @@ import type { Operation, SourceLocation, SpecType } from './model.mjs';
 import type { TypeIndex } from './trace-types.mjs';
 
 type ReadValues = (value: unknown) => Iterable<unknown>;
-type Inspect = (info: PreparedField, path: string, node: string, select: SelectValues) => void;
+type Inspect = (info: PreparedField, path: string, node: string, select?: SelectValues) => void;
+type InspectPath = (info: PreparedField, path: string, node?: string, read?: ReadValues) => void;
 
 interface Options {
   constrained(field: Field): boolean;
@@ -32,7 +33,7 @@ interface GrowthSource extends Site {
 type GrowthCut = Site & Pick<BoundaryGrowthCut, 'reason' | 'depth' | 'count' | 'limit'>;
 
 interface Projection {
-  paths: { info: PreparedField; path: string; node?: string; read: ReadValues }[];
+  overflow: boolean;
   cut?: { path: string; reason: string };
   sources: GrowthExamples<GrowthSource>['items'];
   cuts: GrowthCut[];
@@ -177,8 +178,8 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
   }
 
   let limit: { source?: SourceLocation; message: string } | undefined;
-  function expand(root: Entry): Projection {
-    const paths: Projection['paths'] = [], ancestors = new Set<SpecType | undefined>();
+  function expand(root: Entry, inspect?: InspectPath, select = false): Projection {
+    const ancestors = new Set<SpecType | undefined>();
     const sources = new GrowthExamples<GrowthSource>(8), cuts: GrowthCut[] = [], cutCounts = boundaryCutCounts();
     const sampled = new Set<Entry>();
     // У циклической части число путей зависит от предков. Её проверяем
@@ -186,11 +187,12 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
     let count = 0, sourceCount = 0, limited = 0, cut: Projection['cut'];
     function stop(entry: Entry, path: string, node: string | undefined, source: SourceLocation | undefined,
         reason: BoundaryCutReason, count?: number, limit?: number) {
+      if (inspect) return;
       if (reason !== 'cycle') limited++;
       if (++cutCounts[reason] <= 2) cuts.push({entry, path, node, source, reason, depth: ancestors.size, count, limit});
     }
     function walk(entry: Entry, path: string, node: string | undefined, incoming: SourceLocation | undefined,
-        read: ReadValues): void {
+        read?: ReadValues): void {
       const { schema, info, children } = entry;
       const cycle = children.length > 0 && ancestors.has(schema);
       const end = !children.length || cycle || entry.excess, deep = ancestors.size >= depth;
@@ -209,10 +211,10 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
         cut ??= { path, reason: 'глубина больше ' + depth };
         stop(entry, path, node, incoming, 'depth', ancestors.size, depth);
       }
-      if (info) paths.push({ info, path, node, read });
+      if (info) inspect?.(info, path, node, read);
 
       let example: GrowthSource | undefined, branches: GrowthExamples<BoundaryGrowthBranch> | undefined;
-      if (!cycle && children.length > 1) {
+      if (!inspect && !cycle && children.length > 1) {
         sourceCount++;
         const score = entry.pending ? children.length : entry.planned;
         if (sources.accepts(score) && !sampled.has(entry)) {
@@ -229,9 +231,10 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
         for (; i < children.length; i++) {
           const edge = children[i];
           const start = count, limitedBefore = limited;
-          walk(edge.child, path + edge.suffix, edge.node ?? node, edge.node ? edge.source : incoming, function* (value) {
+          const childRead = read && function* (value: unknown) {
             for (const parent of read(value)) yield* edge.values(parent);
-          });
+          };
+          walk(edge.child, path + edge.suffix, edge.node ?? node, edge.node ? edge.source : incoming, childRead);
           if (branches) sampleBranch(branches, edge, count - start, limited > limitedBefore);
           if (count > capacity) {
             i++;
@@ -248,19 +251,19 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
         example.branches = branches!.items.map(item => item.value);
       }
     }
-    walk(root, '', undefined, undefined, value => [value]);
-    return { paths: count > capacity ? [] : paths, cut, sources: sources.items, cuts, sourceCount, cutCounts };
+    walk(root, '', undefined, undefined, select ? value => [value] : undefined);
+    return { overflow: count > capacity, cut, sources: sources.items, cuts, sourceCount, cutCounts };
   }
 
   const sources = new GrowthExamples<BoundaryGrowthSource>(32);
   const cuts: BoundaryGrowthCut[] = [], cutCounts = boundaryCutCounts(), sampledCuts = boundaryCutCounts();
   let parameterCount = 0, limitedParameters = 0, sourceCount = 0;
-  function visit(op: Operation, inspect: Inspect) {
+  function visit(op: Operation, inspect: Inspect, select: boolean) {
     for (const p of op.parameters) {
       const root = plan(p);
       if (!relevant.has(root)) continue;
       const projection = root.projection ??= expand(root);
-      const { paths, cut } = projection;
+      const { overflow, cut } = projection;
       const prefix = 'arg.' + p.name;
       const paramNode = op.id + '::parameters.' + p.name;
       function site({ entry, path, node, source: incoming }: Site) {
@@ -285,9 +288,11 @@ export function boundaryFields(types: Map<string, SpecType>, operations: Operati
         limitedParameters++;
         limit ??= { source: op.source, message: op.id + ' ' + prefix + cut.path + ' — ' + cut.reason };
       }
-      for (const { info, path, node, read } of paths) {
-        inspect(info, prefix + path, node ?? paramNode, call => read(call.arg[p.name]));
-      }
+      // Сводка запоминает отсечки параметра. Пути и функции чтения
+      // нужны только в текущей ветви и освобождаются при выходе из неё.
+      if (!overflow) expand(root, (info, path, node, read) => {
+        inspect(info, prefix + path, node ?? paramNode, read && (call => read(call.arg[p.name])));
+      }, select);
     }
   }
   function growth(): BoundaryGrowth {

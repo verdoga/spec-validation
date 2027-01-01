@@ -230,3 +230,13 @@ node tools/validators/validate.mjs --root tools/contracts/examples/approval --st
 явные проверки полноты и сохраняет независимую диагностику Gherkin.
 Для больших отчётов `impact.mode` принимает значение [`compact`](../design/impact-compact.md).
 Число обработанных целей показывает `impact.processed` относительно `impact.total`.
+
+## Большой отчёт о границах
+
+Оба CLI записывают полный отчёт `--format json` частями. Включите
+перенаправление в файл, если у модели много вложенных путей, например
+`spec-contracts --root . --strong --format json > report.json`.
+Массивы `boundaries.points`, `boundaries.missing` и `boundaries.unsupported`
+сохраняют порядок проверки. Действующие отсечки обхода видны в
+`boundaries.growth`. Текстовый вывод показывает первые примеры пропусков
+и их общее количество.

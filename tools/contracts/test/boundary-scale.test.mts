@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MultiDirectedGraph } from 'graphology';
 import { analyzeBoundaries } from '../src/boundaries.mjs';
+import { boundaryPointsByEvidence, boundaryPointsForOperation } from '../src/boundary-records.mjs';
 import { parseFeature } from '../src/gherkin.mjs';
 import { simulate } from '../src/trace.mjs';
 
@@ -38,6 +39,14 @@ test('105 600 числовых порогов сохраняют пути и с�
     assert.deepEqual(point.source, at(400));
     assert.deepEqual(point.evidence.map(e => e.alias), ['ack']);
     assert.ok(report.missing.includes('App.take262:arg.body.x399@minValue=2:above'));
+    assert.ok(Array.isArray(report.points));
+    assert.ok(Array.isArray(report.missing));
+    assert.deepEqual(report.points.slice(2046, 2050).map(row => row.id),
+      Array.from({ length: 4 }, (_, i) => report.points[2046 + i].id));
+    assert.deepEqual([...boundaryPointsByEvidence(report.points, true)].map(row => row.id), [point.id]);
+    const lastOperation = [...boundaryPointsForOperation(report.points, 'App.take263')];
+    assert.equal(lastOperation.length, 1200);
+    assert.equal(lastOperation.at(-1).id, point.id);
   }
 });
 

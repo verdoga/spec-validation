@@ -1,4 +1,5 @@
 import { analyzeBoundaries, type BoundaryReport } from './boundaries.mjs';
+import { boundaryPointsByEvidence } from './boundary-records.mjs';
 import { metrics } from './coverage.mjs';
 import {
   assessMutations, individualPlans, mutationOutcome, type MutationKind, type MutationReport,
@@ -55,8 +56,8 @@ function obligations(scenarios: readonly EvaluatedScenario[], boundaries: Bounda
       row.add('rejection:' + JSON.stringify([operation, code, rule, protocol, state, rules]));
     }
   }
-  for (const p of boundaries.points) {
-    if (p.available) for (const e of p.evidence) rows.get(e.scenario)?.add('boundary:' + p.id);
+  for (const p of boundaryPointsByEvidence(boundaries.points, true)) {
+    for (const e of p.evidence) rows.get(e.scenario)?.add('boundary:' + p.id);
   }
   return rows;
 }

@@ -5,6 +5,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { InputError, runValidation } from "./index.mjs";
 import { renderReport } from "./cli-report.mjs";
 import { reportTypes } from "./report-transfer.mjs";
+import { transferBoundaryRecords } from "./boundary-records.mjs";
 import { flushWorkerOutput } from "./start-worker.mjs";
 import type { ValidationReport } from "./validation-report.mjs";
 import { validationWorker, type ParentMessage, type WorkerMessage, type WorkerRequest } from "./worker-protocol.mjs";
@@ -53,6 +54,7 @@ if (await request(phase(undefined, report instanceof Error)) !== "ready") {
   throw new Error("Нет разрешения на выдачу отчёта");
 }
 let result: WorkerMessage;
+let buffers: ArrayBuffer[] = [];
 if (report instanceof Error) {
   result = {type:"failure", input:report instanceof InputError, message:report.message};
 } else if (format) {
@@ -68,7 +70,10 @@ if (report instanceof Error) {
   if (format === "text") await finished(output.end());
   result = {type:"result", report:{ok:report.ok, rendered:true}};
 } else {
-  result = {type:"result", report, types:reportTypes(report)};
+  const packed = transferBoundaryRecords(report.boundaries && "points" in report.boundaries ? report.boundaries : undefined);
+  const wire = packed ? {...report, boundaries:packed.report} : report;
+  if (packed) buffers = packed.buffers;
+  result = {type:"result", report:wire, types:reportTypes(wire), boundaryArchives:packed?.archives};
 }
 await flushWorkerOutput();
-send(result);
+port.postMessage(result, buffers);

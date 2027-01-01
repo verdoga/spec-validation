@@ -1,6 +1,7 @@
 import { Console } from "node:console";
 import type { Writable } from "node:stream";
 import { writeJsonReport } from "./json-report.mjs";
+import { boundaryPointsByEvidence } from "./boundary-records.mjs";
 import { metrics as coverageMetrics } from "./coverage.mjs";
 import { analysisPhaseLines, summarizeAnalysisPhases } from "./analysis-phase-summary.mjs";
 import { analysisAreaLabels } from "./analysis-scope-summary.mjs";
@@ -230,9 +231,8 @@ function detailLines(report: ValidationReport, limit: number) {
       lines.push([item.code, place, item.owner, item.site].filter(Boolean).join(" ") + " — " + item.message);
     }
   }
-  if (points && missing) for (const p of points.points) {
+  if (points && missing && lines.length < limit) for (const p of boundaryPointsByEvidence(points.points, false)) {
     if (lines.length >= limit) break;
-    if (!p.available || p.evidence.length) continue;
     const label = p.measure === "value" ? p.path : p.measure+"("+p.path+")";
     const place = [p.source?.file, p.source?.line, p.source?.column].filter(Boolean).join(":");
     const detail = [p.position, p.operator+" "+displayNumber(p.threshold), place].filter(Boolean).join(", ");

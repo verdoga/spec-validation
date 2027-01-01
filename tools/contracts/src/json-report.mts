@@ -1,8 +1,9 @@
 import { pipeline } from "node:stream/promises";
 import type { Writable } from "node:stream";
+import { compactBoundaryArray } from "./boundary-records.mjs";
 
 type Frame = { i: number; separator: string } & (
-  | { value: unknown[]; keys: null }
+  | { value: unknown[]; keys: null; items?: Iterator<unknown> }
   | { value: Record<string, unknown>; keys: string[] }
 );
 
@@ -20,7 +21,7 @@ function* chunks(report: unknown) {
     open.add(value);
     if (Array.isArray(value)) {
       buffer += "[";
-      stack.push({value, keys:null, i:0, separator:""});
+      stack.push({value, keys:null, items:compactBoundaryArray(value)?.[Symbol.iterator](), i:0, separator:""});
     } else {
       buffer += "{";
       stack.push({value:value as Record<string, unknown>, keys:Object.keys(value), i:0, separator:""});
@@ -42,7 +43,12 @@ function* chunks(report: unknown) {
     }
     if (frame.keys === null) {
       buffer += frame.separator;
-      append(frame.value[frame.i++]);
+      // Архив содержит только записи известных форм без циклических ссылок.
+      // Обход по блокам не восстанавливает типы, которые нужны только JS API.
+      if (frame.items) {
+        buffer += JSON.stringify(frame.items.next().value);
+        frame.i++;
+      } else append(frame.value[frame.i++]);
     } else {
       const key = frame.keys[frame.i++], child = frame.value[key];
       if (child === undefined || typeof child === "function" || typeof child === "symbol") continue;

@@ -8,6 +8,7 @@ import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { runValidation } from "../src/index.mjs";
 import { writeJsonReport } from "../src/json-report.mjs";
+import { isNumeric } from "../src/exact.mjs";
 
 test("JSON передаётся по мере чтения, без потери Unicode и с тем же представлением", async () => {
   let seen = 0;
@@ -57,4 +58,29 @@ test("CLI выводит все точки в JSON, первые 20 пропус
   const text = run("text");
   assert.equal(text.match(/Без наблюдения/g)?.length, 20);
   assert.match(text, /Ещё строк 180,/);
+});
+
+test("Крупный отчёт одинаков в CLI и API с таймером и без него", async t => {
+  const root = await mkdtemp(join(tmpdir(), "spec-large-boundaries-"));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  const scalar = "@minValue(18446744073709551614) @maxValue(18446744073709551615) scalar Id extends uint64;";
+  const models = Array.from({length:11}, (_, i) => {
+    const field = i === 10 ? "Id" : "Layer" + (i + 1);
+    return `model Layer${i} { left: ${field}; right: ${field}; }`;
+  });
+  await writeFile(join(root, "main.tsp"), [scalar, ...models, "op check(body: Layer0): void;"].join("\n"));
+  const opts = {root, stage:"boundaries"};
+  const direct = await runValidation(opts);
+  const timed = await runValidation({...opts, timeouts:{boundaries:30}});
+  assert.equal(timed.boundaries.points.length, 12288);
+  assert.equal(timed.boundaries.missing.length, 8192);
+  assert.ok(isNumeric(timed.boundaries.points.at(-1).threshold));
+  assert.equal(timed.boundaries.points.at(-1).threshold.n, 18446744073709551615n);
+  const serialized = JSON.stringify(direct) + "\n";
+  assert.equal(JSON.stringify(timed) + "\n", serialized);
+  const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+  const output = spawnSync(process.execPath, [cli, "--root", root, "--stage", "boundaries", "--format", "json",
+    "--timeout", "boundaries=30"], {encoding:"utf8", timeout:30000, maxBuffer:16 * 1024 * 1024});
+  assert.equal(output.status, 0, String(output.error ?? output.stderr));
+  assert.equal(output.stdout, serialized);
 });

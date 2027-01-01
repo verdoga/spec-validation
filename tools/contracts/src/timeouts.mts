@@ -4,6 +4,7 @@ import { analysisSettings, cacheOptions, copyValidationOptions, InputError, type
 import { createTemporary, discardTemporary, type TemporaryFile } from "./prepared-cache.mjs";
 import { graphPlan, timeoutAliases, timeoutPhaseNames } from "./stages.mjs";
 import { restoreTypes } from "./report-transfer.mjs";
+import { restoreBoundaryRecords } from "./boundary-records.mjs";
 import { skipNames, validationMode } from "./skip-plan.mjs";
 import { recordSkips, type RenderedReport, type ReportFormat, type ValidationReport } from "./validation-report.mjs";
 import { summarizeValidation } from "./validation-summary.mjs";
@@ -185,7 +186,13 @@ export function runTimed(input: ValidationOptions, limits: Limits = {}, format?:
         if (message.type === "failure") {
           failure = message.input ? new InputError(message.message) : new Error(message.message);
         } else {
-          if (message.types) restoreTypes(message.types);
+          if (message.types) {
+            restoreTypes(message.types);
+            const { boundaries } = message.report;
+            if (message.boundaryArchives && boundaries && "points" in boundaries) {
+              restoreBoundaryRecords(boundaries, message.boundaryArchives);
+            }
+          }
           result = message.report;
         }
         void worker.terminate();

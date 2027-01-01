@@ -1,6 +1,7 @@
 import type { ValidationOptions } from "./pipeline-options.mjs";
 import type { TemporaryFile } from "./prepared-cache.mjs";
 import type { ReportTypes } from "./report-transfer.mjs";
+import type { BoundaryArchives } from "./boundary-records.mjs";
 import type { RenderedReport, ReportFormat, ValidationReport } from "./validation-report.mjs";
 
 // Наличие пользовательского requestTemporary не означает изоляцию.
@@ -19,7 +20,7 @@ export type WorkerMessage =
   | { type: "cacheTemporary" | "cacheCommit" }
   | { type: "output"; chunk: Uint8Array }
   | { type: "failure"; input: boolean; message: string }
-  | { type: "result"; report: ValidationReport; types: ReportTypes }
-  | { type: "result"; report: RenderedReport; types?: undefined };
+  | { type: "result"; report: ValidationReport; types: ReportTypes; boundaryArchives?: BoundaryArchives }
+  | { type: "result"; report: RenderedReport; types?: undefined; boundaryArchives?: undefined };
 
 export type ParentMessage = TemporaryFile | "commit" | "ready" | "written";
