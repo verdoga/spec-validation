@@ -191,9 +191,20 @@ function resolved(value: ReturnType<ResolvePath>): ExpressionInfo {
   return { type: (value as string | undefined) ?? 'dynamic' };
 }
 
-export function branchResult({ yes, no }: TypeBranches, [, left, right]: ExpressionInfo[]): ExpressionInfo {
+function conditionalType(left: ExpressionInfo, right: ExpressionInfo, preserveArraySources = false): ExpressionInfo {
+  if (!preserveArraySources || left.type !== 'array' || right.type !== 'array') return common([left, right]);
+  if (left === right || left.path || right.path || left.sources || right.sources) return common([left, right]);
+  // Каждая ветвь имеет собственную схему элементов. Пустая ветвь
+  // не добавляет элементов и не влияет на их совместимость.
+  if (left.items?.length === 0) return right;
+  if (right.items?.length === 0) return left;
+  return sourceUnion([left, right], 'array');
+}
+
+export function branchResult({ yes, no }: TypeBranches, [, left, right]: ExpressionInfo[],
+    preserveArraySources = false): ExpressionInfo {
   if (!yes.length || !no.length) return yes.length ? left : right;
-  const value = common([left, right]);
+  const value = conditionalType(left, right, preserveArraySources);
   if (value.sources && value.type === 'array') return { ...value, joined: true };
   if (value.type !== 'dynamic') return value;
   const kinds = [...new Set([left, right].flatMap(x => x.checked ?? [x.type]))];
@@ -210,11 +221,27 @@ export function selectedType(summary: ExpressionInfo, selected: ExpressionInfo):
   return { ...summary, type, kinds, checked, excluded, noArray };
 }
 
-function projectedType(values: ExpressionInfo[]) {
-  const summary = common(values);
+function sourceUnion(values: ExpressionInfo[], type: string): ExpressionInfo {
+  const sources = new Set<ExpressionInfo>();
+  for (const value of values) for (const source of value.sources ?? [value]) {
+    if (sources.size >= 64) return { type };
+    sources.add(source);
+  }
+  return { type, sources };
+}
+
+function projectedType(values: ExpressionInfo[], preserveSources = false) {
+  const summarize = (values: ExpressionInfo[]) => {
+    const summary = common(values);
+    // Семейство может стать dynamic, хотя для каждого источника известен
+    // точный путь или форма значения. Проверка forEach использует их все.
+    return preserveSources && !summary.path && !summary.sources && values.length > 1 && !values.every(value => value === summary)
+      ? sourceUnion(values, summary.type) : summary;
+  };
+  const summary = summarize(values);
   const active = values.filter(value => !value.inactivePath);
   if (active.length === values.length) return summary;
-  return active.length ? selectedType(summary, common(active)) : { ...summary, inactivePath: true };
+  return active.length ? selectedType(summary, summarize(active)) : { ...summary, inactivePath: true };
 }
 
 const keepInactive = (source: ExpressionInfo, value: ExpressionInfo) => source.inactivePath && !value.inactivePath
@@ -241,14 +268,7 @@ export function common(types: ExpressionInfo[], limit = { left: 2048 }, depth = 
     first.elementGuards === x.elementGuards &&
     first.presencePath?.selector === x.presencePath?.selector && first.presencePath?.binding === x.presencePath?.binding &&
     (first.guards === x.guards || !first.guards?.some(branchGuard) && !x.guards?.some(branchGuard)))) return first;
-  if (types.some(x => x.path || x.sources)) {
-    const sources = new Set<ExpressionInfo>();
-    for (const x of types) for (const source of x.sources ?? [x]) {
-      if (sources.size >= 64) return { type: first.type };
-      sources.add(source);
-    }
-    return { type: first.type, sources };
-  }
+  if (types.some(x => x.path || x.sources)) return sourceUnion(types, first.type);
   if (first.type === 'array') {
     const element = common(types.map(x => x.element ?? dynamic), limit, depth + 1);
     const length = first.items?.length;
@@ -354,7 +374,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
           const failure = input.inactivePath && !mode ? () => dynamic : fail;
           return keepInactive(input, project(input, tail, failure, guards, facts, presence, access));
         });
-        return projectedType(projected);
+        return projectedType(projected, discriminatorPaths);
       }
       if (current.path) {
         current = extend(current, parts.slice(i).join('.'), parts.length - i);
@@ -425,7 +445,8 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
     if (source.noArray) return dynamic;
     if (source.sources) {
       const sources = collectionSources(source);
-      const item = projectedType((discriminatorPaths ? sources.filter(value => value.items?.length !== 0) : sources).map(element));
+      const nonempty = discriminatorPaths ? sources.filter(value => value.items?.length !== 0) : sources;
+      const item = projectedType(nonempty.map(element), discriminatorPaths);
       return keepInactive(source, source.joined && item.sources ? { ...item, joined: true } : item);
     }
     return source.path ? wildcard(source) : keepInactive(source, source.element ?? dynamic);
@@ -451,14 +472,7 @@ export function typeResolver(resolvePath: ResolvePath | undefined, collectPath: 
       }
     }
     switch (op) {
-      case 'if':
-        // Пустая ветвь не создаёт элементов для проверки forEach.
-        if (discriminatorPaths && body.type === 'array' && last.type === 'array' &&
-            !body.path && !last.path && !body.sources && !last.sources) {
-          if (body.items?.length === 0) return last;
-          if (last.items?.length === 0) return body;
-        }
-        return common([body, last]);
+      case 'if': return conditionalType(body, last, discriminatorPaths);
       case 'reduce': return common([body, last]);
       case 'at': {
         const index = body.constant;

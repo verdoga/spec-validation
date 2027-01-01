@@ -607,7 +607,7 @@ export function inspect(expr: unknown, options: ExpressionOptions = {}, predicat
       return array(item ? refineElement(source, item, names[0], equalities(inputs[1]), branchPresence(inputs[1].presenceTest, true))
         : source);
     }
-    let info = branches ? branchResult(branches, inputs) : result(op, type, inputs, args, wrong, scope.presence);
+    let info = branches ? branchResult(branches, inputs, options.discriminatorPaths) : result(op, type, inputs, args, wrong, scope.presence);
     const condition = known(inputs[0]);
     if (op === 'if' && typeof condition === 'boolean') {
       info = selectedType(info, inputs[condition ? 1 : 2]);

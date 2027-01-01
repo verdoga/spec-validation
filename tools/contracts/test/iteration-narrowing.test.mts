@@ -90,6 +90,36 @@ Then p is void`);
   }
 });
 
+test('forEach уточняет ветвь enum в локальной функции и проверяет именованный скаляр', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    enum Kind { Row: "row", Header: "header" }
+    scalar RowId extends string;
+    scalar OtherId extends string;
+    model Row { kind: Kind.Row; id: RowId; otherId: OtherId; }
+    model Header { kind: Kind.Header; }
+    union Entry { row: Row, header: Header }
+    model Table { entries: Entry[]; }
+    model Snapshot { data: Table; }
+    op save(id: RowId): void;
+    const ids = #{define: #[
+      #{name: "extract", params: #["source"], body: #{map: #[
+        #{filter: #[#{path: "source.data.entries"}, #{eq: #[#{path: "item.kind"}, "row"]}]},
+        #{path: "item.id"}
+      ]}},
+      #{call: #["extract", #{path: "arg.snapshot"}]}
+    ]};
+    @call(S.save, save, {forEach: typeof ids, parameter: save::parameters.id})
+    op selectIds(snapshot: Snapshot): void;`);
+
+  const ids = (kind: string, field: string) => ({ define: [{ name: 'extract', params: ['source'],
+    body: { map: [{ filter: [path('source.data.entries'), eq('item.kind', kind)] }, path('item.' + field)] } },
+  { call: ['extract', path('arg.snapshot')] }] });
+  check(ir, 'selectIds', ids('row', 'id'));
+  check(ir, 'selectIds', ids('row', 'otherId'), 'call.element');
+  check(ir, 'selectIds', ids('header', 'id'), 'call.collection', 'arg.snapshot.data.entries.0.id');
+});
+
 test('forEach сохраняет проверку наличия полей текущего элемента и вложенного имени', async t => {
   const ir = await fixture(t, `
     enum S { save }
@@ -212,4 +242,77 @@ test('forEach учитывает типы всех объявленных вар
     const keys = 'arg.' + argument + '.keys';
     check(ir, 'select', choice(exists(keys), path(keys)), code, code === 'call.collection' ? keys : undefined);
   }
+});
+
+test('forEach проверяет точные типы элементов slice и map в разных ветвях', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    model Add { kind: "add"; label: string; }
+    model Remove { kind: "remove"; label: string; }
+    model Replace { kind: "replace"; label: string; }
+    model FollowUp { kind: "followUp"; label: string; }
+    union Request { add: Add, remove: Remove }
+    model Plan is Array<Request>;
+    model Row { request: Request; alternative: Replace; }
+    model Batch { plan?: Plan; alternatePlan: Replace[]; rows: Row[]; }
+    op save(request: Request | FollowUp): void;
+    const tail = #{flatMap: #[#{path: "arg.batches"}, "batch", #{\`if\`: #[
+      #{exists: #{path: "batch.rows.0"}},
+      #{let: #["start", #{\`sub\`: #[#{count: #{path: "batch.rows"}}, 1]}, #{\`if\`: #[
+        #{exists: #{path: "batch.plan"}},
+        #{slice: #[#{path: "batch.plan"}, #{path: "start"}, #{count: #{path: "batch.plan"}}]},
+        #{map: #[#{slice: #[#{path: "batch.rows"}, #{path: "start"}, #{count: #{path: "batch.rows"}}]},
+          #{path: "item.request"}]}
+      ]}]},
+      #[]
+    ]}]};
+    @call(S.save, save, {forEach: typeof tail, parameter: save::parameters.request})
+    op resume(batches: Batch[]): void;`);
+
+  const slice = (field: string) => ({ slice: [path(field), path('start'), { count: path(field) }] });
+  const tail = (plan: string, field: string) => ({ flatMap: [path('arg.batches'), 'batch', choice(exists('batch.rows.0'),
+    { let: ['start', { sub: [{ count: path('batch.rows') }, 1] }, choice(exists('batch.plan'),
+      slice(plan), { map: [slice('batch.rows'), path('item.' + field)] })] })] });
+  check(ir, 'resume', tail('batch.plan', 'request'));
+  check(ir, 'resume', tail('batch.alternatePlan', 'request'), 'call.element');
+  check(ir, 'resume', tail('batch.plan', 'alternative'), 'call.element');
+  check(ir, 'resume', tail('batch.plan', 'typo'), 'call.collection', 'arg.batches.0.rows.0.typo');
+});
+
+test('forEach сохраняет все источники при сочетании операторов над массивами', async t => {
+  const ir = await fixture(t, `
+    enum S { save }
+    scalar RowId extends string;
+    scalar OtherId extends string;
+    model Row { id: RowId; otherId: OtherId; }
+    op save(id: RowId): void;
+    @call(S.save, save, {forEach: "arg.first", parameter: save::parameters.id})
+    op select(first: RowId[], second: RowId[], wrong: OtherId[], rows: Row[],
+      outer: boolean, inner: boolean, mode: string | boolean): void;`);
+
+  const first = path('arg.first'), second = path('arg.second'), wrong = path('arg.wrong');
+  const outer = path('arg.outer'), inner = path('arg.inner');
+  const slice = (value: unknown) => ({ slice: [value, 0, 1] });
+  const project = (field: string) => ({ map: [path('arg.rows'), path('item.' + field)] });
+  const filter = (value: unknown) => ({ filter: [value, true] });
+  const sort = (value: unknown) => ({ sortBy: [value, path('item')] });
+  for (const transform of [filter, sort]) {
+    check(ir, 'select', choice(outer, slice(first), transform(second)));
+    check(ir, 'select', choice(outer, slice(first), transform(wrong)), 'call.element');
+    check(ir, 'select', choice(outer, slice(wrong), transform(second)), 'call.element');
+  }
+
+  const joinedSlice = slice(choice(inner, first, second));
+  check(ir, 'select', choice(outer, joinedSlice, project('id')));
+  check(ir, 'select', choice(outer, joinedSlice, project('otherId')), 'call.element');
+  check(ir, 'select', choice(outer, slice(choice(inner, first, wrong)), project('id')), 'call.element');
+
+  // Проверяем сохранение обоих источников и при получении элемента из if.
+  const expand = (value: unknown) => ({ flatMap: [[true], value] });
+  check(ir, 'select', expand(choice(outer, joinedSlice, project('id'))));
+  check(ir, 'select', expand(choice(outer, joinedSlice, project('otherId'))), 'call.element');
+  check(ir, 'select', expand(choice(outer, slice(choice(inner, first, wrong)), project('id'))), 'call.element');
+  const textMode = { is: [path('arg.mode'), 'string'] };
+  check(ir, 'select', expand(choice(textMode, joinedSlice, project('id'))));
+  check(ir, 'select', expand(choice(textMode, joinedSlice, project('otherId'))), 'call.element');
 });
