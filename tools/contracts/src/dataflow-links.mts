@@ -50,7 +50,7 @@ function connect(site: Site, kind: 'inputs' | 'results', name: string, condition
 export function indexDataFlow(ir: Spec) {
   const scopes = new Map<string, Scope>(), signatures = new Map<string, Signature>();
   const rules = new Map<string, Rule>(), snapshots = new Map<string, Rule>();
-  const flowGroups = new Map<string, ReadonlySet<string>>();
+  const flows = new Map<string, NonNullable<ReturnType<typeof flowOutcomes>>>();
   const ops = new Map(ir.operations.map(op => [op.id, op]));
   function get(name: string) {
     const op = ops.get(name);
@@ -133,16 +133,14 @@ export function indexDataFlow(ir: Spec) {
     } else if (kind === 'flow' || kind === 'derive') {
       const source = sites.get(a), target = sites.get(c);
       const expected = target?.signature.parameters.get(d);
-      if (!source || !target || !expected) continue;
+      if (!source || !target || source === target || !expected) continue;
       const selection = flowOutcomes(index(), rule, source.signature.outcomes);
-      if (!selection) continue;
-      if (selection.grouped) {
-        if (source === target) continue;
+      if (!selection || !acceptsFlowOutcomes(flowSelector(a, target.rule), selection.outcomes)) continue;
+      if (kind === 'flow') {
         const provided = index().flowTypes(b, via?.field);
-        if (!provided?.every(type => accepts(expected, type)) ||
-            !acceptsFlowOutcomes(flowSelector(a, target.rule), selection.outcomes)) continue;
-        flowGroups.set(rule.id, selection.outcomes);
+        if (!provided?.every(type => accepts(expected, type))) continue;
       }
+      flows.set(rule.id, selection);
       const when = conditional || source.conditional || target.conditional || selection.partial;
       for (const outcome of selection.outcomes) connect(source, 'results', outcome, when);
       connect(target, 'inputs', parameterName(d), when);
@@ -212,5 +210,5 @@ export function indexDataFlow(ir: Spec) {
       scope.connected = true;
     },
   });
-  return { scopes, rules, accepts, limited, diagnostics, stateFlows, flowGroups };
+  return { scopes, rules, accepts, limited, diagnostics, stateFlows, flows };
 }

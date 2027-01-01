@@ -1,8 +1,9 @@
 import { contractGraph } from './contract-graph.mjs';
 import { dynamicReturnIndex, inputElements, parameterName, returnPosition } from './parent-flow.mjs';
-import { stopOutcomes } from './iterations.mjs';
+import { repeating, stopOutcomes } from './iterations.mjs';
 import { createSimulator } from './trace.mjs';
-import { matchesOutcome } from './call-outcomes.mjs';
+import { matchesOutcome, type CallOutcome } from './call-outcomes.mjs';
+import { flowSelector } from './flow-outcomes.mjs';
 import { auditStateFlows, stateReference } from './state-flow-audit.mjs';
 import type { DataFlowFinding } from './dataflow.mjs';
 import type { DataFlowIndex, Site } from './dataflow-links.mjs';
@@ -11,6 +12,10 @@ import type { AddEdge, Scenario, ScenarioGraph } from './scenario-model.mjs';
 
 type Edge = NonNullable<Parameters<AddEdge>[3]>;
 interface Series { count: number; first: Map<string, number>; stop?: number }
+interface RepeatedCalls {
+  calls: Invocation[];
+  selected?: Map<CallOutcome | undefined, Invocation[]>;
+}
 interface Invocation {
   id: string;
   operation: string;
@@ -22,6 +27,7 @@ interface Invocation {
   iteration?: number;
   planIndex?: number;
   returnSites?: Map<Site, Series>;
+  repeatedSites?: Map<Site, RepeatedCalls>;
 }
 
 function matchesReturnIndex(index: number | string | undefined, edge: Edge, from: Invocation, to: Invocation) {
@@ -45,7 +51,25 @@ function matchesGuard(site: Site | undefined, from: Invocation) {
   return matchesOutcome(on, from.outcome, from.outcomeValue);
 }
 
-function matches(index: DataFlowIndex, rule: Rule | undefined, edge: Edge, from: Invocation, to: Invocation) {
+function matchesFlowPosition(calls: ReadonlyMap<string, Invocation>, from: Invocation, to: Invocation) {
+  if (!repeating(from.site?.rule.args[2]) || !repeating(to.site?.rule.args[2])) return true;
+  const series = calls.get(from.parent)?.repeatedSites?.get(from.site!);
+  const position = to.iteration;
+  if (!series || position === undefined || !Number.isSafeInteger(position) || position < 0) return false;
+  if (!series.selected) {
+    const ordered = series.calls.sort((a, b) => (a.iteration ?? -1) - (b.iteration ?? -1));
+    series.selected = new Map([[undefined, ordered.every((call, i) => call.iteration === i) ? ordered : []]]);
+  }
+  // Номер потребителя относится к последовательности после отбора on.
+  const on = flowSelector(from.site!.rule.args[0], to.site!.rule);
+  if (on !== undefined && !series.selected.has(on)) {
+    series.selected.set(on, series.selected.get(undefined)!.filter(call => matchesOutcome(on, call.outcome, call.outcomeValue)));
+  }
+  return series.selected.get(on)![position] === from;
+}
+
+function matches(index: DataFlowIndex, calls: ReadonlyMap<string, Invocation>, rule: Rule | undefined,
+    edge: Edge, from: Invocation, to: Invocation) {
   const { argument, parameter, field = '' } = edge;
   if (!rule || parameter === undefined) return false;
   const { kind, owner, args: [a, b, c, d, via, options] } = rule;
@@ -82,12 +106,12 @@ function matches(index: DataFlowIndex, rule: Rule | undefined, edge: Edge, from:
   const producer = source === a && from.outcome === b;
   const consumer = target === c && d === to.operation + '::parameters.' + parameter;
   if (kind === 'flow') {
-    const group = index.flowGroups.get(rule.id);
-    const selected = group ? source === a && from.outcome !== undefined && group.has(from.outcome) &&
-      edge.result === from.outcome : producer && from.site.signature.results.has(b);
-    return selected && consumer && field === (via?.field ?? '') && matchesGuard(to.site, from);
+    const selection = index.flows.get(rule.id);
+    return !!selection && source === a && from.outcome !== undefined && selection.outcomes.has(from.outcome) &&
+      (!selection.grouped || edge.result === from.outcome) && consumer && field === (via?.field ?? '') &&
+      matchesGuard(to.site, from) && matchesFlowPosition(calls, from, to);
   }
-  if (kind !== 'derive') return false;
+  if (kind !== 'derive' || !index.flows.has(rule.id)) return false;
   if (producer && target !== a && target !== c && to.operation === via) {
     return to.site.signature.inputs.has(parameter) && field === (options?.field ?? '') &&
       matchesGuard(to.site, from) && matchesGuard(index.scopes.get(owner)?.sites.get(c), from);
@@ -155,9 +179,15 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
   });
   for (const call of calls.values()) {
     const { site, outcome, iteration: position } = call;
-    if (!site?.dynamicReturn || outcome === undefined || position === undefined || !Number.isSafeInteger(position) || position < 0) continue;
+    if (!site) continue;
     const parent = calls.get(call.parent);
     if (!parent) continue;
+    if (repeating(site.rule.args[2])) {
+      const sites = parent.repeatedSites ??= new Map();
+      if (!sites.has(site)) sites.set(site, { calls: [] });
+      sites.get(site)!.calls.push(call);
+    }
+    if (!site.dynamicReturn || outcome === undefined || position === undefined || !Number.isSafeInteger(position) || position < 0) continue;
     const sites = parent.returnSites ??= new Map<Site, Series>();
     if (!sites.has(site)) sites.set(site, { count: 0, first: new Map() });
     const series = sites.get(site)!;
@@ -222,7 +252,7 @@ export function auditTransfers(ir: Spec, index: DataFlowIndex, { scenarios, grap
       else incomplete = true;
     }
     total++;
-    const verified = (id: string) => observed && matches(index, index.rules.get(id), edge, from, to);
+    const verified = (id: string) => observed && matches(index, calls, index.rules.get(id), edge, from, to);
     if (edge.rule && verified(edge.rule) || edge.rules?.some(verified)) { linked++; return; }
 
     const site = returning ? from.site! : (to.site ?? from.site)!;

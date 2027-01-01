@@ -915,17 +915,21 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
     if (wrongOutcome) {
       report(r, 'flow.outcome', 'Исход потока не соответствует условию запуска ' + to);
     }
-    if (!selection.grouped) orderEdge(r, from, to, 'flow.order');
     const provided = flowTypes(result, field);
     if (!provided) {
       report(r, 'flow.field', 'Неизвестный или необязательный путь результата ' + result + '.' + field);
       continue;
     }
+    if (!via && !provided.every(id => accepts(param.type, id))) {
+      report(r, 'flow.type', 'Нельзя передать ' + provided.join(' | ') + ' в ' + target + ' типа ' + param.type);
+      continue;
+    }
+    if (!wrongOutcome) orderEdge(r, from, to, 'flow.order');
     if (via) {
       const mapper = ops.get(via);
       const sites = mappers(owner, via, from, to), first = sites.next();
       if (first.done) report(r, 'flow.mapper', 'Нет отдельного шага для преобразования ' + via);
-      else if (sites.next().done) {
+      else if (!wrongOutcome && sites.next().done) {
         orderEdge(r, from, first.value, 'flow.order');
         orderEdge(r, first.value, to, 'flow.order');
       }
@@ -934,14 +938,8 @@ function analyzeSelectedSpec(ir: Spec, focus?: ReturnType<typeof planFocus>): An
           !mapper.returns.some(t => t !== 'void' && accepts(param.type, t))) {
         report(r, 'flow.via', 'Операция ' + via + ' не связывает ' + provided.join(' | ') + ' и ' + param.type);
       }
-    } else if (!provided.every(id => accepts(param.type, id))) {
-      report(r, 'flow.type', 'Нельзя передать ' + provided.join(' | ') + ' в ' + target + ' типа ' + param.type);
-      if (selection.grouped) continue;
     }
-    if (selection.grouped) {
-      if (wrongOutcome) continue;
-      orderEdge(r, from, to, 'flow.order');
-    }
+    if (wrongOutcome) continue;
     for (const outcome of selection.outcomes) {
       const origin = sourceOp.id + '::result:' + outcome;
       connect(data, origin, 'produces', key(owner, from), r);

@@ -72,7 +72,7 @@ function checkFlow(rule: ReplayRule, call: Call, hit: Hit, stop: Stop, index: Ty
   const { grouped, outcomes } = selection;
   const direct: CallOptions | undefined = destination.rule.args[2];
   const directOn = flowSelector(source, destination.rule);
-  if (grouped) {
+  if (!derive) {
     if (site === destination) return invalid(first);
     const expected = first.op.parameters.find(parameter => first.op.id + '::parameters.' + parameter.name === param);
     const provided = index.flowTypes(type, options?.field);
