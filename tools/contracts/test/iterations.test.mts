@@ -563,6 +563,103 @@ test('forEach читает необязательное поле внутри м
   check([mode], undefined, 'call.collection');
 });
 
+test('forEach проецирует необязательный массив до или после подстановки пустого массива', async t => {
+  const declarations = `
+    enum S { save }
+    model Key { id: string; rank: int32; label?: string; }
+    model Row { payload: Key; }
+    model Batch { rows?: Row[]; backup?: Row[]; }
+    model Data { batch?: Batch; }
+    op save(id: string): void;
+    const rows = #{path: "old.data.batch.rows"};
+    const present = #{exists: rows};
+    const selected = #{\`if\`: #[present, rows, #[]]};
+    const key = #{path: "item.payload.id"};
+    const projected = #{map: #[rows, key]};`;
+  const ir = await fixture(t, declarations + `
+    const branch = #{\`if\`: #[present, projected, #[]]};
+    const fallback = #{map: #[selected, key]};
+    const localRows = #{path: "batch.rows"};
+    const localSelected = #{\`if\`: #[#{exists: localRows}, localRows, #[]]};
+    const label = #{path: "row.payload.label"};
+    const localKey = #{\`if\`: #[#{exists: label}, label, #{path: "row.payload.id"}]};
+    const nested = #{flatMap: #[#{path: "arg.batches"}, "batch",
+      #{map: #[localSelected, "row", localKey]}]};
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof branch, parameter: save::parameters.id})
+    op projectInBranch(): void;
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof fallback, parameter: save::parameters.id})
+    op projectFallback(): void;
+    @call(S.save, save, {forEach: typeof nested, parameter: save::parameters.id})
+    op projectNested(batches: Batch[]): void;`);
+
+  const calls = (ids: string[]) => ids.map((id, i) =>
+    'And I call App.save(id=' + JSON.stringify(id) + ') as s' + i + ' at p.App.S.save');
+  const first = { payload: { id: 'b', rank: 1 } };
+  const second = { payload: { id: 'a', rank: 2 } };
+  const data = JSON.stringify({ batch: { rows: [first, second, first] } });
+  for (const operation of ['projectInBranch', 'projectFallback']) {
+    const trace = (snapshot: string, ids: string[]) => [
+      'Given snapshot before p = ' + snapshot,
+      'When I call App.' + operation + '() as p',
+      ...calls(ids),
+      'Then snapshot after p = ' + snapshot,
+    ].join('\n');
+    assert.equal(run(ir, trace(data, ['b', 'a', 'b'])).scenario.hits.calls.length, 3);
+    run(ir, trace(data, ['a', 'b', 'b']), 'CALL_ELEMENT');
+    run(ir, trace(data, ['b', 'a']), 'CALL_COUNT');
+    for (const absent of ['{}', '{"batch":{}}', '{"batch":{"rows":[]}}']) {
+      assert.deepEqual(run(ir, trace(absent, [])).scenario.hits.calls, []);
+      run(ir, trace(absent, ['b']), 'CALL_COUNT');
+    }
+  }
+  const batches = JSON.stringify([
+    { rows: [first] },
+    {},
+    { rows: [] },
+    { rows: [{ payload: { ...second.payload, label: 'c' } }, second] },
+  ]);
+  const nestedTrace = (ids: string[]) => [
+    'When I call App.projectNested(batches=' + batches + ') as p',
+    ...calls(ids),
+  ].join('\n');
+  assert.equal(run(ir, nestedTrace(['b', 'c', 'a'])).scenario.hits.calls.length, 3);
+  run(ir, nestedTrace(['b', 'a', 'c']), 'CALL_ELEMENT');
+
+  const invalid = await fixture(t, declarations + `
+    const optional = #{map: #[selected, #{path: "item.payload.label"}]};
+    const typo = #{\`if\`: #[present, #{map: #[rows, #{path: "item.payload.typo"}]}, #[]]};
+    const unrelated = #{\`if\`: #[#{exists: #{path: "old.data.batch.backup"}}, projected, #[]]};
+    const rank = #{map: #[selected, #{path: "item.payload.rank"}]};
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof optional, parameter: save::parameters.id})
+    op readOptional(): void;
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof typo, parameter: save::parameters.id})
+    op readTypo(): void;
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof unrelated, parameter: save::parameters.id})
+    op checkOtherArray(): void;
+    @snapshot(Data)
+    @call(S.save, save, {forEach: typeof rank, parameter: save::parameters.id})
+    op saveRank(): void;`, {
+    'App.readOptional': 'call.collection', 'App.readTypo': 'call.collection',
+    'App.checkOtherArray': 'call.collection', 'App.saveRank': 'call.element',
+  });
+  const { diagnostics } = analyzeSpec(invalid);
+  for (const [operation, path] of [
+    ['readOptional', 'old.data.batch.rows.0.payload.label'],
+    ['readTypo', 'old.data.batch.rows.0.payload.typo'],
+    ['checkOtherArray', 'old.data.batch.rows'],
+  ]) {
+    const rule = invalid.rules.find(r => r.kind === 'call' && r.owner === 'App.' + operation)!;
+    const diagnosis = diagnostics.find(d => d.rule === rule.id)!;
+    assert.deepEqual(diagnosis.source, rule.source);
+    assert.ok(diagnosis.message.endsWith('недоступен путь ' + path), diagnosis.message);
+  }
+});
+
 test('forEach применяет проверку наличия только к выбранной позиции вычисленного массива', async t => {
   const ir = await fixture(t, `
     enum S { save }
